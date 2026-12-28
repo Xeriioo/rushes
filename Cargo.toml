@@ -10,8 +10,9 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+artwork = { path = "crates/artwork" }
+library = { path = "crates/library" }
 player = { path = "crates/player" }
-stage = { path = "crates/stage" }
 ui = { path = "crates/ui" }
 
 gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
