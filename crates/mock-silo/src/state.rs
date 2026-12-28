@@ -174,8 +174,30 @@ pub(crate) struct Downloaded {
     pub created: Timestamp,
 }
 
+/// A row of the download registry.
+#[derive(Debug, Clone)]
+pub(crate) struct Download {
+    pub id: String,
+    /// Absent for a one-off download, which no device keeps track of.
+    pub device: Option<String>,
+    pub profile: String,
+    pub content_id: String,
+    pub episode_id: Option<String>,
+    pub file_id: String,
+    pub quality: String,
+    pub batch_id: Option<String>,
+    pub revision: u32,
+    pub created: Timestamp,
+    /// When a prepared version is ready; the source needs no preparation.
+    pub ready_at: Timestamp,
+    pub status: &'static str,
+    pub status_event_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
+}
+
 #[derive(Default)]
 pub(crate) struct Store {
+    pub downloads: Vec<Download>,
     pub playback: HashMap<String, PlaySession>,
     pub subtitles: Vec<Downloaded>,
     pub sessions: HashMap<String, Session>,

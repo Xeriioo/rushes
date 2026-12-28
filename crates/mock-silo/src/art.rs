@@ -87,7 +87,7 @@ impl ArtKind {
         }
     }
 
-    fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             ArtKind::Logo => "png",
             _ => "jpg",

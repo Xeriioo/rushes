@@ -24,7 +24,7 @@ pub(super) fn routes() -> Routes {
 }
 
 /// Every track of a file: the two beside it, then the downloaded ones.
-fn tracks(app: &App, file_id: &str) -> Vec<(String, String, &'static str)> {
+pub(super) fn tracks(app: &App, file_id: &str) -> Vec<(String, String, &'static str)> {
     let mut tracks: Vec<_> = SUBTITLE_LANGUAGES
         .iter()
         .map(|&(language, label)| (language.to_owned(), label.to_owned(), "external"))

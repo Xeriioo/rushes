@@ -5,6 +5,7 @@ mod auth;
 mod browse;
 mod collections;
 mod control;
+mod downloads;
 mod home;
 mod marks;
 mod playback;
@@ -47,6 +48,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .merge(playback::routes())
         .merge(subtitles::routes())
         .merge(collections::routes())
+        .merge(downloads::routes())
         .fallback(unknown)
         .method_not_allowed_fallback(wrong_method)
         .layer(middleware::from_fn_with_state(Arc::clone(&app), observe));
