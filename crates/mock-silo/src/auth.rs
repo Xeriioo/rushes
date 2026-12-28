@@ -130,6 +130,8 @@ pub(crate) struct Viewer {
 /// An operation where the profile is optional but checked when given.
 pub(crate) struct MaybeViewer {
     pub session: String,
+    pub profile: Option<String>,
+    pub child: bool,
 }
 
 impl FromRequestParts<Arc<App>> for Account {
@@ -145,10 +147,15 @@ impl FromRequestParts<Arc<App>> for MaybeViewer {
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Problem> {
         let account = Account::check(parts, app)?;
-        if let Some(id) = header(parts, "x-profile-id") {
-            check_profile(parts, app, &account.session, id)?;
-        }
-        Ok(Self { session: account.session })
+        let profile = match header(parts, "x-profile-id") {
+            Some(id) => Some(check_profile(parts, app, &account.session, id)?),
+            None => None,
+        };
+        Ok(Self {
+            session: account.session,
+            profile: profile.map(|p| p.id.clone()),
+            child: profile.is_some_and(|p| p.child),
+        })
     }
 }
 

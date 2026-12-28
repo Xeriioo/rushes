@@ -6,10 +6,13 @@ mod browse;
 mod control;
 mod home;
 mod marks;
+mod playback;
 mod profiles;
 mod requests;
+mod subtitles;
 mod system;
 mod titles;
+mod watch;
 
 use std::sync::Arc;
 
@@ -39,6 +42,9 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .merge(marks::routes())
         .merge(requests::routes())
         .merge(artwork::routes())
+        .merge(watch::routes())
+        .merge(playback::routes())
+        .merge(subtitles::routes())
         .fallback(unknown)
         .method_not_allowed_fallback(wrong_method)
         .layer(middleware::from_fn_with_state(Arc::clone(&app), observe));

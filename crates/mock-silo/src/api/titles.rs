@@ -25,10 +25,11 @@ pub(super) fn routes() -> Routes {
 }
 
 pub(super) fn find<'a>(app: &'a App, viewer: &Viewer, id: &str) -> Result<Node<'a>, Problem> {
-    app.catalog
-        .find(id)
-        .filter(|n| visible(n.title(), viewer.child))
-        .ok_or_else(|| Problem::not_found("No such title."))
+    find_for(app, viewer.child, id)
+}
+
+pub(super) fn find_for<'a>(app: &'a App, child: bool, id: &str) -> Result<Node<'a>, Problem> {
+    app.catalog.find(id).filter(|n| visible(n.title(), child)).ok_or_else(|| Problem::not_found("No such title."))
 }
 
 async fn item(

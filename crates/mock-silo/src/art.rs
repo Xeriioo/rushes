@@ -138,13 +138,23 @@ impl Art {
     /// The encoded picture, painted on first use.
     pub async fn get(&self, kind: ArtKind, id: &str, width: u32) -> Option<Bytes> {
         let key = format!("{}/{id}/{width}", kind.name());
+        let id = id.to_owned();
+        self.cached(key, move || encode(kind, &id, width)).await
+    }
+
+    /// A trickplay sheet: `grid` by `grid` tiles, the first `filled` of them painted.
+    pub async fn sheet(&self, id: String, tile: (u32, u32), grid: u32, filled: u32) -> Option<Bytes> {
+        let key = format!("sheet/{id}");
+        self.cached(key, move || encode_sheet(&id, tile, grid, filled)).await
+    }
+
+    async fn cached(&self, key: String, paint: impl FnOnce() -> Option<Bytes> + Send + 'static) -> Option<Bytes> {
         let cache = Arc::clone(&self.cache);
         if let Some(found) = lock(&cache).entries.get(&key) {
             return Some(found.clone());
         }
-        let id = id.to_owned();
         // Painting a wide backdrop takes long enough to hold up other requests.
-        let painted = tokio::task::spawn_blocking(move || encode(kind, &id, width)).await.ok().flatten()?;
+        let painted = tokio::task::spawn_blocking(paint).await.ok().flatten()?;
         remember(&cache, key, painted.clone());
         Some(painted)
     }
@@ -201,6 +211,18 @@ fn encode(kind: ArtKind, id: &str, width: u32) -> Option<Bytes> {
         let picture = paint(kind, id, width, height);
         JpegEncoder::new_with_quality(&mut out, 84).encode_image(&picture).ok()?;
     }
+    Some(Bytes::from(out))
+}
+
+fn encode_sheet(id: &str, (width, height): (u32, u32), grid: u32, filled: u32) -> Option<Bytes> {
+    let mut sheet = RgbImage::new(width * grid, height * grid);
+    for n in 0..filled.min(grid * grid) {
+        let tile = paint(ArtKind::Still, &format!("{id}/{n}"), width, height);
+        let (x, y) = ((n % grid) * width, (n / grid) * height);
+        image::imageops::replace(&mut sheet, &tile, i64::from(x), i64::from(y));
+    }
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, 80).encode_image(&sheet).ok()?;
     Some(Bytes::from(out))
 }
 

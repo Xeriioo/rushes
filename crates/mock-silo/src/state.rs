@@ -135,8 +135,49 @@ pub(crate) struct MediaRequest {
     pub outcome: &'static str,
 }
 
+pub(crate) struct PlaySession {
+    pub profile: String,
+    pub attempt_id: String,
+    /// Digest of the start request, to tell a retry from a reused attempt id.
+    pub request: u64,
+    pub content_id: String,
+    pub file_id: String,
+    pub client_features: Vec<String>,
+    /// False when the client keeps resume positions itself.
+    pub persist: bool,
+    pub plan_number: u32,
+    pub decision: Value,
+    pub replans: HashMap<String, Value>,
+    pub sample: Option<Sample>,
+    /// The stop receipt: the session is over once it is set.
+    pub stopped: Option<Value>,
+    /// The stream answers an error until the client replans.
+    pub broken: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) struct Sample {
+    pub sequence: i64,
+    pub position: f64,
+    pub is_paused: bool,
+}
+
+/// A subtitle fetched through the search.
+pub(crate) struct Downloaded {
+    pub id: String,
+    pub file_id: String,
+    pub language: String,
+    pub provider: String,
+    pub release_name: String,
+    pub hearing_impaired: bool,
+    pub score: f64,
+    pub created: Timestamp,
+}
+
 #[derive(Default)]
 pub(crate) struct Store {
+    pub playback: HashMap<String, PlaySession>,
+    pub subtitles: Vec<Downloaded>,
     pub sessions: HashMap<String, Session>,
     pub revoked_before_us: i64,
     pub serial: u64,
@@ -284,10 +325,24 @@ impl App {
                 })
             })
             .collect();
+        let sessions: Vec<Value> = store
+            .playback
+            .iter()
+            .filter(|(_, s)| s.stopped.is_none())
+            .map(|(id, s)| {
+                json!({
+                    "session_id": id,
+                    "profile_id": s.profile,
+                    "content_id": s.content_id,
+                    "file_id": s.file_id,
+                    "sample": s.sample,
+                })
+            })
+            .collect();
         json!({
             "profiles": profiles,
             "requests": requests,
-            "playback_sessions": [],
+            "playback_sessions": sessions,
         })
     }
 }

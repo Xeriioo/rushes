@@ -1,18 +1,60 @@
 //! Signed artwork links: no credentials, as image loaders send none.
 
+use axum::body::Bytes;
 use axum::extract::{OriginalUri, Path, State};
-use axum::http::header;
+use axum::http::{Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
-use super::{Routes, Shared};
+use super::{Routes, Shared, watch};
 use crate::art::{self, ArtKind};
 use crate::page::Params;
 use crate::problem::Problem;
 use crate::state::App;
 
 pub(super) fn routes() -> Routes {
-    Routes::new().route("/artwork/{kind}/{id}/{file}", get(picture))
+    Routes::new()
+        .route("/artwork/{kind}/{id}/{file}", get(picture))
+        .route("/artwork/trickplay/{file_id}/{sheet}", get(sheet))
+}
+
+/// A bad or expired link is a missing picture, not an authentication failure.
+fn gone() -> Problem {
+    Problem::not_found("This artwork link is not valid any more.")
+}
+
+fn check_link(uri: &Uri, params: &Params) -> Result<(), Problem> {
+    params
+        .get("exp")
+        .zip(params.get("sig"))
+        .is_some_and(|(exp, sig)| art::signature_is_valid(uri.path(), exp, sig))
+        .then_some(())
+        .ok_or_else(gone)
+}
+
+fn image(content_type: &'static str, bytes: Bytes) -> Response {
+    ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "private, max-age=14400, immutable")], bytes)
+        .into_response()
+}
+
+async fn sheet(
+    State(app): Shared,
+    OriginalUri(uri): OriginalUri,
+    params: Params,
+    Path((file_id, file)): Path<(String, String)>,
+) -> Result<Response, Problem> {
+    check_link(&uri, &params)?;
+    let node = app.catalog.find_file(&file_id).ok_or_else(gone)?;
+    let index: u32 = file.strip_suffix(".jpg").and_then(|n| n.parse().ok()).ok_or_else(gone)?;
+    let per_sheet = watch::GRID * watch::GRID;
+    let before = index.checked_mul(per_sheet).ok_or_else(gone)?;
+    let filled = watch::thumbnail_count(&app, node).checked_sub(before).filter(|&n| n > 0).ok_or_else(gone)?;
+    let bytes = app
+        .art
+        .sheet(format!("{file_id}-{index}"), (watch::TILE_WIDTH, watch::TILE_HEIGHT), watch::GRID, filled)
+        .await
+        .ok_or_else(Problem::internal)?;
+    Ok(image("image/jpeg", bytes))
 }
 
 /// The poster of a title that is not in the library. The server would send TMDB's.
@@ -26,15 +68,7 @@ async fn picture(
     params: Params,
     Path((kind, id, file)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
-    // A bad or expired link is a missing picture, not an authentication failure.
-    let gone = || Problem::not_found("This artwork link is not valid any more.");
-    let signed = params
-        .get("exp")
-        .zip(params.get("sig"))
-        .is_some_and(|(exp, sig)| art::signature_is_valid(uri.path(), exp, sig));
-    if !signed {
-        return Err(gone());
-    }
+    check_link(&uri, &params)?;
     let kind = ArtKind::from_name(&kind).ok_or_else(gone)?;
     let width: u32 = file
         .strip_prefix('w')
@@ -43,9 +77,5 @@ async fn picture(
         .filter(|w| kind.ladder().contains(w))
         .ok_or_else(gone)?;
     let bytes = app.art.get(kind, &id, width).await.ok_or_else(Problem::internal)?;
-    Ok((
-        [(header::CONTENT_TYPE, kind.content_type()), (header::CACHE_CONTROL, "private, max-age=14400, immutable")],
-        bytes,
-    )
-        .into_response())
+    Ok(image(kind.content_type(), bytes))
 }
