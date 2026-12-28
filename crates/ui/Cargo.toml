@@ -7,7 +7,12 @@ publish.workspace = true
 description = "Tokens, springs, controls and icons of Rushes"
 
 [dependencies]
+artwork.workspace = true
 gpui.workspace = true
+image = { version = "0.25", default-features = false }
+library.workspace = true
+log.workspace = true
+unicode-segmentation = "1"
 
 [lints]
 workspace = true

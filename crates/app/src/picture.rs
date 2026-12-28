@@ -1,0 +1,112 @@
+//! The picture behind everything: stills that replace each other, and later the film.
+
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{App, Bounds, Pixels, Window, canvas, div, linear_color_stop, linear_gradient, point, px, rgb, rgba, size};
+use library::Art;
+use ui::anim::ease_out;
+use ui::art;
+
+use crate::layout::Box2;
+
+const FADE: Duration = Duration::from_millis(420);
+const SLIDE: Duration = Duration::from_millis(900);
+
+struct Still {
+    title: usize,
+    art: Option<Art>,
+    /// -1 when it comes from the left, 1 from the right.
+    side: f32,
+    born: Instant,
+}
+
+/// The stills on screen, the last one on top.
+#[derive(Default)]
+pub struct Picture {
+    stills: Vec<Still>,
+}
+
+impl Picture {
+    pub fn show(&mut self, title: usize, art: Option<Art>, side: f32) {
+        if self.stills.last().is_some_and(|s| s.title == title) {
+            return;
+        }
+        // A quick run through the row replaces the still that was only starting to show.
+        if self.stills.len() > 2 {
+            self.stills.remove(1);
+        }
+        let first = self.stills.is_empty();
+        let born = if first { Instant::now() - SLIDE } else { Instant::now() };
+        self.stills.push(Still { title, art, side, born });
+    }
+
+    /// Forgets the stills that are covered. Returns whether something still moves.
+    pub fn step(&mut self, reduced: bool) -> bool {
+        if let Some(covered) = self.stills.iter().rposition(|s| s.born.elapsed() >= FADE) {
+            self.stills.drain(..covered);
+        }
+        !reduced && self.stills.last().is_some_and(|s| s.born.elapsed() < SLIDE) || self.stills.len() > 1
+    }
+
+    pub fn render(&self, b: Box2, reduced: bool, window: &Window, cx: &App) -> impl IntoElement + use<> {
+        let layers = self.stills.iter().filter_map(|still| {
+            // Asked at the size of the window: a picture that moves must not be decoded again.
+            let view = window.viewport_size();
+            let image = art::get(still.art.as_ref()?, view.width.into(), view.height.into(), window, cx)?;
+            let since = still.born.elapsed().as_secs_f32();
+            let opacity = (since / FADE.as_secs_f32()).clamp(0., 1.);
+            let slide = if reduced { 0. } else { 1. - ease_out(since / SLIDE.as_secs_f32()) };
+            let (dx, grow, radius) = (still.side * 34. * slide, 1. + 0.05 * slide, b.r);
+            let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+                let natural = image.size(0);
+                let (w, h) = (natural.width.0 as f32, natural.height.0.max(1) as f32);
+                let ratio = (f32::from(bounds.size.width) / w).max(f32::from(bounds.size.height) / h) * grow;
+                let whole = size(px(w * ratio), px(h * ratio));
+                let at = point(
+                    bounds.origin.x - (whole.width - bounds.size.width) / 2. + px(dx),
+                    bounds.origin.y - (whole.height - bounds.size.height) / 2.,
+                );
+                let radii = gpui::Corners::all(px(radius));
+                if let Err(error) = window.paint_image(bounds, Bounds::new(at, whole), radii, image.clone(), 0, false) {
+                    log::warn!("the picture cannot be painted: {error}");
+                }
+            };
+            Some(div().absolute().inset_0().opacity(opacity).child(canvas(|_, _, _| (), paint).size_full()))
+        });
+        div()
+            .absolute()
+            .left(px(b.x))
+            .top(px(b.y))
+            .w(px(b.w))
+            .h(px(b.h))
+            .rounded(px(b.r))
+            .bg(rgb(0x000000))
+            .children(layers.collect::<Vec<_>>())
+    }
+}
+
+/// The only gradient of the app: it keeps the title readable. GPUI has two stops per gradient, so the left one is
+/// made of two.
+pub fn shade(opacity: f32) -> impl IntoElement {
+    let ramp = |angle, from: u32, to: u32| {
+        linear_gradient(angle, linear_color_stop(rgba(from), 0.), linear_color_stop(rgba(to), 1.))
+    };
+    div()
+        .absolute()
+        .inset_0()
+        .opacity(opacity)
+        .child(div().absolute().left_0().top_0().h_full().w(gpui::relative(0.38)).bg(ramp(90., 0x000000bb, 0x00000077)))
+        .child(
+            div()
+                .absolute()
+                .left(gpui::relative(0.38))
+                .top_0()
+                .h_full()
+                .w(gpui::relative(0.28))
+                .bg(ramp(90., 0x00000077, 0x00000000)),
+        )
+        .child(
+            div().absolute().left_0().bottom_0().w_full().h(gpui::relative(0.62)).bg(ramp(0., 0x000000aa, 0x00000000)),
+        )
+}

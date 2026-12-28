@@ -18,6 +18,9 @@ impl Tune {
     pub const RAIL: Self = Self::new(300., 0.76);
     pub const PANEL: Self = Self::new(320., 0.8);
     pub const NAV: Self = Self::new(300., 0.72);
+    pub const SCROLL: Self = Self::new(260., 0.95);
+    /// Opacities: quick, and never past their goal.
+    pub const FADE: Self = Self::new(320., 1.);
 
     pub const fn new(stiffness: f32, ratio: f32) -> Self {
         Self { stiffness, ratio }
@@ -82,6 +85,12 @@ impl Spring {
     /// Adds speed, in units per second: the release of a drag, or a small push.
     pub fn kick(&mut self, velocity: f32) {
         self.state.velocity += velocity;
+    }
+
+    /// Moves the origin: position and goal change together, speed stays.
+    pub fn shift(&mut self, by: f32) {
+        self.goal += by;
+        self.state.position += by;
     }
 
     pub fn at_rest(&self) -> bool {
