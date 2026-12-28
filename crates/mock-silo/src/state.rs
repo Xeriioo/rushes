@@ -1,0 +1,376 @@
+//! What the server knows: the immutable catalog, and everything a client can change.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::art::Art;
+use crate::data::{Catalog, Node};
+use crate::media::Media;
+use crate::{Error, Options};
+
+/// What `POST /playback/start` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackMode {
+    /// The file as it is, with range requests.
+    #[default]
+    Direct,
+    /// `201` with a refusal.
+    Refuse,
+    /// A plan that says it transcodes; it points at the same file.
+    Transcode,
+    /// A plan whose stream fails until the client replans.
+    FailThenRepair,
+}
+
+/// One received request.
+#[derive(Debug, Clone, Serialize)]
+pub struct LogEntry {
+    pub method: String,
+    pub path: String,
+    /// 0 when the connection was dropped without an answer.
+    pub status: u16,
+}
+
+pub(crate) const LOG_LIMIT: usize = 2000;
+
+#[derive(Default)]
+pub(crate) struct Switches {
+    pub slow: Option<Duration>,
+    pub failures: Vec<Failure>,
+    pub playback: PlaybackMode,
+}
+
+pub(crate) struct Failure {
+    pub path: String,
+    pub status: u16,
+    pub times: u32,
+}
+
+pub(crate) struct Session {
+    pub refresh_generation: u64,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeviceStatus {
+    Pending,
+    Approved,
+    Consumed,
+    Canceled,
+    Expired,
+}
+
+pub(crate) struct DeviceLogin {
+    pub device_code: String,
+    pub status: DeviceStatus,
+    pub started: Timestamp,
+    pub expires: Timestamp,
+}
+
+#[derive(Default)]
+pub(crate) struct PinAttempts {
+    pub wrong: u32,
+    pub window_ends: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(crate) struct Progress {
+    pub position: f64,
+    pub duration: f64,
+    pub completed: bool,
+    pub updated_at: Timestamp,
+}
+
+/// What belongs to one household profile.
+#[derive(Default, Clone)]
+pub(crate) struct ProfileData {
+    pub progress: BTreeMap<String, Progress>,
+    pub watchlist: BTreeMap<String, Timestamp>,
+    pub favorites: BTreeMap<String, Timestamp>,
+}
+
+/// Past this share of the runtime a title counts as watched.
+const COMPLETED_AT: f64 = 0.9;
+
+impl ProfileData {
+    /// Keeps a resume position; a report older than what is stored is ignored.
+    pub fn record(&mut self, id: &str, position: f64, duration: f64, at: Timestamp) {
+        let done = duration > 0.0 && position >= duration * COMPLETED_AT;
+        let entry = self.progress.entry(id.to_owned()).or_insert(Progress {
+            position: 0.0,
+            duration,
+            completed: false,
+            updated_at: at,
+        });
+        if at >= entry.updated_at {
+            entry.position = if done { 0.0 } else { position };
+            entry.duration = duration;
+            entry.completed |= done;
+            entry.updated_at = at;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MediaRequest {
+    pub id: String,
+    pub media_type: String,
+    pub tmdb_id: u32,
+    pub title: String,
+    pub year: Option<u16>,
+    pub overview: String,
+    pub seasons: Vec<u32>,
+    pub profile: String,
+    pub created: Timestamp,
+    /// When the download begins; before that the request is waiting.
+    pub downloads_from: Option<Timestamp>,
+    pub outcome: &'static str,
+}
+
+#[derive(Default)]
+pub(crate) struct Store {
+    pub sessions: HashMap<String, Session>,
+    pub revoked_before_us: i64,
+    pub serial: u64,
+    pub devices: Vec<DeviceLogin>,
+    pub pins: HashMap<String, PinAttempts>,
+    pub profiles: HashMap<String, ProfileData>,
+    pub requests: Vec<MediaRequest>,
+    pub log: VecDeque<LogEntry>,
+}
+
+impl Store {
+    pub fn next_serial(&mut self) -> u64 {
+        self.serial += 1;
+        self.serial
+    }
+
+    pub fn profile(&mut self, id: &str) -> &mut ProfileData {
+        self.profiles.entry(id.to_owned()).or_default()
+    }
+
+    pub fn record(&mut self, method: &str, path: &str, status: u16) {
+        if self.log.len() >= LOG_LIMIT {
+            self.log.pop_front();
+        }
+        self.log.push_back(LogEntry { method: method.to_owned(), path: path.to_owned(), status });
+    }
+}
+
+pub(crate) struct App {
+    pub options: Options,
+    pub catalog: Catalog,
+    pub art: Art,
+    pub media: Media,
+    store: Mutex<Store>,
+    switches: Mutex<Switches>,
+    pub offline: watch::Sender<bool>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic in one handler must not take the whole server down with it.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl App {
+    pub fn new(options: Options) -> Result<Self, Error> {
+        let media = Media::new(options.media_dir.clone());
+        let catalog = Catalog::load(options.extra_titles)?;
+        let mut store = Store::default();
+        seed(&mut store, &catalog, &media, &options);
+        Ok(Self {
+            options,
+            catalog,
+            art: Art::default(),
+            media,
+            store: Mutex::new(store),
+            switches: Mutex::new(Switches::default()),
+            offline: watch::Sender::new(false),
+        })
+    }
+
+    pub fn store(&self) -> MutexGuard<'_, Store> {
+        lock(&self.store)
+    }
+
+    pub fn switches(&self) -> MutexGuard<'_, Switches> {
+        lock(&self.switches)
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.offline.send_replace(offline);
+    }
+
+    pub fn is_offline(&self) -> bool {
+        *self.offline.borrow()
+    }
+
+    pub fn add_failure(&self, path: &str, status: u16, times: u32) {
+        let mut switches = self.switches();
+        switches.failures.retain(|f| f.path != path);
+        if times > 0 {
+            switches.failures.push(Failure { path: path.to_owned(), status, times });
+        }
+    }
+
+    /// The status to answer instead of serving `path`, counting the use down.
+    pub fn take_failure(&self, path: &str) -> Option<u16> {
+        let mut switches = self.switches();
+        let found = switches
+            .failures
+            .iter_mut()
+            .find(|f| f.path.strip_suffix('*').map_or(f.path == path, |prefix| path.starts_with(prefix)))?;
+        found.times -= 1;
+        let status = found.status;
+        switches.failures.retain(|f| f.times > 0);
+        Some(status)
+    }
+
+    pub fn approve_pending(&self) -> bool {
+        let now = Timestamp::now();
+        let mut any = false;
+        for device in &mut self.store().devices {
+            if device.status == DeviceStatus::Pending && device.expires > now {
+                device.status = DeviceStatus::Approved;
+                any = true;
+            }
+        }
+        any
+    }
+
+    pub fn expire_tokens(&self) {
+        self.store().revoked_before_us = Timestamp::now().as_microsecond();
+    }
+
+    /// Runtime of what `id` names, in seconds: the length of the file behind it when there is one.
+    pub fn duration_of(&self, node: Node<'_>) -> f64 {
+        duration_of(&self.media, node)
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let store = self.store();
+        let profiles: serde_json::Map<String, Value> = store
+            .profiles
+            .iter()
+            .map(|(id, p)| {
+                (
+                    id.clone(),
+                    json!({
+                        "progress": p.progress,
+                        "watchlist": p.watchlist.keys().collect::<Vec<_>>(),
+                        "favorites": p.favorites.keys().collect::<Vec<_>>(),
+                    }),
+                )
+            })
+            .collect();
+        let requests: Vec<Value> = store
+            .requests
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "media_type": r.media_type,
+                    "tmdb_id": r.tmdb_id,
+                    "title": r.title,
+                    "seasons": r.seasons,
+                })
+            })
+            .collect();
+        json!({
+            "profiles": profiles,
+            "requests": requests,
+            "playback_sessions": [],
+        })
+    }
+}
+
+pub(crate) fn duration_of(media: &Media, node: Node<'_>) -> f64 {
+    media.duration(node.media_name()).unwrap_or_else(|| f64::from(node.minutes()) * 60.0)
+}
+
+/// Timestamps as the server writes them: UTC, millisecond precision.
+pub(crate) fn stamp(time: Timestamp) -> String {
+    time.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+pub(crate) fn hours_ago(hours: i64) -> Timestamp {
+    let now = Timestamp::now();
+    now.checked_sub(SignedDuration::from_hours(hours)).unwrap_or(now)
+}
+
+/// Gives the first profile a life: things half watched, a list, requests under way.
+fn seed(store: &mut Store, catalog: &Catalog, media: &Media, options: &Options) {
+    let Some(primary) = catalog.profiles.first() else {
+        return;
+    };
+    let data = store.profile(&primary.id);
+    for entry in &catalog.seed.progress {
+        if let Some(node) = catalog.find(&entry.item) {
+            let duration = duration_of(media, node);
+            data.progress.insert(
+                entry.item.clone(),
+                Progress {
+                    position: (duration * entry.fraction).floor(),
+                    duration,
+                    completed: false,
+                    updated_at: hours_ago(entry.hours_ago),
+                },
+            );
+        }
+    }
+    for (age, id) in (0_i64..).zip(&catalog.seed.watched) {
+        if let Some(node) = catalog.find(id) {
+            data.progress.insert(
+                id.clone(),
+                Progress {
+                    position: 0.0,
+                    duration: duration_of(media, node),
+                    completed: true,
+                    updated_at: hours_ago(200 + age * 24),
+                },
+            );
+        }
+    }
+    for (age, id) in (0_i64..).zip(&catalog.seed.watchlist) {
+        data.watchlist.insert(id.clone(), hours_ago(30 + age * 40));
+    }
+    for (age, id) in (0_i64..).zip(&catalog.seed.favorites) {
+        data.favorites.insert(id.clone(), hours_ago(60 + age * 40));
+    }
+
+    // One request per stage of its life: waiting, downloading, arrived.
+    let half = SignedDuration::try_from(options.download_time / 2).unwrap_or_default();
+    let halfway = Timestamp::now().checked_sub(half).ok();
+    let mut add = |media_type: &str, tmdb_id, title: &str, year, overview: &str, age, downloads_from| {
+        let id = format!("req-{}", store.next_serial());
+        store.requests.push(MediaRequest {
+            id,
+            media_type: media_type.to_owned(),
+            tmdb_id,
+            title: title.to_owned(),
+            year,
+            overview: overview.to_owned(),
+            seasons: (media_type == "series").then_some(1).into_iter().collect(),
+            profile: primary.id.clone(),
+            created: hours_ago(age),
+            downloads_from,
+            outcome: "active",
+        });
+    };
+    for (tmdb_id, age, downloads_from) in [(910_003, 1, None), (920_001, 5, halfway)] {
+        if let Some(r) = catalog.requestable.iter().find(|r| r.tmdb_id == tmdb_id) {
+            add(&r.kind, tmdb_id, &r.title, r.year, &r.overview, age, downloads_from);
+        }
+    }
+    if let Some(t) = catalog.title("rivage-numero-deux") {
+        add(t.kind.as_str(), t.tmdb_id, &t.title, t.year, &t.overview, 72, Some(hours_ago(70)));
+    }
+}
