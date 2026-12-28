@@ -59,12 +59,36 @@ impl Page {
     }
 }
 
-/// Where a title page was opened from, to go back there.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A place the user went on from, to go back there as it was.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Place {
+    pub view: View,
     pub open: bool,
     pub page: Page,
     pub sy: f32,
+    /// The title, its tab, its season and how far its cards were scrolled.
+    pub current: usize,
+    pub tab: Option<Tab>,
+    pub season: Option<u32>,
+    pub tx: f32,
+    pub person: Option<String>,
+}
+
+/// What the page of a title shows under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Scenes,
+    Cast,
+    Details,
+}
+
+/// The cards under a title: scenes, people or episodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Strip {
+    /// Changes with what the cards show, so that new ones come in.
+    pub version: u64,
+    pub count: usize,
+    pub people: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -93,11 +117,21 @@ pub struct State {
     /// Title under the pointer in an open page.
     pub hot: Option<usize>,
     pub rail_open: bool,
-    pub from: Option<Place>,
+    /// The way back, the last place on top.
+    pub trail: Vec<Place>,
     /// Top of the line of recent posters in the home page.
     pub recent_top: f32,
-    /// Tab of the title page.
-    pub tab: usize,
+    /// Tab of the title page. None is the first one there is.
+    pub tab: Option<Tab>,
+    /// Season of the title page. None is the one to go on with.
+    pub season: Option<u32>,
+    pub strip: Strip,
+    /// Scroll of the cards of the title page, and the one under the pointer.
+    pub tx: f32,
+    pub hot_card: Option<usize>,
+    /// Whose page is open, and their titles.
+    pub person: Option<String>,
+    pub starring: Vec<usize>,
 }
 
 impl State {
@@ -118,7 +152,7 @@ impl State {
         self.sy = 0.;
         self.query.clear();
         self.hot = None;
-        self.from = None;
+        self.trail.clear();
         self.idle = false;
     }
 
@@ -137,6 +171,13 @@ impl State {
             self.view = View::Home;
         }
         self.hot = self.hot.and_then(&to);
+        self.trail.retain_mut(|place| match to(place.current) {
+            Some(title) => {
+                place.current = title;
+                true
+            }
+            None => place.view == View::Home && place.person.is_none(),
+        });
         // The same posters in the same places must not appear again.
         self.list = self.list.iter().filter_map(|&t| to(t)).collect();
     }
@@ -147,10 +188,27 @@ impl State {
         self.sy = 0.;
         self.hot = None;
         self.query.clear();
+        self.trail.clear();
+        // The picture is again the one of the poster that stands out.
+        self.focus(self.focus);
+    }
+
+    fn here(&self) -> Place {
+        Place {
+            view: self.view,
+            open: self.open,
+            page: self.page,
+            sy: self.sy,
+            current: self.current,
+            tab: self.tab,
+            season: self.season,
+            tx: self.tx,
+            person: self.person.clone(),
+        }
     }
 
     pub fn open_title(&mut self, title: usize) {
-        self.from = Some(Place { open: self.open, page: self.page, sy: self.sy });
+        self.trail.push(self.here());
         self.current = title;
         if let Some(k) = self.row.iter().position(|&t| t == title) {
             self.focus = k;
@@ -159,18 +217,33 @@ impl State {
         self.open = false;
         self.idle = false;
         self.hot = None;
-        self.tab = 0;
+        (self.tab, self.season, self.tx, self.hot_card) = (None, None, 0., None);
     }
 
-    /// Leaves the title page for where it was opened from.
-    pub fn leave_title(&mut self) {
+    /// Opens the page of somebody, from a title.
+    pub fn open_person(&mut self, person: String) {
+        self.trail.push(self.here());
+        self.person = Some(person);
         self.view = View::Home;
+        self.open = true;
+        self.page = Page::Person;
+        self.sy = 0.;
+        (self.hot, self.hot_card) = (None, None);
+    }
+
+    /// Back to where this title or this person was opened from.
+    pub fn back(&mut self) {
         self.scenes = false;
-        match self.from.take() {
-            Some(place) => (self.open, self.page, self.sy) = (place.open, place.page, place.sy),
-            None => self.open = false,
-        }
-        if !self.open {
+        (self.hot, self.hot_card) = (None, None);
+        let Some(place) = self.trail.pop() else {
+            self.view = View::Home;
+            return self.close_drawer();
+        };
+        (self.view, self.open, self.page, self.sy) = (place.view, place.open, place.page, place.sy);
+        (self.tab, self.season, self.tx, self.person) = (place.tab, place.season, place.tx, place.person);
+        if self.view == View::Title || self.page == Page::Person {
+            self.current = place.current;
+        } else if !self.open {
             self.focus(self.focus);
         }
     }
@@ -181,6 +254,7 @@ impl State {
             Page::Films => library.wall(Kind::Film, &self.query, self.sort),
             Page::Series => library.wall(Kind::Series, &self.query, self.sort),
             Page::Home => recent.to_vec(),
+            Page::Person => self.starring.clone(),
             _ => Vec::new(),
         };
         if list != self.list {
@@ -205,7 +279,7 @@ mod tests {
         s.sy = 500.;
         s.open_title(9);
         assert_eq!((s.view, s.open, s.current), (View::Title, false, 9));
-        s.leave_title();
+        s.back();
         assert_eq!((s.view, s.open, s.page, s.sy), (View::Home, true, Page::Films, 500.));
     }
 
@@ -214,8 +288,28 @@ mod tests {
         let mut s = home();
         s.focus(1);
         s.open_title(5);
-        s.leave_title();
+        s.back();
         assert_eq!((s.view, s.open, s.current, s.focus), (View::Home, false, 5, 1));
+    }
+
+    #[test]
+    fn every_step_of_the_way_is_undone() {
+        let mut s = home();
+        s.go(Page::Films);
+        s.sy = 500.;
+        s.open_title(9);
+        (s.tab, s.tx) = (Some(Tab::Cast), 300.);
+        s.open_person("p".into());
+        assert_eq!((s.view, s.open, s.page), (View::Home, true, Page::Person));
+        s.open_title(12);
+        s.back();
+        assert_eq!((s.page, s.person.as_deref(), s.current), (Page::Person, Some("p"), 9));
+        s.back();
+        assert_eq!((s.view, s.current, s.tab, s.tx), (View::Title, 9, Some(Tab::Cast), 300.));
+        s.back();
+        assert_eq!((s.view, s.open, s.page, s.sy), (View::Home, true, Page::Films, 500.));
+        s.close_drawer();
+        assert_eq!(s.current, 4, "the picture is the one of the row again");
     }
 
     #[test]

@@ -158,7 +158,7 @@ impl Backend {
         let images = self.images.clone();
         move |art| match art {
             Art::File(path) => Ok(std::fs::read(path)?),
-            Art::Silo(address) => images.get(address),
+            Art::Silo(address) | Art::Part(address, _) => images.get(address),
             Art::Welcome => Ok(WELCOME.to_vec()),
         }
     }
@@ -179,6 +179,19 @@ impl Backend {
             runtime.spawn(async move { _ = send.send(work.await) });
         }
         async move { receive.await.ok() }
+    }
+
+    /// Reads the library again and shows it.
+    pub fn show_again(&self) {
+        if let Some(db) = self.db.clone() {
+            let news = self.news.clone();
+            self.spawn_blocking(move || show(&db, &news));
+        }
+    }
+
+    /// What the window reads and marks. None with the sample content.
+    pub fn db(&self) -> Option<Db> {
+        self.db.clone()
     }
 
     // ---- account -------------------------------------------------------------------------

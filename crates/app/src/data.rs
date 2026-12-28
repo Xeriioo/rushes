@@ -1,5 +1,6 @@
 //! What the home page shows, computed from the library.
 
+use library::sheet::Facts;
 use library::{Art, Library, Remote, Title};
 use silo::types::{CalendarEvent, MediaRequest};
 
@@ -190,13 +191,103 @@ pub fn left(t: &Title) -> String {
 
 /// `Denis Villeneuve, 2024, 2 h 46`.
 pub fn facts(t: &Title) -> String {
-    let long = length(t.minutes);
-    let long = if t.is_series() { format!("{} {long}", tr("épisodes de", "episodes of")) } else { long };
+    let long = match t.is_series() {
+        // An hour is still said in minutes for an episode.
+        true => format!("{} {:.0} min", tr("épisodes de", "episodes of"), t.minutes),
+        false => length(t.minutes),
+    };
     [t.by.clone(), if t.year > 0 { t.year.to_string() } else { String::new() }, long]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The details of a film, by name.
+pub fn details(t: &Title, facts: &Facts) -> Vec<(&'static str, String)> {
+    let unknown = || tr("Inconnu", "Unknown").to_owned();
+    let or_unknown = |s: String| if s.is_empty() { unknown() } else { s };
+    let resolution = match facts.resolution.as_str() {
+        "2160p" | "4k" | "4K" => "4K",
+        other => other,
+    };
+    let image = [resolution, if facts.hdr { "HDR" } else { "" }];
+    let image = image.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+    let from = match (&t.silo, &t.file) {
+        (Some(_), Some(_)) => format!("Silo, {}", tr("ce PC", "this PC")),
+        (None, Some(_)) => tr("Ce PC", "This PC").to_owned(),
+        _ => "Silo".to_owned(),
+    };
+    let none = || tr("Aucun", "None").to_owned();
+    let seen = match t.progress {
+        _ if t.seen => tr("Oui", "Yes"),
+        p if p > 0. => tr("En cours", "In progress"),
+        _ => tr("Jamais", "Never"),
+    };
+    vec![
+        (tr("Fichier", "File"), facts.file.clone().unwrap_or_else(|| t.title.clone())),
+        ("Image", or_unknown(image)),
+        (tr("Son", "Audio"), or_unknown(languages(&facts.sound))),
+        (
+            tr("Sous-titres", "Subtitles"),
+            Some(languages(&facts.subtitles)).filter(|s| !s.is_empty()).unwrap_or_else(none),
+        ),
+        (tr("Vient de", "Source"), from),
+        (tr("Réalisation", "Director"), or_unknown(t.by.clone())),
+        (tr("Sortie", "Released"), if t.year > 0 { t.year.to_string() } else { unknown() }),
+        (tr("Vu", "Watched"), seen.to_owned()),
+    ]
+}
+
+/// `Français, anglais`.
+fn languages(codes: &[String]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for name in codes.iter().map(|code| language(code)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let text = names.join(", ");
+    let mut letters = text.chars();
+    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+}
+
+/// The name of a language, from the two or three letters of a file.
+pub fn language(code: &str) -> String {
+    let (short, _) = code.split_once(['-', '_']).unwrap_or((code, ""));
+    let (fr, en) = match short.to_ascii_lowercase().as_str() {
+        "fr" | "fra" | "fre" => ("français", "French"),
+        "en" | "eng" => ("anglais", "English"),
+        "es" | "spa" => ("espagnol", "Spanish"),
+        "de" | "deu" | "ger" => ("allemand", "German"),
+        "it" | "ita" => ("italien", "Italian"),
+        "pt" | "por" => ("portugais", "Portuguese"),
+        "nl" | "nld" | "dut" => ("néerlandais", "Dutch"),
+        "ja" | "jpn" => ("japonais", "Japanese"),
+        "ko" | "kor" => ("coréen", "Korean"),
+        "zh" | "zho" | "chi" => ("chinois", "Chinese"),
+        "ru" | "rus" => ("russe", "Russian"),
+        "uk" | "ukr" => ("ukrainien", "Ukrainian"),
+        "pl" | "pol" => ("polonais", "Polish"),
+        "cs" | "ces" | "cze" => ("tchèque", "Czech"),
+        "sv" | "swe" => ("suédois", "Swedish"),
+        "no" | "nor" | "nob" => ("norvégien", "Norwegian"),
+        "da" | "dan" => ("danois", "Danish"),
+        "fi" | "fin" => ("finnois", "Finnish"),
+        "is" | "isl" | "ice" => ("islandais", "Icelandic"),
+        "tr" | "tur" => ("turc", "Turkish"),
+        "ar" | "ara" => ("arabe", "Arabic"),
+        "he" | "heb" => ("hébreu", "Hebrew"),
+        "hi" | "hin" => ("hindi", "Hindi"),
+        "th" | "tha" => ("thaï", "Thai"),
+        "vi" | "vie" => ("vietnamien", "Vietnamese"),
+        "el" | "ell" | "gre" => ("grec", "Greek"),
+        "hu" | "hun" => ("hongrois", "Hungarian"),
+        "ro" | "ron" | "rum" => ("roumain", "Romanian"),
+        "br" | "bre" => ("breton", "Breton"),
+        _ => return code.to_uppercase(),
+    };
+    tr(fr, en).to_owned()
 }
 
 /// `Finit à 23 h 40`, for a film started now.

@@ -9,7 +9,7 @@ use ui::theme::{Type, over, theme};
 use super::Screen;
 use crate::layout::{self, POSTER_H};
 use crate::motion::Poster;
-use crate::state::View;
+use crate::state::{Page, View};
 
 /// Posters are decoded once, at their largest size: the one of the title page.
 const DECODED: (f32, f32) = (200., 300.);
@@ -51,6 +51,7 @@ impl Screen {
         let image = film.poster.as_ref().and_then(|a| art::get(a, DECODED.0, DECODED.1, window, cx));
         let missing = image.is_none() && poster.caption.alpha() < 0.5;
         let caption = poster.caption.alpha();
+        let wide = if self.shown == Page::Person { layout::SHELF_W } else { layout::POSTER_W };
         let bar = (film.progress > 0.).then(|| {
             let (inset, height) = (8. * s, 4. * s);
             div()
@@ -90,7 +91,7 @@ impl Screen {
                         .top(px(POSTER_H * s + 9.))
                         .opacity(caption)
                         // A hair more than the poster: a title that just fits is not cut.
-                        .child(line::medium(film.title.clone().into(), 13., layout::POSTER_W + 6., t.fg.into())),
+                        .child(line::medium(film.title.clone().into(), 13., wide + 6., t.fg.into())),
                 )
             });
         Some(element.into_any_element())

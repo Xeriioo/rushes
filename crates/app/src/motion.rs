@@ -7,7 +7,7 @@ use ui::anim::MAX_STEP;
 use ui::spring::{Spring, Tune};
 
 use crate::layout::{self, Box2, Frame, Goals, POSTER_H, POSTER_W};
-use crate::state::{State, View};
+use crate::state::{State, Strip, View};
 
 /// A poster that is on screen, or leaving it.
 pub struct Poster {
@@ -65,6 +65,12 @@ impl Poster {
     }
 }
 
+/// A card under a title. Its place in the line is known: only its height and its size move.
+pub struct Card {
+    pub y: Spring,
+    pub scale: Spring,
+}
+
 pub struct Motion {
     pub drawer: Spring,
     pub picture: [Spring; 5],
@@ -93,6 +99,10 @@ pub struct Motion {
     /// How far the closed drawer is dragged: posters of the row ride on it.
     pub lift: Spring,
     pub posters: HashMap<usize, Poster>,
+    pub cards: Vec<Card>,
+    /// Scroll of the cards.
+    pub tx: Spring,
+    strip: Strip,
     pub frame: Frame,
     last: Option<Instant>,
     seen: Seen,
@@ -139,6 +149,9 @@ impl Motion {
             sy: Spring::px(state.sy, Tune::SCROLL),
             lift: Spring::px(0., Tune::DRAWER),
             posters: HashMap::new(),
+            cards: Vec::new(),
+            tx: Spring::px(0., Tune::SCROLL),
+            strip: Strip::default(),
             frame,
             last: None,
             seen: Seen::default(),
@@ -165,6 +178,46 @@ impl Motion {
         let g = layout::layout(state, frame, aspect);
         self.aim_parts(&g, resized);
         self.aim_posters(state, frame);
+        self.aim_cards(state, frame);
+    }
+
+    fn aim_cards(&mut self, s: &State, f: Frame) {
+        let shown = s.view == View::Title;
+        if self.strip.version != s.strip.version {
+            self.cards.clear();
+            self.tx.jump(s.tx);
+        }
+        self.strip = s.strip;
+        self.tx.goal = s.tx;
+        let first = (self.tx.get() / layout::card_step(s.strip.people)).max(0.) as usize;
+        self.cards.truncate(s.strip.count);
+        while shown && self.cards.len() < s.strip.count {
+            let k = self.cards.len();
+            let tune = Tune::scene(k.saturating_sub(first));
+            let y = Spring::px(layout::card_top(false, k.saturating_sub(first), f), tune);
+            self.cards.push(Card { y, scale: Spring::unit(1., Tune::PANEL) });
+        }
+        for (k, card) in self.cards.iter_mut().enumerate() {
+            card.y.goal = layout::card_top(shown, k.saturating_sub(first), f);
+            card.scale.goal = if shown && s.hot_card == Some(k) { 1.04 } else { 1. };
+        }
+    }
+
+    /// Left edge of a card in the window.
+    pub fn card_x(&self, k: usize) -> f32 {
+        layout::LEFT + k as f32 * layout::card_step(self.strip.people) - self.tx.get()
+    }
+
+    /// The card under a point of the window.
+    pub fn card_at(&self, x: f32, y: f32) -> Option<usize> {
+        let (w, h) = match self.strip.people {
+            true => (layout::MEMBER_W, layout::FACE_H),
+            false => (layout::CARD_W, layout::CARD_H),
+        };
+        let k = (x - self.card_x(0)) / layout::card_step(self.strip.people);
+        let k = (k >= 0.).then_some(k as usize)?;
+        let top = self.cards.get(k)?.y.get();
+        (x < self.card_x(k) + w && (top..top + h).contains(&y)).then_some(k)
     }
 
     fn aim_parts(&mut self, g: &Goals, resized: bool) {
@@ -282,7 +335,10 @@ impl Motion {
     }
 
     fn advance(&mut self, state: &State, dt: f32, reduced: bool) -> bool {
-        let mut moving = false;
+        let mut moving = self.tx.step(dt, reduced);
+        for card in &mut self.cards {
+            moving |= card.y.step(dt, reduced) | card.scale.step(dt, reduced);
+        }
         let scrolling = self.sx.step(dt, reduced) | self.sy.step(dt, reduced);
         if scrolling {
             // Posters come and go with the scroll.
@@ -459,6 +515,39 @@ mod tests {
         }
         settle(&mut m, &s);
         assert!(m.posters.len() <= 54, "{}", m.posters.len());
+    }
+
+    #[test]
+    fn cards_come_and_go_without_a_jump() {
+        let mut s = state(100);
+        let mut m = Motion::new(&s, F, 2.4);
+        settle(&mut m, &s);
+        s.strip = Strip { version: 1, count: 40, people: false };
+        let mut tops: Vec<f32> = Vec::new();
+        for i in 0..200 {
+            if i % 9 == 0 {
+                if s.view == View::Title {
+                    s.back()
+                } else {
+                    s.open_title(3)
+                }
+                m.aim(&s, F, 2.4);
+            }
+            m.advance(&s, DT, false);
+            let now: Vec<f32> = m.cards.iter().map(|c| c.y.get()).collect();
+            assert!(tops.iter().zip(&now).all(|(a, b)| (a - b).abs() < 90.));
+            tops = now;
+        }
+        if s.view != View::Title {
+            s.open_title(3);
+        }
+        m.aim(&s, F, 2.4);
+        settle(&mut m, &s);
+        assert_eq!((m.card_at(110., 750.), m.card_at(350., 750.), m.card_at(320., 750.)), (Some(0), Some(1), None));
+        s.back();
+        m.aim(&s, F, 2.4);
+        settle(&mut m, &s);
+        assert!(m.cards.iter().all(|c| c.y.get() > F.h));
     }
 
     #[test]

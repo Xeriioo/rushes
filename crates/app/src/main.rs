@@ -73,7 +73,7 @@ fn main() {
 fn fetch(art: &Art) -> Result<Vec<u8>, artwork::Error> {
     match art {
         Art::File(path) => Ok(std::fs::read(path)?),
-        Art::Silo(_) => Err(artwork::Error::Missing),
+        Art::Silo(_) | Art::Part(..) => Err(artwork::Error::Missing),
         Art::Welcome => Ok(backend::WELCOME.to_vec()),
     }
 }

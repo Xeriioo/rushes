@@ -98,14 +98,18 @@ impl Screen {
                 out.push(block(0., y, heading(tr("Tes demandes", "Your requests"))));
                 let rows = self.home.requests.iter().take(LISTED).enumerate();
                 let last = self.home.requests.len().min(LISTED) - 1;
-                let rows = rows.map(|(i, r)| self.request_row(r, i == last, window, cx)).collect::<Vec<_>>();
+                let rows = rows
+                    .map(|(i, r)| opens(("request", i), r.title, self.request_row(r, i == last, window, cx), cx))
+                    .collect::<Vec<_>>();
                 out.push(block(0., y + 32., div().w(px(half)).children(rows).into_any_element()));
             }
             if !self.home.soon.is_empty() {
                 out.push(block(right, y, heading(tr("Bientôt", "Coming soon"))));
                 let last = self.home.soon.len().min(LISTED) - 1;
                 let rows = self.home.soon.iter().take(LISTED).enumerate();
-                let rows = rows.map(|(i, r)| self.soon_row(r, i == last, window, cx)).collect::<Vec<_>>();
+                let rows = rows
+                    .map(|(i, r)| opens(("soon", i), r.title, self.soon_row(r, i == last, window, cx), cx))
+                    .collect::<Vec<_>>();
                 out.push(block(right, y + 32., div().w(px(half)).children(rows).into_any_element()));
             }
         }
@@ -270,6 +274,15 @@ impl Screen {
             )
             .child(div().flex_none().body(14.5).text_color(t.muted).child(r.date.clone()))
     }
+}
+
+/// A row that opens the page of its title, when the library has it.
+fn opens(id: (&'static str, usize), title: Option<usize>, row: gpui::Div, cx: &mut Context<Screen>) -> AnyElement {
+    let Some(title) = title else { return row.into_any_element() };
+    row.id(id)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| this.open_title(title, window, cx)))
+        .into_any_element()
 }
 
 /// The scene where the film was left, or one from its middle.

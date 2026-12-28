@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::model::{Art, Kind, Library, Scene, Title};
+use crate::model::{Art, Kind, Library, Next, Scene, Title};
 use crate::sheet::{Episode, Member, Season, SeasonState, Sheet};
 
 #[derive(Deserialize)]
@@ -82,7 +82,7 @@ pub fn load(root: &Path) -> io::Result<Library> {
     let mut library = Library::new(titles.collect());
     library.resume = library.started();
     for t in &library.titles {
-        let mut sheet = Sheet { id: t.id.clone(), scenes: t.scenes.clone(), ..Default::default() };
+        let mut sheet = Sheet { id: t.id.clone(), scenes: t.scenes.clone(), read: true, ..Default::default() };
         sheet.facts.resolution = "1080p".into();
         for language in ["fr", "en"] {
             sheet.facts.sound.push(language.into());
@@ -98,6 +98,11 @@ pub fn load(root: &Path) -> io::Result<Library> {
     }
     for e in sample.episodes {
         let image = file(e.image);
+        if e.number == 4
+            && let Some(title) = library.titles.iter_mut().find(|t| t.id == e.title && t.progress > 0.)
+        {
+            title.next = Some(Next { id: format!("{}-4", e.title), season: e.season, number: 4 });
+        }
         let Some(sheet) = library.sheets.get_mut(&e.title) else { continue };
         if sheet.seasons.is_empty() {
             let state = |n| if n == e.season { SeasonState::Here } else { SeasonState::Missing };

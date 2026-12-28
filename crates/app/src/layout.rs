@@ -1,7 +1,7 @@
 //! Where everything is. A pure function of the state and of the window: the motion follows, screens never decide.
 //! Numbers are those of the prototype at 1440 × 900 (design/DESIGN.md), anchored to the edge they belong to.
 
-use crate::state::{Page, State, View};
+use crate::state::{Page, State, Strip, View};
 
 pub const LEFT: f32 = 100.;
 pub const RIGHT: f32 = 40.;
@@ -18,7 +18,8 @@ const PEEK: f32 = 232.;
 const OPEN_TOP: f32 = 148.;
 const SETTINGS_TOP: f32 = 300.;
 /// Collections and people: larger posters, four per row.
-const SHELF_SCALE: f32 = 190. / POSTER_W;
+pub const SHELF_W: f32 = 190.;
+const SHELF_SCALE: f32 = SHELF_W / POSTER_W;
 const SHELF_PITCH: f32 = 206.;
 const SHELF_ROW: f32 = 340.;
 
@@ -264,6 +265,38 @@ pub fn row_follow(sx: f32, k: usize, count: usize, f: Frame) -> f32 {
 /// The poster of the title page.
 pub fn title_poster(f: Frame) -> Poster {
     Poster { x: LEFT, y: f.h - 566., scale: 200. / POSTER_W, opacity: 1., caption: 0. }
+}
+
+pub const CARD_W: f32 = 212.;
+pub const CARD_H: f32 = 119.;
+/// The photo of somebody, and the card with their name next to it.
+pub const FACE_W: f32 = 88.;
+pub const FACE_H: f32 = 128.;
+pub const MEMBER_W: f32 = 205.;
+
+/// Distance between two cards of the title page.
+pub fn card_step(people: bool) -> f32 {
+    if people { 222. } else { 226. }
+}
+
+/// Top of the cards of the title page. The number `k`, counted from the first that shows, leaves last.
+pub fn card_top(shown: bool, k: usize, f: Frame) -> f32 {
+    if shown { f.h - 162. } else { f.h + 90. + 12. * k.min(8) as f32 }
+}
+
+/// How far the cards scroll.
+pub fn cards_max(strip: Strip, f: Frame) -> f32 {
+    (strip.count as f32 * card_step(strip.people) - 14. - f.content()).max(0.)
+}
+
+/// How far the page of somebody with `count` titles scrolls.
+pub fn person_max(count: usize, f: Frame) -> f32 {
+    let lines = count.div_ceil(person_columns(f)) as f32;
+    (158. + lines * SHELF_ROW - (f.h - OPEN_TOP)).max(0.)
+}
+
+fn person_columns(f: Frame) -> usize {
+    (((f.content() - 310. + 16.) / SHELF_PITCH) as usize).max(1)
 }
 
 /// Past a limit, the finger moves more than the object.

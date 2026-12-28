@@ -19,6 +19,8 @@ pub struct Sheet {
     pub facts: Facts,
     pub seasons: Vec<Season>,
     pub episodes: Vec<Episode>,
+    /// The server told what is in the title, once at least.
+    pub read: bool,
 }
 
 /// Somebody, in a title.
@@ -145,6 +147,7 @@ impl Db {
         {
             sheet.scenes = chapters(file);
             sheet.facts = facts(file, detail.genres.clone());
+            sheet.read = true;
         }
         if sheet.scenes.is_empty()
             && let Some(tiles) = self.note::<WatchTrickplay>(&tiles_note(id))?
@@ -152,6 +155,14 @@ impl Db {
             sheet.scenes = tiles_scenes(&tiles, title.minutes);
         }
         Ok(sheet)
+    }
+
+    /// A season was asked for.
+    pub fn ask(&self, series: &str, season: u32) -> Result<()> {
+        let mut known = self.note::<Vec<(u32, SeasonState)>>(&seasons_note(series))?.unwrap_or_default();
+        known.retain(|(number, _)| *number != season);
+        known.push((season, SeasonState::Requested));
+        self.set_note(&seasons_note(series), &known)
     }
 
     /// Somebody, and the titles of the library known to have them.
