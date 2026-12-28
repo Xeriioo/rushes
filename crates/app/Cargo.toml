@@ -1,0 +1,20 @@
+[package]
+name = "rushes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Films and series, from Silo and from this PC"
+
+[dependencies]
+artwork.workspace = true
+env_logger.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+jiff = "0.2"
+library.workspace = true
+log.workspace = true
+ui.workspace = true
+
+[lints]
+workspace = true

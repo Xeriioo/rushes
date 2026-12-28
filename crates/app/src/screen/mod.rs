@@ -1,0 +1,584 @@
+//! The window: turns what the user does into changes of the state, and draws what the springs say.
+
+mod home;
+mod parts;
+mod posters;
+
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{
+    Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, Subscription, Task, Window, div, px,
+};
+use library::Library;
+use library::model::Sort;
+use ui::anim::Entrance;
+use ui::input::Changed;
+use ui::{TextField, theme};
+
+use crate::data::Home;
+use crate::i18n::tr;
+use crate::layout::{self, Frame, resist};
+use crate::meter;
+use crate::motion::Motion;
+use crate::picture::{self, Picture};
+use crate::state::{Page, State, View};
+
+/// The pointer rests this long on a poster before the picture follows.
+const HOVER: Duration = Duration::from_millis(110);
+/// Without a sign of the user, everything leaves but the film.
+const IDLE: Duration = Duration::from_secs(20);
+/// Under this distance a press is a click.
+const SLOP: f32 = 7.;
+/// Between two wheel events that open or close the drawer.
+const WHEEL_PAUSE: Duration = Duration::from_millis(500);
+
+pub struct Screen {
+    library: Library,
+    home: Home,
+    state: State,
+    motion: Motion,
+    picture: Picture,
+    filter: Entity<TextField>,
+    focus: FocusHandle,
+    drag: Option<Drag>,
+    hover: Option<Task<()>>,
+    /// Poster of the row under the pointer.
+    hovered: Option<usize>,
+    /// Side the next picture comes from.
+    side: f32,
+    /// When the title of the picture last changed, and the page of the drawer.
+    title_in: Entrance,
+    page_in: Entrance,
+    last_page: Option<Page>,
+    /// The page last open: what the drawer still shows while it closes.
+    shown: Page,
+    last_input: Instant,
+    last_wheel: Instant,
+    pointer: Point<Pixels>,
+    _subscriptions: Vec<Subscription>,
+    _idle: Task<()>,
+}
+
+struct Drag {
+    from: (f32, f32),
+    scroll: (f32, f32),
+    axis: Option<Axis>,
+    last: f32,
+    /// Pixels per second, smoothed.
+    velocity: f32,
+    at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Axis {
+    Row,
+    Page,
+    Drawer,
+}
+
+impl Screen {
+    pub fn new(library: Library, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let home = Home::new(&library);
+        let mut state = State { row: home.row(), ..Default::default() };
+        state.focus(0);
+        state.list = home.recent.clone();
+        let size = window.viewport_size();
+        let frame = Frame { w: size.width.into(), h: size.height.into() };
+        let motion = Motion::new(&state, frame, ASPECT);
+        let filter = cx.new(|cx| TextField::new(tr("Titre ou réalisateur", "Title or director"), cx));
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let subscriptions = vec![
+            cx.subscribe(&filter, |this: &mut Self, filter, _: &Changed, cx| {
+                let query = filter.read(cx).text().to_string();
+                if query != this.state.query {
+                    this.state.query = query;
+                    this.state.sy = 0.;
+                    this.state.hot = None;
+                    this.changed(cx);
+                }
+            }),
+            cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
+        ];
+        let idle = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this: &mut Self, cx| {
+                    let s = &this.state;
+                    let calm = s.view == View::Home && !s.open && !s.idle && !s.row.is_empty();
+                    if calm && this.last_input.elapsed() > idle_after() {
+                        this.state.idle = true;
+                        this.changed(cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut screen = Self {
+            library,
+            home,
+            state,
+            motion,
+            picture: Picture::default(),
+            filter,
+            focus,
+            drag: None,
+            hover: None,
+            hovered: None,
+            side: 0.,
+            title_in: Entrance::now(),
+            page_in: Entrance::now(),
+            last_page: None,
+            shown: Page::Home,
+            last_input: Instant::now(),
+            last_wheel: Instant::now(),
+            pointer: Point::default(),
+            _subscriptions: subscriptions,
+            _idle: idle,
+        };
+        screen.changed(cx);
+        screen
+    }
+
+    /// The state changed: everything it decides follows.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        let frame = self.motion.frame;
+        self.state.recent_top = home::sections(&self.home, frame).recent_top;
+        self.state.refresh(&self.library, &self.home.recent);
+        self.motion.aim(&self.state, frame, ASPECT);
+        let page = self.state.open.then_some(self.state.page);
+        if page != self.last_page {
+            self.last_page = page;
+            self.page_in = Entrance::now();
+            self.shown = page.unwrap_or(self.shown);
+        }
+        let current = self.state.current;
+        if let Some(title) = self.library.titles.get(current) {
+            self.picture.show(current, title.backdrop.clone(), self.side);
+        }
+        cx.notify();
+    }
+
+    fn focus_row(&mut self, k: usize, cx: &mut Context<Self>) {
+        let k = k.min(self.state.row.len().saturating_sub(1));
+        if k == self.state.focus {
+            return;
+        }
+        self.side = if k > self.state.focus { 1. } else { -1. };
+        self.state.focus(k);
+        self.state.sx = layout::row_follow(self.state.sx, k, self.state.row.len(), self.motion.frame);
+        self.title_in = Entrance::now();
+        self.changed(cx);
+    }
+
+    fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.go(page);
+        self.state.rail_open = false;
+        self.clear_filter(window, cx);
+        self.changed(cx);
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.close_drawer();
+        self.clear_filter(window, cx);
+        self.changed(cx);
+    }
+
+    /// Opens the drawer on the home page.
+    fn open(&mut self, cx: &mut Context<Self>) {
+        self.state.open = true;
+        self.state.sy = 0.;
+        self.state.page = Page::Home;
+        self.changed(cx);
+    }
+
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |filter, cx| {
+            if !filter.text().is_empty() {
+                filter.set_text("", cx);
+            }
+        });
+        window.focus(&self.focus, cx);
+    }
+
+    pub(crate) fn open_title(&mut self, title: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.current != title {
+            self.side = 0.;
+            self.title_in = Entrance::now();
+        }
+        self.state.open_title(title);
+        window.focus(&self.focus, cx);
+        self.changed(cx);
+    }
+
+    fn leave_title(&mut self, cx: &mut Context<Self>) {
+        let before = self.state.current;
+        self.state.leave_title();
+        if self.state.current != before {
+            self.side = 0.;
+            self.title_in = Entrance::now();
+        }
+        self.changed(cx);
+    }
+
+    fn sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.state.sort = sort;
+        self.state.sy = 0.;
+        self.changed(cx);
+    }
+
+    /// A sign of the user. Returns whether it only woke the screen up.
+    fn wake(&mut self, cx: &mut Context<Self>) -> bool {
+        self.last_input = Instant::now();
+        let slept = std::mem::take(&mut self.state.idle);
+        if slept {
+            self.changed(cx);
+        }
+        slept
+    }
+
+    fn page_max(&self) -> f32 {
+        let f = self.motion.frame;
+        match self.state.page {
+            Page::Films | Page::Series => layout::wall_max(self.state.list.len(), f),
+            Page::Home => (home::sections(&self.home, f).height - (f.h - 160.)).max(0.),
+            _ => 0.,
+        }
+    }
+
+    // ---- pointer -------------------------------------------------------------------------
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wake(cx) {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        self.hover = None;
+        self.drag = Some(Drag {
+            from: (event.position.x.into(), event.position.y.into()),
+            scroll: (self.motion.sx.get(), self.motion.sy.get()),
+            axis: None,
+            last: 0.,
+            velocity: 0.,
+            at: Instant::now(),
+        });
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.position == self.pointer {
+            return;
+        }
+        self.pointer = event.position;
+        self.wake(cx);
+        if self.drag.is_some() && !event.dragging() {
+            // The button was released outside of the window.
+            self.release(cx);
+        }
+        if self.drag.is_some() {
+            self.drag_to(event.position, cx);
+        } else {
+            self.hover_at(event.position, window, cx);
+        }
+    }
+
+    fn drag_to(&mut self, to: Point<Pixels>, cx: &mut Context<Self>) {
+        let f = self.motion.frame;
+        let page_max = self.page_max();
+        let s = &mut self.state;
+        let Some(drag) = self.drag.as_mut().filter(|_| s.view == View::Home) else { return };
+        let (dx, dy) = (f32::from(to.x) - drag.from.0, f32::from(to.y) - drag.from.1);
+        let axis = *match &mut drag.axis {
+            Some(axis) => axis,
+            None if dx.hypot(dy) < SLOP => return,
+            axis => axis.insert(match (s.open, dx.abs() > dy.abs()) {
+                (false, true) => Axis::Row,
+                (false, false) => Axis::Drawer,
+                (true, _) => Axis::Page,
+            }),
+        };
+        let moved = if axis == Axis::Row { dx } else { dy };
+        let dt = drag.at.elapsed().as_secs_f32().max(0.001);
+        drag.velocity = 0.6 * drag.velocity + 0.4 * (moved - drag.last) / dt;
+        (drag.last, drag.at) = (moved, Instant::now());
+        match axis {
+            Axis::Row => {
+                s.sx = resist(drag.scroll.0 - dx, layout::row_max(s.row.len(), f));
+                self.motion.sx.jump(s.sx);
+            }
+            Axis::Page => {
+                let to = drag.scroll.1 - dy;
+                // Pulled below its top, the page takes the drawer along.
+                s.sy = if to < 0. { 0. } else { resist(to, page_max) };
+                self.motion.sy.jump(s.sy);
+                self.motion.hold_drawer(-to.min(0.));
+            }
+            Axis::Drawer => {
+                let highest = f.drawer_top(Page::Home) - f.drawer_rest();
+                self.motion.hold_drawer(if dy < highest {
+                    highest + (dy - highest) * 0.35
+                } else if dy > 0. {
+                    dy * 0.35
+                } else {
+                    dy
+                });
+            }
+        }
+        self.motion.aim(&self.state, f, ASPECT);
+        cx.notify();
+    }
+
+    fn mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let clicked = self.drag.as_ref().is_some_and(|d| d.axis.is_none());
+        self.release(cx);
+        if clicked {
+            self.click(window, cx);
+        }
+    }
+
+    fn release(&mut self, cx: &mut Context<Self>) {
+        let Some(Drag { axis: Some(axis), last, velocity, .. }) = self.drag.take() else { return };
+        let f = self.motion.frame;
+        let page_max = self.page_max();
+        let s = &mut self.state;
+        match axis {
+            Axis::Row => {
+                s.sx = (s.sx - velocity * 0.24).clamp(0., layout::row_max(s.row.len(), f));
+                self.motion.sx.kick(-velocity);
+            }
+            Axis::Page => {
+                let pulled = self.motion.lift.get();
+                if pulled > 90. || (pulled > 10. && velocity > 600.) {
+                    s.close_drawer();
+                } else {
+                    s.sy = (s.sy - velocity * 0.26).clamp(0., page_max);
+                }
+                if pulled > 0. {
+                    self.motion.release_drawer(velocity);
+                } else {
+                    self.motion.sy.kick(-velocity);
+                }
+            }
+            Axis::Drawer => {
+                if last < -110. || velocity < -500. {
+                    s.open = true;
+                    s.page = Page::Home;
+                    s.sy = 0.;
+                }
+                self.motion.release_drawer(velocity);
+            }
+        }
+        self.changed(cx);
+    }
+
+    fn click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (x, y) = (self.pointer.x.into(), self.pointer.y.into());
+        let Some(title) = self.motion.poster_at(x, y) else { return };
+        match self.state.view {
+            View::Home if self.state.open => self.open_title(title, window, cx),
+            View::Home => match self.state.row.iter().position(|&t| t == title) {
+                Some(k) if k == self.state.focus => self.open_title(title, window, cx),
+                Some(k) => self.focus_row(k, cx),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn hover_at(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.view != View::Home {
+            return;
+        }
+        let under = self.motion.poster_at(at.x.into(), at.y.into());
+        if self.state.open {
+            if under != self.state.hot {
+                self.state.hot = under;
+                self.changed(cx);
+            }
+            return;
+        }
+        if under == self.hovered {
+            return;
+        }
+        self.hovered = under;
+        cx.notify();
+        let row = under.and_then(|title| self.state.row.iter().position(|&t| t == title));
+        self.hover = row.filter(|&k| k != self.state.focus).map(|k| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(HOVER).await;
+                _ = this.update(cx, |this, cx| {
+                    if this.state.view == View::Home && !this.state.open && this.drag.is_none() {
+                        this.focus_row(k, cx);
+                    }
+                });
+            })
+        });
+    }
+
+    fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.wake(cx);
+        if self.state.view != View::Home || self.drag.is_some() {
+            return;
+        }
+        let delta = event.delta.pixel_delta(px(40.));
+        let (dx, dy) = (-f32::from(delta.x), -f32::from(delta.y));
+        let rested = self.last_wheel.elapsed();
+        if self.state.open {
+            if self.state.sy <= 0. && dy < 0. {
+                // Only a new gesture closes it, not the end of the one that reached the top.
+                if rested > WHEEL_PAUSE / 2 && self.state.page != Page::Settings {
+                    self.close(window, cx);
+                }
+                self.last_wheel = Instant::now();
+                return;
+            }
+            self.last_wheel = Instant::now();
+            self.state.sy = (self.state.sy + dy).clamp(0., self.page_max());
+            self.state.hot = None;
+            self.changed(cx);
+        } else if dx.abs() > dy.abs() {
+            let max = layout::row_max(self.state.row.len(), self.motion.frame);
+            self.state.sx = (self.state.sx + dx).clamp(0., max);
+            self.changed(cx);
+        } else if dy > 4. && rested > WHEEL_PAUSE {
+            self.last_wheel = Instant::now();
+            self.open(cx);
+        } else if dy < 0. {
+            self.last_wheel = Instant::now();
+        }
+    }
+
+    // ---- keyboard ------------------------------------------------------------------------
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wake(cx) {
+            return;
+        }
+        let stroke = &event.keystroke;
+        if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
+            return;
+        }
+        let typing = self.filter.focus_handle(cx).is_focused(window);
+        let (view, open) = (self.state.view, self.state.open);
+        match (view, stroke.key.as_str()) {
+            (View::Title, "escape" | "up") => self.leave_title(cx),
+            (View::Home, "escape") => self.close(window, cx),
+            (View::Home, "enter") if typing => {
+                if let Some(&title) = self.state.list.first() {
+                    self.open_title(title, window, cx);
+                }
+            }
+            _ if typing => return,
+            (View::Home, "right") if !open => self.focus_row(self.state.focus + 1, cx),
+            (View::Home, "left") if !open => self.focus_row(self.state.focus.saturating_sub(1), cx),
+            (View::Home, "right" | "left" | "down" | "up" | "enter") if open && self.state.page.is_wall() => {
+                self.walk(&stroke.key, window, cx);
+            }
+            (View::Home, "down") if !open => self.open(cx),
+            (View::Home, "down") => self.scroll_by(200., cx),
+            (View::Home, "up") if open && self.state.sy > 0. => self.scroll_by(-200., cx),
+            (View::Home, "up") if open => self.close(window, cx),
+            (View::Home, "enter") if !self.state.row.is_empty() => self.open_title(self.state.current, window, cx),
+            (View::Home, _) if self.state.page.is_wall() && open => {
+                let letter = stroke.key_char.as_ref().filter(|c| c.chars().all(char::is_alphanumeric));
+                let Some(letter) = letter else { return };
+                self.filter.update(cx, |filter, cx| filter.set_text(letter.clone(), cx));
+                window.focus(&self.filter.focus_handle(cx), cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Moves the lifted poster of a wall with the arrows.
+    fn walk(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let f = self.motion.frame;
+        let (count, columns) = (self.state.list.len(), f.columns());
+        let at = self.state.hot.and_then(|t| self.state.list.iter().position(|&l| l == t));
+        let to = match (key, at) {
+            ("enter", Some(k)) => return self.open_title(self.state.list[k], window, cx),
+            ("up", Some(k)) if k < columns => return self.close(window, cx),
+            ("up", None) => return self.close(window, cx),
+            (_, None) => 0,
+            ("right", Some(k)) => k + 1,
+            ("left", Some(k)) => k.saturating_sub(1),
+            ("down", Some(k)) => k + columns,
+            ("up", Some(k)) => k - columns,
+            _ => return,
+        };
+        let Some(&title) = self.state.list.get(to.min(count.saturating_sub(1))) else { return };
+        self.state.hot = Some(title);
+        let line = (to.min(count - 1) / columns) as f32 * layout::WALL_ROW;
+        let room = f.h - 232. - layout::WALL_ROW;
+        let sy = self.state.sy;
+        self.state.sy = if line < sy { line } else { sy.max(line - room) }.clamp(0., self.page_max());
+        self.changed(cx);
+    }
+
+    fn scroll_by(&mut self, by: f32, cx: &mut Context<Self>) {
+        self.state.sy = (self.state.sy + by).clamp(0., self.page_max());
+        self.changed(cx);
+    }
+}
+
+/// Until a film says otherwise.
+const ASPECT: f32 = 2.39;
+
+/// `RUSHES_IDLE=<seconds>`, for captures.
+fn idle_after() -> Duration {
+    std::env::var("RUSHES_IDLE").ok().and_then(|v| v.parse().ok()).map_or(IDLE, Duration::from_secs)
+}
+
+impl Focusable for Screen {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Screen {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let started = Instant::now();
+        let reduced = cx.reduce_motion();
+        let size = window.viewport_size();
+        let frame = Frame { w: size.width.into(), h: size.height.into() };
+        if frame != self.motion.frame {
+            self.motion.aim(&self.state, frame, ASPECT);
+            self.changed(cx);
+        }
+        let moving = self.motion.step(&self.state, reduced) | self.picture.step(reduced);
+        let entering = !reduced && !(self.title_in.done(600) && self.page_in.done(1300));
+        if moving || entering {
+            window.request_animation_frame();
+        }
+        let t = theme(cx);
+        let pointing =
+            self.drag.is_none() && self.motion.poster_at(self.pointer.x.into(), self.pointer.y.into()).is_some();
+        let root = div()
+            .id("root")
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(t.bg)
+            .track_focus(&self.focus)
+            .when(pointing, |d| d.cursor(CursorStyle::PointingHand))
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_scroll(cx.listener(Self::wheel))
+            .child(self.picture.render(self.motion.picture(), reduced, window, cx))
+            .child(picture::shade(self.motion.shade.alpha()))
+            .child(self.title_block(window, cx))
+            .child(self.drawer(window, cx))
+            .child(self.posters(window, cx))
+            .child(self.rail(cx))
+            .children(self.back(cx))
+            .children(meter::probe(started));
+        ui::art::end_frame(window, cx);
+        ui::line::start_frame(cx);
+        root
+    }
+}

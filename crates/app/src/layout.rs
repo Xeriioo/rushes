@@ -1,0 +1,334 @@
+//! Where everything is. A pure function of the state and of the window: the motion follows, screens never decide.
+//! Numbers are those of the prototype at 1440 × 900 (design/DESIGN.md), anchored to the edge they belong to.
+
+use crate::state::{Page, State, View};
+
+pub const LEFT: f32 = 100.;
+pub const RIGHT: f32 = 40.;
+pub const POSTER_W: f32 = 132.;
+pub const POSTER_H: f32 = 198.;
+/// Distance between two posters of the row, at their small size.
+pub const ROW_PITCH: f32 = POSTER_W * 0.95 + ROW_GAP;
+const ROW_GAP: f32 = 14.;
+pub const WALL_PITCH: f32 = 146.;
+pub const WALL_ROW: f32 = 250.;
+const WALL_TOP: f32 = 232.;
+/// Height the drawer keeps at rest.
+const PEEK: f32 = 232.;
+const OPEN_TOP: f32 = 148.;
+const SETTINGS_TOP: f32 = 300.;
+/// Collections and people: larger posters, four per row.
+const SHELF_SCALE: f32 = 190. / POSTER_W;
+const SHELF_PITCH: f32 = 206.;
+const SHELF_ROW: f32 = 340.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Frame {
+    pub fn content(self) -> f32 {
+        (self.w - LEFT - RIGHT).max(POSTER_W)
+    }
+
+    /// Columns of a wall. The window grows, sizes stay.
+    pub fn columns(self) -> usize {
+        (((self.content() + ROW_GAP) / WALL_PITCH) as usize).max(1)
+    }
+
+    /// Column count and pitch for cards at least as wide as in the prototype.
+    pub fn cards(self, pitch: f32) -> usize {
+        (((self.content() + 16.) / pitch) as usize).max(1)
+    }
+
+    pub fn drawer_top(self, page: Page) -> f32 {
+        if page == Page::Settings { SETTINGS_TOP } else { OPEN_TOP }
+    }
+
+    pub fn drawer_rest(self) -> f32 {
+        self.h - PEEK
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Box2 {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub r: f32,
+}
+
+/// Goals of the parts that exist once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Goals {
+    pub drawer: f32,
+    pub picture: Box2,
+    pub info_x: f32,
+    pub info_y: f32,
+    pub info: f32,
+    /// Top of the buttons under the title.
+    pub actions_y: f32,
+    pub overview: f32,
+    pub rail_x: f32,
+    pub rail_w: f32,
+    pub rail_tab: f32,
+    /// Top of the visible part of the posters, below the drawer's edge. Far above it when the row stands out.
+    pub clip: f32,
+    // Opacities.
+    pub black: f32,
+    pub shade: f32,
+    pub wall_head: f32,
+    pub scene_head: f32,
+    pub back: f32,
+    pub next: f32,
+    pub find: f32,
+    pub hello: f32,
+    pub grip: f32,
+    pub page: f32,
+}
+
+/// `aspect` is width over height of the film.
+pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
+    let home = s.view == View::Home;
+    let over = matches!(s.view, View::Find | View::Hello);
+    let title = s.view == View::Title;
+    let play = s.view == View::Play;
+    let end = s.view == View::End;
+    let show = |on: bool| on as u8 as f32;
+    let gone = s.idle || end || over || (play && !s.scenes);
+    let drawer = if gone {
+        f.h + 62.
+    } else if s.open {
+        f.drawer_top(s.page)
+    } else {
+        f.drawer_rest()
+    };
+    let picture = if play {
+        let room = if s.scenes { f.h - 300. } else { f.h };
+        let h = (f.w / aspect).min(room - if s.scenes { 64. } else { 0. });
+        let w = h * aspect;
+        Box2 { x: (f.w - w) / 2., y: (room - h) / 2., w, h, r: if s.scenes { 14. } else { 0. } }
+    } else if end {
+        let w = f.w * 760. / 1440.;
+        Box2 { x: 64., y: (f.h - w / aspect) / 2., w, h: w / aspect, r: 16. }
+    } else if title {
+        Box2 { x: -50., y: -40., w: f.w + 100., h: f.h - 34., r: 0. }
+    } else {
+        let h = if s.idle || over { f.h } else { f.h - 90. };
+        Box2 { x: 0., y: if s.open { -70. } else { 0. }, w: f.w, h, r: 0. }
+    };
+    Goals {
+        drawer,
+        picture,
+        info_x: if title { LEFT + 222. } else { LEFT },
+        info_y: if title { f.h - 448. } else { f.h - 392. },
+        info: show(!(s.open || play || end || over || s.idle)),
+        actions_y: if title { 134. } else { 44. },
+        overview: show(title),
+        rail_x: if play || end || s.idle || s.view == View::Hello { -220. } else { 16. },
+        rail_w: if s.rail_open { 200. } else { 60. },
+        rail_tab: 8. + 44. * s.page.tab() as f32,
+        clip: if !(home && s.open) {
+            -400.
+        } else if s.page.is_wall() {
+            76.
+        } else {
+            0.
+        },
+        black: show(play || end),
+        shade: show(!(play || end || s.idle)),
+        wall_head: show(home && s.open && s.page.is_wall()),
+        scene_head: show(title || (play && s.scenes)),
+        back: show(title || (home && s.open && s.page == Page::Person)),
+        next: show(end),
+        find: show(s.view == View::Find),
+        hello: show(s.view == View::Hello),
+        grip: show(!(title || s.scenes)),
+        page: show(home && s.open),
+    }
+}
+
+/// Goal of one poster. Positions do not include the scroll, which is a spring of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Poster {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub opacity: f32,
+    pub caption: f32,
+}
+
+/// The poster number `k` of the row.
+pub fn row_poster(k: usize, focus: usize, f: Frame) -> Poster {
+    let scale = |k: usize| match k.abs_diff(focus) {
+        0 => 1.27,
+        1 => 1.05,
+        _ => 0.95,
+    };
+    let before: f32 =
+        (focus.saturating_sub(1)..=focus + 1).filter(|&j| j < k).map(|j| (scale(j) - 0.95) * POSTER_W).sum();
+    let s = scale(k);
+    Poster { x: LEFT + k as f32 * ROW_PITCH + before, y: f.h - 18. - POSTER_H * s, scale: s, opacity: 1., caption: 0. }
+}
+
+/// The poster number `k` of the open page. `hot` is the number of the one under the pointer, `recent_top` where the
+/// home page puts its line of posters.
+pub fn page_poster(page: Page, k: usize, hot: Option<usize>, recent_top: f32, f: Frame) -> Poster {
+    let up = hot == Some(k);
+    let at = |x: f32, y: f32, scale: f32| Poster { x, y, scale, opacity: 1., caption: 1. };
+    match page {
+        Page::Home => {
+            let e = if up { 1.05 } else { 1. };
+            at(LEFT + k as f32 * WALL_PITCH - (e - 1.) * 66., OPEN_TOP + recent_top - (e - 1.) * 150., e)
+        }
+        Page::Collections | Page::Person => {
+            let e = if up { 1.05 } else { 1. };
+            let (left, top) = if page == Page::Collections { (484., 56.) } else { (310., 158.) };
+            let columns = (((f.content() - left + 16.) / SHELF_PITCH) as usize).max(1);
+            at(
+                LEFT + left + (k % columns) as f32 * SHELF_PITCH - (e - 1.) * 95.,
+                OPEN_TOP + top + (k / columns) as f32 * SHELF_ROW - (e - 1.) * 285.,
+                e * SHELF_SCALE,
+            )
+        }
+        _ => {
+            let columns = f.columns();
+            let (col, row) = (k % columns, k / columns);
+            // Neighbours on the same line make room.
+            let push = match hot {
+                Some(h) if h / columns == row && !up => 5. * (k as f32 - h as f32).signum() / k.abs_diff(h) as f32,
+                _ => 0.,
+            };
+            at(
+                LEFT + col as f32 * WALL_PITCH + push - if up { 4. } else { 0. },
+                WALL_TOP + row as f32 * WALL_ROW - if up { 8. } else { 0. },
+                if up { 1.06 } else { 1. },
+            )
+        }
+    }
+}
+
+/// The numbers of the posters of the open page that can be seen at scroll `sy`.
+pub fn visible(page: Page, count: usize, sy: f32, f: Frame) -> std::ops::Range<usize> {
+    if page == Page::Home {
+        return 0..count.min(f.columns());
+    }
+    let (columns, row, top) = match page {
+        Page::Collections | Page::Person => {
+            let left = if page == Page::Collections { 484. } else { 310. };
+            ((((f.content() - left + 16.) / SHELF_PITCH) as usize).max(1), SHELF_ROW, OPEN_TOP)
+        }
+        _ => (f.columns(), WALL_ROW, WALL_TOP),
+    };
+    // One line more on each side: it is there before it comes in.
+    let first = ((sy - row) / row).floor().max(0.) as usize;
+    let last = ((sy + f.h - top + row) / row).ceil().max(0.) as usize;
+    (first * columns).min(count)..(last * columns).min(count)
+}
+
+/// The numbers of the posters of the row that can be seen at scroll `sx`.
+pub fn visible_row(count: usize, sx: f32, f: Frame) -> std::ops::Range<usize> {
+    let first = ((sx - LEFT) / ROW_PITCH - 2.).max(0.) as usize;
+    let last = ((sx + f.w - LEFT) / ROW_PITCH + 2.).max(0.) as usize;
+    first.min(count)..last.min(count)
+}
+
+/// How far the row scrolls.
+pub fn row_max(count: usize, f: Frame) -> f32 {
+    // The poster in focus and its neighbours are larger and push the end of the row.
+    const PUSHED: f32 = (1.27 - 0.95 + 2. * (1.05 - 0.95)) * POSTER_W;
+    (count as f32 * ROW_PITCH - ROW_GAP + PUSHED - f.content()).max(0.)
+}
+
+/// How far a wall scrolls.
+pub fn wall_max(count: usize, f: Frame) -> f32 {
+    let lines = count.div_ceil(f.columns()) as f32;
+    (lines * WALL_ROW - (f.h - 260.)).max(0.)
+}
+
+/// The scroll of the row that keeps its poster `k` comfortably in view.
+pub fn row_follow(sx: f32, k: usize, count: usize, f: Frame) -> f32 {
+    let at = k as f32 * ROW_PITCH;
+    let edge = f.content() - 250.;
+    let to = match at - sx {
+        d if d < 0. => at - 40.,
+        d if d > edge => at - edge,
+        _ => sx,
+    };
+    to.clamp(0., row_max(count, f))
+}
+
+/// The poster of the title page.
+pub fn title_poster(f: Frame) -> Poster {
+    Poster { x: LEFT, y: f.h - 566., scale: 200. / POSTER_W, opacity: 1., caption: 0. }
+}
+
+/// Past a limit, the finger moves more than the object.
+pub fn resist(value: f32, max: f32) -> f32 {
+    if value < 0. {
+        value * 0.35
+    } else if value > max {
+        max + (value - max) * 0.35
+    } else {
+        value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const F: Frame = Frame { w: 1440., h: 900. };
+
+    fn at(view: View, open: bool, page: Page) -> Goals {
+        layout(&State { view, open, page, ..Default::default() }, F, 2.4)
+    }
+
+    #[test]
+    fn the_reference_window_has_the_measures_of_the_design() {
+        let rest = at(View::Home, false, Page::Home);
+        assert_eq!((rest.drawer, rest.info_x, rest.info_y), (668., 100., 508.));
+        assert_eq!(rest.picture, Box2 { x: 0., y: 0., w: 1440., h: 810., r: 0. });
+        assert_eq!(at(View::Home, true, Page::Films).drawer, 148.);
+        assert_eq!(at(View::Home, true, Page::Settings).drawer, 300.);
+        assert!(at(View::Play, false, Page::Home).drawer > 900.);
+        assert_eq!(F.columns(), 9);
+        let title = at(View::Title, false, Page::Home);
+        assert_eq!((title.info_x, title.info_y), (322., 452.));
+        assert_eq!((title_poster(F).x, title_poster(F).y), (100., 334.));
+    }
+
+    #[test]
+    fn posters_of_the_row_stand_on_one_line() {
+        let posters: Vec<_> = (0..6).map(|k| row_poster(k, 2, F)).collect();
+        assert!(posters.iter().all(|p| (p.y + POSTER_H * p.scale - 882.).abs() < 0.01));
+        for pair in posters.windows(2) {
+            assert!((pair[1].x - pair[0].x - pair[0].scale * POSTER_W - 14.).abs() < 0.01, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_few_posters_exist_whatever_the_library() {
+        for sy in [0., 12_345., wall_max(20_000, F)] {
+            assert!(visible(Page::Films, 20_000, sy, F).len() <= 54, "at {sy}");
+        }
+        assert_eq!(visible(Page::Films, 20_000, wall_max(20_000, F), F).end, 20_000);
+        assert!(visible_row(40, 0., F).len() < 14);
+    }
+
+    #[test]
+    fn a_wider_window_adds_columns_and_keeps_sizes() {
+        let wide = Frame { w: 1920., h: 1080. };
+        assert_eq!(wide.columns(), 12);
+        assert_eq!(page_poster(Page::Films, 0, None, 0., wide).scale, 1.);
+        assert_eq!(layout(&State::default(), wide, 2.4).drawer, 1080. - 232.);
+    }
+
+    #[test]
+    fn dragging_past_the_end_resists() {
+        assert_eq!((resist(-100., 50.), resist(20., 50.), resist(150., 50.)), (-35., 20., 85.));
+    }
+}
