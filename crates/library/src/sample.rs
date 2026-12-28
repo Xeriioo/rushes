@@ -66,6 +66,11 @@ pub fn load(root: &Path) -> io::Result<Library> {
         logo: (t.logo_width > 0).then(|| Art::File(root.join(format!("img/l-{}.png", t.id)))),
         scenes: t.scenes.into_iter().map(|s| Scene { image: Art::File(root.join(s.image)), at: s.at }).collect(),
         file: t.clip.map(|c| root.join(c)),
+        silo: None,
+        next: None,
+        wanted: false,
+        liked: false,
+        seen: false,
         id: t.id,
         title: t.title,
         by: t.by,
@@ -75,6 +80,7 @@ pub fn load(root: &Path) -> io::Result<Library> {
         overview: t.overview,
     });
     let mut library = Library::new(titles.collect());
+    library.resume = library.started();
     let mut known = HashMap::new();
     for c in sample.cast {
         let Some(title) = library.find(&c.title) else { continue };
@@ -128,6 +134,7 @@ pub fn grow(library: Library, count: usize, root: &Path, links: &Path) -> io::Re
         titles.push(title);
     }
     let mut grown = Library::new(titles);
+    grown.resume = grown.started();
     (grown.people, grown.cast, grown.episodes) = (library.people, library.cast, library.episodes);
     Ok(grown)
 }

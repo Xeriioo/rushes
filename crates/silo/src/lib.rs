@@ -1,0 +1,15 @@
+//! Client of a Silo server, API v2. Types are written by hand for the operations in use: unknown fields are ignored and
+//! what the contract calls optional stays optional.
+
+mod auth;
+mod catalog;
+mod client;
+mod error;
+mod events;
+mod marks;
+pub mod types;
+
+pub use auth::{Poll, Waiting};
+pub use client::{Client, Proof, Tokens, origin};
+pub use error::{Error, Result};
+pub use events::{Change, listen};

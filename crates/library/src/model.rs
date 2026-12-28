@@ -13,8 +13,32 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Art {
     File(PathBuf),
-    /// A path on the Silo server, fetched and kept on disk.
-    Silo(String),
+    /// An address on the Silo server, fetched and kept on disk.
+    Silo(Remote),
+}
+
+/// A signed address. The signature changes, the picture does not: two addresses with the same path are the same picture.
+#[derive(Clone, Debug)]
+pub struct Remote(pub String);
+
+impl Remote {
+    pub fn path(&self) -> &str {
+        self.0.split('?').next().unwrap_or_default()
+    }
+}
+
+impl PartialEq for Remote {
+    fn eq(&self, other: &Self) -> bool {
+        self.path() == other.path()
+    }
+}
+
+impl Eq for Remote {}
+
+impl std::hash::Hash for Remote {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.path().hash(state);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -44,8 +68,24 @@ pub struct Title {
     pub scenes: Vec<Scene>,
     /// A video file on this PC.
     pub file: Option<PathBuf>,
+    /// Its identifier on the Silo server.
+    pub silo: Option<String>,
+    /// The episode to go on with, for a series.
+    pub next: Option<Next>,
+    /// Added by the user to what they want to see.
+    pub wanted: bool,
+    pub liked: bool,
+    pub seen: bool,
     /// Title and director without case nor accents, for the live filter.
     pub folded: String,
+}
+
+/// Where a series was left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Next {
+    pub id: String,
+    pub season: u32,
+    pub number: u32,
 }
 
 impl Title {
@@ -87,6 +127,8 @@ pub struct Library {
     pub people: Vec<Person>,
     pub cast: HashMap<usize, Vec<Cast>>,
     pub episodes: HashMap<usize, Vec<Episode>>,
+    /// Started and not finished, last watched first.
+    pub resume: Vec<usize>,
     index: HashMap<String, usize>,
 }
 
@@ -103,6 +145,12 @@ impl Library {
     pub fn new(titles: Vec<Title>) -> Self {
         let index = titles.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect();
         Self { titles, index, ..Default::default() }
+    }
+
+    /// The titles in progress, in the order of the library.
+    pub fn started(&self) -> Vec<usize> {
+        let started = |t: &Title| t.progress > 0. && t.progress < 0.95;
+        self.titles.iter().enumerate().filter(|(_, t)| started(t)).map(|(i, _)| i).collect()
     }
 
     pub fn find(&self, id: &str) -> Option<usize> {

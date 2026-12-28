@@ -1,0 +1,453 @@
+//! The local database. The screens read nothing else: it opens at once and works without the server.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use silo::types::{CatalogItem, ItemDetail, ProgressEntry};
+
+use crate::model::{Art, Kind, Library, Next, Remote, Title};
+
+/// Each step brings the schema from its index to the next version. Never edit one that was released.
+const STEPS: [&str; 1] = [include_str!("schema.sql")];
+const SILO: &str = "silo";
+/// Past this share a title is finished: only the credits are left.
+const FINISHED: f64 = 0.95;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("database: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("database: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("database: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("this database comes from a newer version")]
+    TooNew,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Cheap to clone. Writes and reads take turns: none is long.
+#[derive(Clone)]
+pub struct Db(Arc<Mutex<Connection>>);
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::prepare(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::prepare(Connection::open_in_memory()?)
+    }
+
+    fn prepare(mut sql: Connection) -> Result<Self> {
+        // Losing the last second in a power cut is fine: the server has it.
+        sql.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;")?;
+        let version: u32 = sql.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let version = version as usize;
+        if version > STEPS.len() {
+            return Err(Error::TooNew);
+        }
+        for (i, step) in STEPS.iter().enumerate().skip(version) {
+            let tx = sql.transaction()?;
+            tx.execute_batch(step)?;
+            tx.pragma_update(None, "user_version", (i + 1) as u32)?;
+            tx.commit()?;
+        }
+        Ok(Self(Arc::new(Mutex::new(sql))))
+    }
+
+    fn sql(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+        let mut sql = self.sql();
+        let tx = sql.transaction()?;
+        let done = work(&tx)?;
+        tx.commit()?;
+        Ok(done)
+    }
+
+    // ---- notes ---------------------------------------------------------------------------
+
+    pub fn note<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        let body: Option<String> =
+            self.sql().query_row("SELECT body FROM note WHERE name = ?1", [name], |row| row.get(0)).optional()?;
+        Ok(body.map(|body| serde_json::from_str(&body)).transpose()?)
+    }
+
+    pub fn set_note(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        let body = serde_json::to_string(value)?;
+        self.sql().execute("INSERT OR REPLACE INTO note VALUES (?1, ?2)", params![name, body])?;
+        Ok(())
+    }
+
+    // ---- what the server says ------------------------------------------------------------
+
+    /// Adds or updates cards. `round` is the number of the full listing they come from, 0 outside of one.
+    pub fn put_cards(&self, cards: &[CatalogItem], round: i64) -> Result<()> {
+        self.write(|tx| {
+            let mut put = tx.prepare_cached(
+                "INSERT INTO copy (source, id, key, kind, title, year, minutes, overview, added, poster, backdrop, logo,
+                                   wanted, liked, seen, round)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT DO UPDATE SET key = excluded.key, title = excluded.title, year = excluded.year,
+                   minutes = excluded.minutes, added = excluded.added, poster = excluded.poster,
+                   backdrop = excluded.backdrop, logo = excluded.logo, seen = excluded.seen,
+                   wanted = excluded.wanted, liked = excluded.liked, round = max(round, excluded.round),
+                   overview = CASE excluded.overview WHEN '' THEN overview ELSE excluded.overview END",
+            )?;
+            for card in cards {
+                let Some(kind) = kind(&card.r#type) else { continue };
+                let marks = card.user_state.clone().unwrap_or_default();
+                put.execute(params![
+                    SILO,
+                    card.content_id,
+                    key(card, kind),
+                    kind as u8,
+                    card.title,
+                    card.year.unwrap_or(0),
+                    card.runtime.unwrap_or(0.),
+                    card.overview.as_deref().unwrap_or(""),
+                    card.added_at.as_deref().unwrap_or(""),
+                    card.poster_url,
+                    card.backdrop_url,
+                    card.logo_url,
+                    marks.in_watchlist,
+                    marks.is_favorite,
+                    marks.played,
+                    round,
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Forgets what the full listing `round` did not have. Returns how many titles went.
+    pub fn sweep(&self, kind: Kind, round: i64) -> Result<usize> {
+        self.write(|tx| {
+            let gone = tx.execute(
+                "DELETE FROM copy WHERE source = ?1 AND kind = ?2 AND round < ?3",
+                params![SILO, kind as u8, round],
+            )?;
+            for table in ["DELETE FROM episode", "DELETE FROM season"] {
+                let orphans = "WHERE source = ?1 AND series NOT IN (SELECT id FROM copy WHERE source = ?1)";
+                tx.execute(&format!("{table} {orphans}"), [SILO])?;
+            }
+            tx.execute(
+                "DELETE FROM credit WHERE source = ?1 AND title NOT IN (SELECT id FROM copy WHERE source = ?1)",
+                [SILO],
+            )?;
+            Ok(gone)
+        })
+    }
+
+    /// `body` is the whole answer, kept for the title page.
+    pub fn put_detail(&self, detail: &ItemDetail, body: &serde_json::Value) -> Result<()> {
+        self.put_cards(std::slice::from_ref(&detail.card), 0)?;
+        let id = &detail.card.content_id;
+        let jobs = |wanted: &[&str]| {
+            let mut names: Vec<&str> = Vec::new();
+            for credit in detail.crew.iter().filter(|c| wanted.contains(&c.job.as_str())) {
+                if !names.contains(&credit.name.as_str()) {
+                    names.push(&credit.name);
+                }
+            }
+            names.truncate(2);
+            names.join(", ")
+        };
+        let made_by = match detail.card.r#type.as_str() {
+            "series" => jobs(&["Creator", "Created By", "Series Creator"]),
+            _ => jobs(&["Director"]),
+        };
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE copy SET made_by = ?3, detail = ?4 WHERE source = ?1 AND id = ?2",
+                params![SILO, id, made_by, body.to_string()],
+            )?;
+            tx.execute("DELETE FROM credit WHERE source = ?1 AND title = ?2", [SILO, id])?;
+            let mut person = tx.prepare_cached("INSERT OR REPLACE INTO person VALUES (?1, ?2, ?3)")?;
+            let mut credit = tx.prepare_cached("INSERT OR REPLACE INTO credit VALUES (?1, ?2, ?3, ?4, ?5)")?;
+            let mut cast: Vec<_> = detail.cast.iter().collect();
+            cast.sort_by_key(|c| c.order);
+            for (place, c) in cast.into_iter().enumerate() {
+                // Somebody the server has no page for is still named.
+                let who = c.person_id.clone().unwrap_or_else(|| format!("name:{}", c.name));
+                person.execute(params![who, c.name, c.photo_url])?;
+                credit.execute(params![SILO, id, place as i64, who, c.character])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The titles whose page was never read, most recent first.
+    pub fn without_detail(&self, limit: usize) -> Result<Vec<String>> {
+        let sql = self.sql();
+        let mut find = sql.prepare_cached(
+            "SELECT id FROM copy WHERE source = ?1 AND detail IS NULL ORDER BY added DESC, id LIMIT ?2",
+        )?;
+        let found = find.query_map(params![SILO, limit as i64], |row| row.get(0))?;
+        Ok(found.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Replaces what the server knows of the progress. What it was not told yet stays.
+    pub fn put_progress(&self, all: &[ProgressEntry]) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM progress WHERE sent = 1", [])?;
+            let mut put = tx.prepare_cached("INSERT OR IGNORE INTO progress VALUES (?1, ?2, ?3, ?4, ?5, 1)")?;
+            for p in all {
+                put.execute(params![
+                    p.media_item_id,
+                    p.position_seconds,
+                    p.duration_seconds,
+                    p.completed,
+                    p.updated_at
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What to go on with, in the order of the server.
+    pub fn put_resume(&self, cards: &[CatalogItem]) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM resume", [])?;
+            let mut put = tx.prepare_cached("INSERT INTO resume VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+            for (place, card) in cards.iter().enumerate() {
+                let title = card.series_id.as_ref().unwrap_or(&card.content_id);
+                let episode = card.series_id.is_some().then_some(&card.content_id);
+                put.execute(params![
+                    place as i64,
+                    title,
+                    episode,
+                    card.season_number,
+                    card.episode_number,
+                    card.position_seconds.unwrap_or(0.),
+                    card.duration_seconds.unwrap_or(0.),
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    // ---- what the screens show -----------------------------------------------------------
+
+    /// Everything the walls and the home page show.
+    pub fn read(&self) -> Result<Library> {
+        let sql = self.sql();
+        let left = lefts(&sql)?;
+        let mut titles: Vec<Title> = Vec::new();
+        let mut places: HashMap<String, usize> = HashMap::new();
+        let mut by_copy: HashMap<String, usize> = HashMap::new();
+        // The copy of the server first: it is the one with artwork.
+        let mut all = sql.prepare(
+            "SELECT key, source, id, kind, title, made_by, year, minutes, overview, poster, backdrop, logo, path, wanted,
+                    liked, seen
+             FROM copy ORDER BY added DESC, source DESC, id",
+        )?;
+        let mut rows = all.query([])?;
+        while let Some(row) = rows.next()? {
+            let (key, id): (String, String) = (row.get(0)?, row.get(2)?);
+            let place = match places.get(&key) {
+                Some(&place) => {
+                    merge(&mut titles[place], row)?;
+                    place
+                }
+                None => {
+                    titles.push(title(key.clone(), row)?);
+                    places.insert(key, titles.len() - 1);
+                    titles.len() - 1
+                }
+            };
+            if let Some((progress, next)) = left.get(&id) {
+                titles[place].progress = *progress;
+                titles[place].next = next.clone();
+            }
+            by_copy.insert(id, place);
+        }
+        let mut library = Library::new(titles);
+        let mut resume = sql.prepare("SELECT title FROM resume ORDER BY place")?;
+        for id in resume.query_map([], |row| row.get::<_, String>(0))? {
+            if let Some(&place) = by_copy.get(&id?)
+                && !library.resume.contains(&place)
+            {
+                library.resume.push(place);
+            }
+        }
+        Ok(library)
+    }
+}
+
+/// How far each title was watched, by identifier of the copy.
+fn lefts(sql: &Connection) -> Result<HashMap<String, (f32, Option<Next>)>> {
+    let mut left = HashMap::new();
+    let share = |position: f64, duration: f64| if duration > 0. { (position / duration).clamp(0., 1.) } else { 0. };
+    let mut films = sql.prepare("SELECT id, position, duration FROM progress WHERE done = 0 AND position > 0")?;
+    let mut rows = films.query([])?;
+    while let Some(row) = rows.next()? {
+        let share = share(row.get(1)?, row.get(2)?);
+        if share < FINISHED {
+            left.insert(row.get(0)?, (share as f32, None));
+        }
+    }
+    let mut current = sql.prepare("SELECT title, episode, season, number, position, duration FROM resume")?;
+    let mut rows = current.query([])?;
+    while let Some(row) = rows.next()? {
+        let next = match (row.get(1)?, row.get(2)?, row.get(3)?) {
+            (Some(id), Some(season), Some(number)) => Some(Next { id, season, number }),
+            _ => None,
+        };
+        left.insert(row.get(0)?, (share(row.get(4)?, row.get(5)?) as f32, next));
+    }
+    Ok(left)
+}
+
+fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
+    let (name, by): (String, String) = (row.get(4)?, row.get(5)?);
+    let art = |column: usize| -> rusqlite::Result<Option<Art>> {
+        Ok(row.get::<_, Option<String>>(column)?.filter(|a| !a.is_empty()).map(|a| match a.strip_prefix("file:") {
+            Some(path) => Art::File(path.into()),
+            None => Art::Silo(Remote(a)),
+        }))
+    };
+    let on_silo = row.get::<_, String>(1)? == SILO;
+    Ok(Title {
+        id: key,
+        kind: if row.get::<_, u8>(3)? == 1 { Kind::Series } else { Kind::Film },
+        folded: Title::fold(&name, &by),
+        title: name,
+        by,
+        year: row.get(6)?,
+        minutes: row.get(7)?,
+        progress: 0.,
+        overview: row.get(8)?,
+        poster: art(9)?,
+        backdrop: art(10)?,
+        logo: art(11)?,
+        scenes: Vec::new(),
+        file: row.get::<_, Option<String>>(12)?.map(Into::into),
+        silo: if on_silo { Some(row.get(2)?) } else { None },
+        next: None,
+        wanted: row.get(13)?,
+        liked: row.get(14)?,
+        seen: row.get(15)?,
+    })
+}
+
+/// Completes a title with another copy of it.
+fn merge(title: &mut Title, row: &Row) -> rusqlite::Result<()> {
+    let other = self::title(String::new(), row)?;
+    title.file = title.file.take().or(other.file);
+    title.silo = title.silo.take().or(other.silo);
+    title.poster = title.poster.take().or(other.poster);
+    title.backdrop = title.backdrop.take().or(other.backdrop);
+    title.logo = title.logo.take().or(other.logo);
+    title.wanted |= other.wanted;
+    title.liked |= other.liked;
+    title.seen |= other.seen;
+    if title.overview.is_empty() {
+        title.overview = other.overview;
+    }
+    if title.by.is_empty() {
+        (title.by, title.folded) = (other.by, Title::fold(&title.title, &title.by));
+    }
+    if title.minutes == 0. {
+        title.minutes = other.minutes;
+    }
+    Ok(())
+}
+
+fn kind(name: &str) -> Option<Kind> {
+    match name {
+        "movie" => Some(Kind::Film),
+        "series" => Some(Kind::Series),
+        _ => None,
+    }
+}
+
+/// The same work has the same key wherever it is.
+fn key(card: &CatalogItem, kind: Kind) -> String {
+    let what = if kind == Kind::Series { "tv" } else { "movie" };
+    let known = |id: &Option<String>| id.clone().filter(|id| !id.is_empty() && id != "0");
+    if let Some(id) = known(&card.tmdb_id) {
+        return format!("tmdb:{what}:{id}");
+    }
+    if let Some(id) = known(&card.imdb_id) {
+        return format!("imdb:{id}");
+    }
+    match known(&card.tvdb_id) {
+        Some(id) => format!("tvdb:{what}:{id}"),
+        None => format!("silo:{}", card.content_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(id: &str, tmdb: Option<&str>, added: &str) -> CatalogItem {
+        CatalogItem {
+            content_id: id.into(),
+            r#type: "movie".into(),
+            title: format!("Film {id}"),
+            tmdb_id: tmdb.map(Into::into),
+            added_at: Some(added.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_film_in_two_places_is_one_poster() {
+        let db = Db::in_memory().unwrap();
+        db.put_cards(&[card("a", Some("7"), "2026-01-02T00:00:00Z"), card("b", None, "2026-01-01T00:00:00Z")], 1)
+            .unwrap();
+        db.sql()
+            .execute(
+                "INSERT INTO copy (source, id, key, kind, title, made_by, path) VALUES ('pc', 'f', 'tmdb:movie:7', 0, 'x', 'Y', '/x.mkv')",
+                [],
+            )
+            .unwrap();
+        let library = db.read().unwrap();
+        assert_eq!(library.titles.len(), 2);
+        let film = &library.titles[library.find("tmdb:movie:7").unwrap()];
+        assert_eq!((film.title.as_str(), film.by.as_str(), film.silo.as_deref()), ("Film a", "Y", Some("a")));
+        assert!(film.file.is_some() && library.find("silo:b").is_some());
+    }
+
+    #[test]
+    fn a_full_listing_forgets_what_is_gone() {
+        let db = Db::in_memory().unwrap();
+        db.put_cards(&[card("a", None, "1"), card("b", None, "2")], 1).unwrap();
+        db.put_cards(&[card("a", None, "1")], 2).unwrap();
+        // An update outside of a listing does not make it look older.
+        db.put_cards(&[card("a", None, "1")], 0).unwrap();
+        assert_eq!(db.sweep(Kind::Film, 2).unwrap(), 1);
+        assert_eq!(db.read().unwrap().titles.len(), 1);
+    }
+
+    #[test]
+    fn progress_the_server_was_not_told_stays() {
+        let db = Db::in_memory().unwrap();
+        db.put_cards(&[card("a", None, "1"), card("b", None, "2")], 1).unwrap();
+        db.sql().execute("INSERT INTO progress VALUES ('a', 50, 100, 0, 'now', 0)", []).unwrap();
+        let entry = |id: &str, position| ProgressEntry {
+            media_item_id: id.into(),
+            position_seconds: position,
+            duration_seconds: 100.,
+            completed: false,
+            updated_at: "before".into(),
+        };
+        db.put_progress(&[entry("a", 10.), entry("b", 98.)]).unwrap();
+        let library = db.read().unwrap();
+        let progress = |id: &str| library.titles[library.find(id).unwrap()].progress;
+        assert_eq!((progress("silo:a"), progress("silo:b")), (0.5, 0.));
+    }
+}

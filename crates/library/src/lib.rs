@@ -1,7 +1,10 @@
 //! What there is to watch. No GPUI, no mpv.
 
+pub mod db;
 pub mod model;
 pub mod sample;
+pub mod sync;
 pub mod text;
 
-pub use model::{Art, Cast, Episode, Kind, Library, Person, Scene, Title};
+pub use db::Db;
+pub use model::{Art, Cast, Episode, Kind, Library, Next, Person, Remote, Scene, Title};

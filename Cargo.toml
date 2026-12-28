@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 artwork = { path = "crates/artwork" }
 library = { path = "crates/library" }
+silo = { path = "crates/silo" }
 player = { path = "crates/player" }
 ui = { path = "crates/ui" }
 
@@ -21,13 +22,19 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = ["way
 anyhow = "1"
 env_logger = "0.11"
 flume = "0.12"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 glow = "0.18"
+jiff = "0.2"
 libmpv2 = "7.0.1"
 libmpv2-sys = "4.0.1"
 log = "0.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream", "gzip"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tracing = { version = "0.1", features = ["log"] }
 
 [workspace.lints.rust]
