@@ -273,8 +273,8 @@ pub struct MediaRequest {
     pub tmdb_id: i64,
     #[serde(default)]
     pub seasons: Vec<u32>,
-    pub status: String,
-    pub outcome: String,
+    /// pending, approved, processing, partially_available, available, declined, cancelled or failed.
+    pub state: String,
     pub poster_url: Option<String>,
     pub library_content_id: Option<String>,
     pub download: Option<RequestDownload>,

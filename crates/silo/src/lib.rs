@@ -13,3 +13,4 @@ pub use auth::{Poll, Waiting};
 pub use client::{Client, Proof, Tokens, origin};
 pub use error::{Error, Result};
 pub use events::{Change, listen};
+pub use reqwest::Url;

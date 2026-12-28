@@ -70,7 +70,13 @@ impl Screen {
             .w(px(b.w))
             .h(px(b.h))
             .opacity(opacity)
-            .child(art::cover(image, b.r, &t))
+            .child(
+                div()
+                    .size_full()
+                    // What cannot be played now steps back.
+                    .when(self.offline && film.file.is_none(), |d| d.opacity(0.28))
+                    .child(art::cover(image, b.r, &t)),
+            )
             // Without artwork the title says what it is.
             .when(missing, |d| {
                 d.child(div().absolute().inset_0().p(px(12.)).medium(14.).text_color(t.muted).child(film.title.clone()))

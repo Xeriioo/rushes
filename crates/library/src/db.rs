@@ -188,6 +188,12 @@ impl Db {
         })
     }
 
+    /// The server has no page for it: it is not asked again.
+    pub fn skip_detail(&self, id: &str) -> Result<()> {
+        self.sql().execute("UPDATE copy SET detail = '{}' WHERE source = ?1 AND id = ?2", [SILO, id])?;
+        Ok(())
+    }
+
     /// The titles whose page was never read, most recent first.
     pub fn without_detail(&self, limit: usize) -> Result<Vec<String>> {
         let sql = self.sql();

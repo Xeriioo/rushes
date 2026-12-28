@@ -1,6 +1,7 @@
 //! What the home page shows, computed from the library.
 
-use library::{Library, Title};
+use library::{Art, Library, Remote, Title};
+use silo::types::{CalendarEvent, MediaRequest};
 
 use crate::i18n::{length, tr};
 
@@ -24,6 +25,7 @@ pub struct Collection {
 #[derive(Clone)]
 pub struct Request {
     pub title: Option<usize>,
+    pub art: Option<Art>,
     pub name: String,
     pub status: String,
     /// Download progress, from 0 to 1.
@@ -33,6 +35,7 @@ pub struct Request {
 #[derive(Clone)]
 pub struct Soon {
     pub title: Option<usize>,
+    pub art: Option<Art>,
     pub name: String,
     pub note: String,
     pub date: String,
@@ -42,19 +45,19 @@ pub struct Soon {
 const SHORT: f32 = 105.;
 
 impl Home {
-    pub fn new(library: &Library) -> Self {
+    pub fn new(library: &Library, requests: &[MediaRequest], calendar: &[CalendarEvent]) -> Self {
         let all = || library.titles.iter().enumerate();
         let started = |t: &Title| t.progress > 0. && t.progress < 0.95;
         let pick = |test: &dyn Fn(&Title) -> bool, n: usize| {
             all().filter(|(_, t)| test(t)).map(|(i, _)| i).take(n).collect::<Vec<_>>()
         };
         Self {
-            resume: pick(&started, 12),
+            resume: library.resume.iter().copied().take(12).collect(),
             recent: pick(&|t| t.progress == 0., 24),
             short: pick(&|t| !t.is_series() && !started(t) && t.minutes > 40. && t.minutes <= SHORT, 12),
             collections: directors(library),
-            requests: Vec::new(),
-            soon: Vec::new(),
+            requests: requests.iter().filter_map(|r| request(library, r)).collect(),
+            soon: soon(library, calendar),
         }
     }
 
@@ -77,6 +80,103 @@ fn directors(library: &Library) -> Vec<Collection> {
     found.sort_by_key(|c| std::cmp::Reverse(c.titles.len()));
     found.truncate(6);
     found
+}
+
+/// A request, until it is in the library.
+fn request(library: &Library, r: &MediaRequest) -> Option<Request> {
+    let download = r.download.as_ref();
+    let phase = download.map(|d| d.phase.as_str());
+    let status = match (r.state.as_str(), phase) {
+        ("available" | "cancelled", _) => return None,
+        ("pending", _) => tr("En attente d’accord", "Waiting for approval"),
+        ("declined", _) => tr("Refusée", "Declined"),
+        ("failed", _) => tr("Échec, à relancer", "Failed, ask again"),
+        (_, Some("importing" | "import_blocked")) => tr("Bientôt dans la bibliothèque", "Almost in the library"),
+        (_, Some("paused" | "stalled")) => tr("Téléchargement en pause", "Download paused"),
+        (_, Some("queued")) => tr("En file", "Queued"),
+        (_, Some(_)) => tr("Téléchargement", "Downloading"),
+        _ => tr("Recherche en cours", "Looking for it"),
+    };
+    let done = download.and_then(|d| d.percent).map(|p| p as f32 / 100.);
+    let name = match r.seasons.as_slice() {
+        [] => r.title.clone(),
+        [season] => format!("{}, {} {season}", r.title, tr("saison", "season")),
+        [first, .., last] => format!("{}, {} {first} {} {last}", r.title, tr("saisons", "seasons"), tr("à", "to")),
+    };
+    let title = r.library_content_id.as_deref().and_then(|id| library.on_silo(id));
+    let art = title.and_then(|t| library.titles[t].poster.clone());
+    let art = art.or_else(|| r.poster_url.clone().map(|url| Art::Silo(Remote(url))));
+    Some(Request { title, art, name, status: status.to_owned(), done })
+}
+
+/// What comes out, one line per title: a season that comes out in one day is one line.
+fn soon(library: &Library, calendar: &[CalendarEvent]) -> Vec<Soon> {
+    let mut found: Vec<(Soon, &str, &CalendarEvent, usize)> = Vec::new();
+    for event in calendar {
+        let id = event.series_id.as_deref().unwrap_or(&event.content_id);
+        if let Some((.., first, episodes)) = found.iter_mut().find(|f| f.1 == id) {
+            *episodes += (event.local_air_date == first.local_air_date) as usize;
+            continue;
+        }
+        let title = library.on_silo(id);
+        let art = event.poster_url.clone().map(|url| Art::Silo(Remote(url)));
+        let art = title.and_then(|t| library.titles[t].poster.clone()).or(art);
+        let line =
+            Soon { title, art, name: event.title.clone(), note: String::new(), date: date(&event.local_air_date) };
+        found.push((line, id, event, 1));
+    }
+    let lines = found.into_iter().map(|(mut line, _, event, episodes)| {
+        line.note = match (event.season_number, event.episode_number) {
+            (Some(season), _) if episodes > 1 => {
+                format!("{} {season}, {episodes} {}", tr("Saison", "Season"), tr("épisodes", "episodes"))
+            }
+            (Some(season), Some(episode)) => {
+                format!("{} {season}, {} {episode}", tr("Saison", "Season"), tr("épisode", "episode"))
+            }
+            _ => tr("Film", "Movie").to_owned(),
+        };
+        line
+    });
+    lines.take(12).collect()
+}
+
+/// `21 janvier`.
+fn date(iso: &str) -> String {
+    const FR: [&str; 12] = [
+        "janvier",
+        "février",
+        "mars",
+        "avril",
+        "mai",
+        "juin",
+        "juillet",
+        "août",
+        "septembre",
+        "octobre",
+        "novembre",
+        "décembre",
+    ];
+    const EN: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let Ok(date) = iso.parse::<jiff::civil::Date>() else { return iso.to_owned() };
+    let month = (date.month() - 1) as usize;
+    match (tr("fr", "en"), date.day()) {
+        ("fr", 1) => format!("1er {}", FR[month]),
+        ("fr", day) => format!("{day} {}", FR[month]),
+        (_, day) => format!("{} {day}", EN[month]),
+    }
 }
 
 /// `Encore 1 h 33`.

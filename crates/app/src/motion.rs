@@ -147,6 +147,17 @@ impl Motion {
         motion
     }
 
+    /// The library was read again: see `State::renumber`.
+    pub fn renumber(&mut self, to: impl Fn(usize) -> Option<usize>) {
+        self.posters = self.posters.drain().filter_map(|(title, poster)| Some((to(title)?, poster))).collect();
+    }
+
+    /// Forgets the posters, to make the next ones come in with the drawer.
+    pub fn restart(&mut self) {
+        self.posters.clear();
+        self.seen = Seen::default();
+    }
+
     /// Points every spring at what `state` asks for.
     pub fn aim(&mut self, state: &State, frame: Frame, aspect: f32) {
         let resized = frame != self.frame;

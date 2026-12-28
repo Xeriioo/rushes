@@ -29,7 +29,7 @@ pub struct Proof {
     pub token: Option<String>,
 }
 
-type Keep = Box<dyn Fn(Option<&Tokens>) + Send + Sync>;
+type Keep = Box<dyn Fn() + Send + Sync>;
 
 struct Session {
     tokens: Mutex<Option<(Tokens, Instant)>>,
@@ -104,12 +104,12 @@ impl Client {
         Err(last)
     }
 
-    /// `keep` is told each time the tokens change, `None` when the session is over.
+    /// `keep` is told each time the tokens or the profile changed and have to be kept.
     pub fn new(
         base: Url,
         tokens: Option<Tokens>,
         profile: Option<Proof>,
-        keep: impl Fn(Option<&Tokens>) + Send + Sync + 'static,
+        keep: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
         // When a kept token expires is not known: the first refusal tells.
         let far = Instant::now() + Duration::from_secs(24 * 3600);
@@ -130,8 +130,13 @@ impl Client {
         lock(&self.session.tokens).is_some()
     }
 
+    pub fn tokens(&self) -> Option<Tokens> {
+        lock(&self.session.tokens).as_ref().map(|(tokens, _)| tokens.clone())
+    }
+
     pub fn set_profile(&self, profile: Option<Proof>) {
         *lock(&self.session.profile) = profile;
+        (self.session.keep)();
     }
 
     pub fn profile(&self) -> Option<Proof> {
@@ -139,9 +144,9 @@ impl Client {
     }
 
     pub(crate) fn set_tokens(&self, tokens: Option<Tokens>, expires_in: u64) {
-        (self.session.keep)(tokens.as_ref());
         let until = Instant::now() + Duration::from_secs(expires_in);
         *lock(&self.session.tokens) = tokens.map(|t| (t, until));
+        (self.session.keep)();
     }
 
     pub(crate) fn url(&self, path: &str) -> String {

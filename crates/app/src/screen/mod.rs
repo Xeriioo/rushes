@@ -1,5 +1,6 @@
 //! The window: turns what the user does into changes of the state, and draws what the springs say.
 
+mod hello;
 mod home;
 mod parts;
 mod posters;
@@ -11,12 +12,13 @@ use gpui::{
     Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, Subscription, Task, Window, div, px,
 };
-use library::Library;
 use library::model::Sort;
+use library::{Art, Library};
 use ui::anim::Entrance;
 use ui::input::Changed;
 use ui::{TextField, theme};
 
+use crate::backend::{Backend, Content, News};
 use crate::data::Home;
 use crate::i18n::tr;
 use crate::layout::{self, Frame, resist};
@@ -24,6 +26,7 @@ use crate::meter;
 use crate::motion::Motion;
 use crate::picture::{self, Picture};
 use crate::state::{Page, State, View};
+use hello::{Hello, Step};
 
 /// The pointer rests this long on a poster before the picture follows.
 const HOVER: Duration = Duration::from_millis(110);
@@ -37,6 +40,11 @@ const WHEEL_PAUSE: Duration = Duration::from_millis(500);
 pub struct Screen {
     library: Library,
     home: Home,
+    /// None with the sample content.
+    backend: Option<Backend>,
+    hello: Hello,
+    /// The server does not answer.
+    offline: bool,
     state: State,
     motion: Motion,
     picture: Picture,
@@ -59,6 +67,7 @@ pub struct Screen {
     pointer: Point<Pixels>,
     _subscriptions: Vec<Subscription>,
     _idle: Task<()>,
+    _news: Task<()>,
 }
 
 struct Drag {
@@ -79,8 +88,22 @@ enum Axis {
 }
 
 impl Screen {
-    pub fn new(library: Library, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let home = Home::new(&library);
+    pub fn new(
+        library: Library,
+        backend: Option<(Backend, flume::Receiver<News>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let home = Home::new(&library, &[], &[]);
+        let (backend, news) = backend.unzip();
+        let news = cx.spawn_in(window, async move |this, cx| {
+            let Some(news) = news else { return };
+            while let Ok(news) = news.recv_async().await {
+                if this.update_in(cx, |this: &mut Self, window, cx| this.hear(news, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let mut state = State { row: home.row(), ..Default::default() };
         state.focus(0);
         state.list = home.recent.clone();
@@ -121,6 +144,9 @@ impl Screen {
         let mut screen = Self {
             library,
             home,
+            backend,
+            hello: Hello::new(cx),
+            offline: false,
             state,
             motion,
             picture: Picture::default(),
@@ -139,9 +165,47 @@ impl Screen {
             pointer: Point::default(),
             _subscriptions: subscriptions,
             _idle: idle,
+            _news: news,
         };
         screen.changed(cx);
+        screen.resume_session(window, cx);
         screen
+    }
+
+    fn hear(&mut self, news: News, window: &mut Window, cx: &mut Context<Self>) {
+        match news {
+            News::Content(content) => self.show(*content, cx),
+            News::Online(on) => {
+                if on {
+                    ui::art::retry(cx);
+                }
+                self.offline = !on;
+                cx.notify();
+            }
+            News::Session => self.keep_session(cx),
+            News::SignedOut => self.greet(Step::Browser, window, cx),
+            News::Locked => self.greet(Step::Pin, window, cx),
+        }
+    }
+
+    /// The library was read again. What is on screen stays where it is: only its numbers change.
+    fn show(&mut self, content: Content, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.library, content.library);
+        self.home = Home::new(&self.library, &content.requests, &content.calendar);
+        let to = |old: usize| self.library.find(&before.titles.get(old)?.id);
+        let empty = self.state.row.is_empty();
+        self.state.renumber(to, self.home.row());
+        self.motion.renumber(to);
+        self.picture.renumber(to);
+        if empty {
+            self.state.focus(0);
+            self.motion.restart();
+            self.title_in = Entrance::now();
+        } else {
+            let (k, count) = (self.state.focus, self.state.row.len());
+            self.state.sx = layout::row_follow(self.state.sx, k, count, self.motion.frame);
+        }
+        self.changed(cx);
     }
 
     /// The state changed: everything it decides follows.
@@ -157,8 +221,9 @@ impl Screen {
             self.shown = page.unwrap_or(self.shown);
         }
         let current = self.state.current;
-        if let Some(title) = self.library.titles.get(current) {
-            self.picture.show(current, title.backdrop.clone(), self.side);
+        match self.library.titles.get(current) {
+            Some(title) => self.picture.show(current, title.backdrop.clone(), self.side),
+            None => self.picture.show(usize::MAX, Some(Art::Welcome), 0.),
         }
         cx.notify();
     }
@@ -464,6 +529,9 @@ impl Screen {
         let typing = self.filter.focus_handle(cx).is_focused(window);
         let (view, open) = (self.state.view, self.state.open);
         match (view, stroke.key.as_str()) {
+            (View::Hello, "enter") => self.hello_enter(window, cx),
+            (View::Hello, "escape") => self.hello_back(window, cx),
+            (View::Hello, "tab") => self.hello_tab(window, cx),
             (View::Title, "escape" | "up") => self.leave_title(cx),
             (View::Home, "escape") => self.close(window, cx),
             (View::Home, "enter") if typing => {
@@ -576,6 +644,8 @@ impl Render for Screen {
             .child(self.posters(window, cx))
             .child(self.rail(cx))
             .children(self.back(cx))
+            .children(self.notice(window, cx))
+            .children(self.hello_panel(window, cx))
             .children(meter::probe(started));
         ui::art::end_frame(window, cx);
         ui::line::start_frame(cx);

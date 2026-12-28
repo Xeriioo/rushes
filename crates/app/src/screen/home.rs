@@ -76,10 +76,12 @@ impl Screen {
             out.push(block(0., y, heading(tr("Reprendre", "Continue"))));
             for (i, &title) in self.home.resume.iter().take(f.cards(WIDE.0)).enumerate() {
                 let film = &self.library.titles[title];
-                let note = if film.is_series() {
-                    tr("Épisode en cours", "Episode in progress").into()
-                } else {
-                    data::left(film)
+                let note = match &film.next {
+                    Some(n) => {
+                        format!("{} {}, {} {}", tr("Saison", "Season"), n.season, tr("épisode", "episode"), n.number)
+                    }
+                    None if film.is_series() => tr("Épisode en cours", "Episode in progress").into(),
+                    None => data::left(film),
                 };
                 let card = self.card("resume", title, WIDE.1, note, true, window, cx);
                 out.push(block(i as f32 * WIDE.0, y + 38., card));
@@ -214,11 +216,9 @@ impl Screen {
             .into_any_element()
     }
 
-    fn row_of(&self, title: Option<usize>, last: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
+    fn row_of(&self, art: Option<&Art>, last: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let t = theme(cx);
-        let image = title
-            .and_then(|i| self.library.titles.get(i)?.poster.as_ref())
-            .and_then(|a| art::get(a, 200., 300., window, cx));
+        let image = art.and_then(|a| art::get(a, 200., 300., window, cx));
         div()
             .relative()
             .flex()
@@ -232,7 +232,7 @@ impl Screen {
 
     pub(super) fn request_row(&self, r: &Request, last: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let t = theme(cx);
-        self.row_of(r.title, last, window, cx)
+        self.row_of(r.art.as_ref(), last, window, cx)
             .child(
                 div()
                     .flex_1()
@@ -260,7 +260,7 @@ impl Screen {
 
     fn soon_row(&self, r: &Soon, last: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let t = theme(cx);
-        self.row_of(r.title, last, window, cx)
+        self.row_of(r.art.as_ref(), last, window, cx)
             .child(
                 div()
                     .flex_1()

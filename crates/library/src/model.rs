@@ -15,6 +15,8 @@ pub enum Art {
     File(PathBuf),
     /// An address on the Silo server, fetched and kept on disk.
     Silo(Remote),
+    /// Shown before there is anything else to show.
+    Welcome,
 }
 
 /// A signed address. The signature changes, the picture does not: two addresses with the same path are the same picture.
@@ -130,6 +132,7 @@ pub struct Library {
     /// Started and not finished, last watched first.
     pub resume: Vec<usize>,
     index: HashMap<String, usize>,
+    copies: HashMap<String, usize>,
 }
 
 /// Order of a wall.
@@ -144,13 +147,20 @@ pub enum Sort {
 impl Library {
     pub fn new(titles: Vec<Title>) -> Self {
         let index = titles.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect();
-        Self { titles, index, ..Default::default() }
+        let silo = |(i, t): (usize, &Title)| Some((t.silo.clone()?, i));
+        let copies = titles.iter().enumerate().filter_map(silo).collect();
+        Self { titles, index, copies, ..Default::default() }
     }
 
     /// The titles in progress, in the order of the library.
     pub fn started(&self) -> Vec<usize> {
         let started = |t: &Title| t.progress > 0. && t.progress < 0.95;
         self.titles.iter().enumerate().filter(|(_, t)| started(t)).map(|(i, _)| i).collect()
+    }
+
+    /// The title that has this identifier on the Silo server.
+    pub fn on_silo(&self, id: &str) -> Option<usize> {
+        self.copies.get(id).copied()
     }
 
     pub fn find(&self, id: &str) -> Option<usize> {

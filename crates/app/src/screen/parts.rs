@@ -288,6 +288,51 @@ impl Screen {
             }))
     }
 
+    /// Top right, when the server does not answer.
+    pub(super) fn notice(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let show = self.offline && matches!(self.state.view, View::Home | View::Title);
+        let opacity = use_spring("notice", if show { 1. } else { 0. }, Tune::FADE, window, cx).clamp(0., 1.);
+        if opacity < 0.02 {
+            return None;
+        }
+        let t = theme(cx);
+        let here = self.library.titles.iter().filter(|t| t.file.is_some()).count();
+        let text = match here {
+            0 => tr("Silo ne répond pas.", "Silo does not answer.").to_owned(),
+            1 => tr("Silo ne répond pas. Un titre est sur ce PC.", "Silo does not answer. One title is on this PC.")
+                .into(),
+            n if crate::i18n::french() => format!("Silo ne répond pas. {n} titres sont sur ce PC."),
+            n => format!("Silo does not answer. {n} titles are on this PC."),
+        };
+        let again = Button::new("retry", Look::Tile).small().label(tr("Réessayer", "Try again")).on_click(cx.listener(
+            |this, _, _, _| {
+                if let Some(backend) = &mut this.backend {
+                    backend.serve();
+                }
+            },
+        ));
+        let bar = div()
+            .absolute()
+            .right(px(24.))
+            .top(px(20.))
+            .h(px(52.))
+            .pl(px(18.))
+            .pr(px(9.))
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .rounded(px(15.))
+            .bg(t.panel)
+            .border_1()
+            .border_color(t.line)
+            .opacity(opacity)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().medium(14.5).text_color(t.fg).whitespace_nowrap().child(text))
+            .child(again);
+        Some(bar.into_any_element())
+    }
+
     pub(super) fn back(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let opacity = self.motion.back.alpha();
         (opacity > 0.02).then(|| {

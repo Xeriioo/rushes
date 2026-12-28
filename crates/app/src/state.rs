@@ -122,6 +122,25 @@ impl State {
         self.idle = false;
     }
 
+    /// The library was read again: titles have new numbers. `to` says which, or None for one that is gone.
+    pub fn renumber(&mut self, to: impl Fn(usize) -> Option<usize>, row: Vec<usize>) {
+        let current = to(self.current);
+        self.row = row;
+        // The poster that stands out stays the same film, wherever it went in the row.
+        self.focus = current.and_then(|c| self.row.iter().position(|&t| t == c)).unwrap_or(self.focus);
+        self.focus = self.focus.min(self.row.len().saturating_sub(1));
+        self.current = match current {
+            Some(title) => title,
+            None => self.row.get(self.focus).copied().unwrap_or(0),
+        };
+        if current.is_none() && self.view == View::Title {
+            self.view = View::Home;
+        }
+        self.hot = self.hot.and_then(&to);
+        // The same posters in the same places must not appear again.
+        self.list = self.list.iter().filter_map(|&t| to(t)).collect();
+    }
+
     pub fn close_drawer(&mut self) {
         self.open = false;
         self.page = Page::Home;
