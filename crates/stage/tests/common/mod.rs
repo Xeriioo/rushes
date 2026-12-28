@@ -1,5 +1,6 @@
 //! What the surface tests share: a picture with padding, drawn with the RGBA surface shader (`vs_rgba_surface`,
 //! `fs_rgba_surface`) and checked, on every adapter wgpu finds.
+#![allow(clippy::unwrap_used)] // helpers of the tests
 #![allow(dead_code)]
 
 use std::num::NonZeroU64;
