@@ -164,6 +164,20 @@ default-features = false
 version = "31.0.1"
 features = ["wgsl-in"]
 
+# Rushes: dma-buf import. ash, glow and khronos-egl must be the versions wgpu-hal exposes.
+[target.'cfg(target_os = "linux")'.dependencies.ash]
+version = "0.38"
+
+[target.'cfg(target_os = "linux")'.dependencies.glow]
+version = "0.18"
+
+[target.'cfg(target_os = "linux")'.dependencies.khronos-egl]
+version = "6"
+features = ["dynamic"]
+
+[target.'cfg(target_os = "linux")'.dependencies.libc]
+version = "0.2"
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.wgpu]
 version = "31.0.1"
 features = [

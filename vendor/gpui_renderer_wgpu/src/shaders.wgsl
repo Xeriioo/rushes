@@ -1505,3 +1505,43 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
 
     return ycbcr_to_RGB * y_cb_cr;
 }
+
+// --- RGBA surfaces (Linux dma-bufs) --- //
+
+struct RgbaSurfaceParams {
+    bounds: Bounds,
+    content_mask: Bounds,
+    // Where the whole picture would be drawn; only the part inside `bounds` shows.
+    picture: Bounds,
+    corner_radii: Corners,
+    // The part of the texture the buffer's own pixels take, and the largest coordinate sampled, half a texel inside
+    // it, so a texture padded to the buffer's row width is never sampled past the buffer's width.
+    texture_scale: vec2<f32>,
+    texture_max: vec2<f32>,
+    opacity: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+}
+
+@group(1) @binding(0) var<uniform> rgba_surface_locals: RgbaSurfaceParams;
+
+@vertex
+fn vs_rgba_surface(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let params = rgba_surface_locals;
+
+    var out = SurfaceVarying();
+    let clipped = clip_to_mask(unit_vertex, params.bounds, params.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    out.texture_position = (clipped.position - params.picture.origin) / params.picture.size * params.texture_scale;
+    return out;
+}
+
+@fragment
+fn fs_rgba_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
+    let position = clamp(input.texture_position, vec2<f32>(0.0), rgba_surface_locals.texture_max);
+    let color = vec4<f32>(textureSampleLevel(t_sprite, s_sprite, position, 0.0).rgb, 1.0);
+    let distance = quad_sdf(input.position.xy, rgba_surface_locals.bounds, rgba_surface_locals.corner_radii);
+    return blend_color(color, rgba_surface_locals.opacity * saturate(0.5 - distance));
+}

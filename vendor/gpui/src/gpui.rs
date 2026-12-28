@@ -32,6 +32,8 @@ mod asset_cache;
 mod assets;
 mod bounds_tree;
 mod color;
+#[cfg(target_os = "linux")]
+mod dma_buf;
 mod element;
 mod elements;
 mod executor;
@@ -116,6 +118,8 @@ pub use app::*;
 pub use asset_cache::*;
 pub use assets::*;
 pub use color::*;
+#[cfg(target_os = "linux")]
+pub use dma_buf::*;
 pub use element::*;
 pub use elements::*;
 pub use executor::*;

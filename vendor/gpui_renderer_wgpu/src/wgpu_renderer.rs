@@ -133,6 +133,9 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    /// Single-plane RGBA textures: the dma-bufs painted on Linux.
+    #[cfg(target_os = "linux")]
+    rgba_surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
 
@@ -176,6 +179,9 @@ struct WgpuBindGroupLayouts {
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+    /// The per-draw parameters of `rgba_surfaces`, at a dynamic offset; its texture uses `texture`.
+    #[cfg(target_os = "linux")]
+    rgba_surface_params: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -204,6 +210,9 @@ struct WgpuResources {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+    /// The painted dma-bufs' imports, dropped with the device.
+    #[cfg(target_os = "linux")]
+    dma_bufs: crate::dma_buf::Surfaces,
 }
 
 struct CachedTextureBindGroup {
@@ -676,12 +685,30 @@ impl WgpuRendererCore {
             ],
         });
 
+        #[cfg(target_os = "linux")]
+        let rgba_surface_params =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("rgba_surface_params_layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(crate::dma_buf::RGBA_SURFACE_PARAMS_SIZE),
+                    },
+                    count: None,
+                }],
+            });
+
         WgpuBindGroupLayouts {
             globals,
             instances,
             path_tiles,
             texture,
             surfaces,
+            #[cfg(target_os = "linux")]
+            rgba_surface_params,
         }
     }
 
@@ -970,6 +997,20 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        #[cfg(target_os = "linux")]
+        let rgba_surfaces = create_pipeline(
+            "rgba_surfaces",
+            "vs_rgba_surface",
+            "fs_rgba_surface",
+            &layouts.globals,
+            &layouts.rgba_surface_params,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            false,
+            &shader_module,
+        );
+
         let surfaces = create_pipeline(
             "surfaces",
             "vs_surface",
@@ -993,6 +1034,8 @@ impl WgpuRendererCore {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            #[cfg(target_os = "linux")]
+            rgba_surfaces,
             premultiplied_alpha,
         }
     }
@@ -1288,6 +1331,11 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
+                #[cfg(target_os = "linux")]
+                dma_bufs: crate::dma_buf::Surfaces::new(
+                    context.dma_buf_import_path(),
+                    context.adapter.get_info().name,
+                ),
             },
             atlas,
             gamma_offset,
@@ -1413,6 +1461,8 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
+        #[cfg(target_os = "linux")]
+        let mut surface_draws = self.prepare_dma_bufs(scene).into_iter();
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1557,8 +1607,18 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
+                    // On Linux, the painted dma-bufs (see `dma_buf.rs`).
+                    #[cfg(target_os = "linux")]
+                    PrimitiveBatch::Surfaces(surfaces) => {
+                        for _ in surfaces {
+                            if let Some(draw) = surface_draws.next().flatten() {
+                                self.draw_dma_buf(&draw, &mut pass);
+                            }
+                        }
+                    }
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
+                    #[cfg(not(target_os = "linux"))]
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
@@ -1719,6 +1779,36 @@ impl WgpuRendererCore {
                 },
             );
         }
+    }
+
+    /// Imports, or reuses the imports of, the frame's painted dma-bufs: one draw per surface, in scene order.
+    #[cfg(target_os = "linux")]
+    fn prepare_dma_bufs(&mut self, scene: &Scene) -> Vec<Option<crate::dma_buf::Draw>> {
+        let resources = &mut self.resources;
+        let surfaces = scene.batches().flat_map(|batch| match batch {
+            PrimitiveBatch::Surfaces(range) => &scene.surfaces[range],
+            _ => &[],
+        });
+        resources.dma_bufs.prepare(
+            &resources.device,
+            &resources.queue,
+            &resources.bind_group_layouts.rgba_surface_params,
+            &resources.bind_group_layouts.texture,
+            &resources.atlas_sampler,
+            surfaces,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn draw_dma_buf(&self, draw: &crate::dma_buf::Draw, pass: &mut wgpu::RenderPass<'_>) {
+        let resources = self.resources();
+        let Some(params) = resources.dma_bufs.params_bind_group() else {
+            return;
+        };
+        pass.set_pipeline(&resources.pipelines.rgba_surfaces);
+        pass.set_bind_group(1, params, &[draw.offset]);
+        pass.set_bind_group(2, &draw.bind_group, &[]);
+        pass.draw(0..4, 0..1);
     }
 
     fn draw_instances(

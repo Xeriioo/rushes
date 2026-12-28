@@ -6051,6 +6051,51 @@ impl Window {
         });
     }
 
+    /// Paint a dma-buf into the scene for the next frame at the current z-index. The picture is stretched over
+    /// `picture_bounds`, and shows inside `bounds`, whose corners are rounded by `corner_radii`. The current element
+    /// opacity applies. See [`DmaBufTexture`](crate::DmaBufTexture) for what the buffer must be.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(target_os = "linux")]
+    pub fn paint_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        picture_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        dma_buf: crate::DmaBufTexture,
+    ) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let visible_bounds = bounds.intersect(&picture_bounds);
+        if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
+            return;
+        }
+        let bounds = self.snap_bounds(visible_bounds);
+        // An uncropped picture follows its snapped bounds, so that at rest its texels land on whole pixels. A cropped
+        // one keeps its exact place, so that it glides under its frame.
+        let picture_bounds = if visible_bounds == picture_bounds {
+            bounds
+        } else {
+            picture_bounds.scale(self.scale_factor())
+        };
+        let content_mask = self.snapped_content_mask();
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(visible_bounds.size)
+            .scale(self.scale_factor());
+        let opacity = self.element_opacity();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            picture_bounds,
+            corner_radii,
+            opacity,
+            dma_buf,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(

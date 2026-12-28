@@ -35,6 +35,7 @@ pub(crate) struct TestPlatform {
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
+    cursor_hidden: std::sync::atomic::AtomicBool,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     current_primary_item: Mutex<Option<ClipboardItem>>,
@@ -247,6 +248,7 @@ impl TestPlatform {
             prompts: Default::default(),
             screen_capture_sources: Default::default(),
             active_cursor: Default::default(),
+            cursor_hidden: Default::default(),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
             active_window: Default::default(),
@@ -783,10 +785,13 @@ impl Platform for TestPlatform {
         *self.active_cursor.lock() = style;
     }
 
-    fn hide_cursor_until_mouse_moves(&self) {}
+    fn hide_cursor_until_mouse_moves(&self) {
+        self.cursor_hidden
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 
     fn is_cursor_visible(&self) -> bool {
-        true
+        !self.cursor_hidden.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {

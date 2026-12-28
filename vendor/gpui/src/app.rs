@@ -1504,6 +1504,15 @@ impl App {
         self.cursor_hide_mode = mode;
     }
 
+    /// Hides the mouse cursor until the user moves the mouse over one of this
+    /// application's windows, e.g. a video player hiding it after a period of
+    /// inactivity. Independent of [`App::set_cursor_hide_mode`], which only
+    /// controls the automatic hide on keyboard input. Does nothing when no
+    /// window is under the pointer or on platforms without cursor hiding.
+    pub fn hide_cursor_until_mouse_moves(&self) {
+        self.platform.hide_cursor_until_mouse_moves();
+    }
+
     /// Returns whether the cursor is currently visible according to the
     /// platform. This will report `false` after a keyboard input has hidden
     /// the cursor and the user has not yet moved the mouse to restore it.

@@ -1172,6 +1172,15 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    /// Where the whole picture would be drawn; only the part inside `bounds` shows.
+    #[cfg(target_os = "linux")]
+    pub picture_bounds: Bounds<ScaledPixels>,
+    #[cfg(target_os = "linux")]
+    pub corner_radii: Corners<ScaledPixels>,
+    #[cfg(target_os = "linux")]
+    pub opacity: f32,
+    #[cfg(target_os = "linux")]
+    pub dma_buf: crate::DmaBufTexture,
 }
 
 impl From<PaintSurface> for Primitive {
