@@ -69,7 +69,7 @@ fn plays_to_eof_with_events() {
     };
     let (player, rx) = Player::new(fast_config(), Backend::Headless).expect("player");
     player.load(&LoadRequest::new(file.to_string_lossy())).expect("load");
-    let events = collect(&rx, |e| matches!(e, PlayerEvent::Ended(_) | PlayerEvent::Error(_)));
+    let events = collect(&rx, |e| matches!(e, PlayerEvent::Ended(_) | PlayerEvent::Failed(_)));
 
     assert!(events.contains(&PlayerEvent::Loaded), "{events:?}");
     assert!(events.iter().any(|e| matches!(e, PlayerEvent::Duration(d) if (*d - 3.0).abs() < 0.2)), "{events:?}");
@@ -178,8 +178,8 @@ fn external_subtitle_with_awkward_name_survives_sub_add() {
 fn bad_url_reports_error_not_panic() {
     let (player, rx) = Player::new(PlayerConfig::default(), Backend::Headless).expect("player");
     player.load(&LoadRequest::new("/nonexistent/definitely-missing.mkv")).expect("load command itself succeeds");
-    let events = collect(&rx, |e| matches!(e, PlayerEvent::Error(_) | PlayerEvent::Ended(_)));
-    assert!(events.iter().any(|e| matches!(e, PlayerEvent::Error(_) | PlayerEvent::Ended(_))), "{events:?}");
+    let events = collect(&rx, |e| matches!(e, PlayerEvent::Failed(_)));
+    assert!(events.iter().any(|e| matches!(e, PlayerEvent::Failed(_))), "{events:?}");
     assert!(player.load(&LoadRequest::new("")).is_err());
 }
 

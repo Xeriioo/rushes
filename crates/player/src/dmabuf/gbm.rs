@@ -238,9 +238,15 @@ pub(super) struct Slot {
     // Destroyed after the texture using it, before the bo.
     _image: Image,
     pub(super) buffer: Buffer,
+    /// Cloned into every frame published from this slot: when it is alone, nobody reads the buffer.
+    pub(super) lease: Arc<()>,
 }
 
 impl Slot {
+    pub(super) fn is_free(&self) -> bool {
+        Arc::strong_count(&self.lease) == 1
+    }
+
     /// Allocate on `device` and make it drawable; `context` must be current on this thread and
     /// `gl` loaded for it.
     pub(super) fn new(
@@ -285,7 +291,7 @@ impl Slot {
                 gl.delete_texture(texture);
                 return Err(render_err(format!("dma-buf framebuffer incomplete ({status:#x})")));
             }
-            Ok(Slot { fbo, texture, _image: image, buffer })
+            Ok(Slot { fbo, texture, _image: image, buffer, lease: Arc::new(()) })
         }
     }
 

@@ -90,8 +90,7 @@ fn texture(frame: &Frame) -> std::io::Result<DmaBufTexture> {
         offset: frame.offset(),
     };
     // GPUI keeps the buffer through the duplicate for as long as it draws it.
-    let texture = DmaBufTexture::new(duplicate(frame.fd())?, layout);
-    // The producer does not wait for the GPU: GPUI does, through the fence.
+    let texture = DmaBufTexture::new(duplicate(frame.fd())?, layout).with_lease(frame.lease());
     match frame.acquire_fence() {
         Some(fence) => Ok(texture.with_acquire_fence(duplicate(fence)?)),
         None => Ok(texture),
@@ -104,21 +103,19 @@ fn build_producer(player: &Player, on_frame: impl Fn() + Send + Sync + 'static) 
         let on_frame = Arc::clone(&on_frame);
         move || on_frame()
     };
+    // Frames are finished when they arrive (no `explicit_sync`): GPUI would wait for their fence on the UI thread, and
+    // mpv's own thread is the one with time to wait.
     // GPUI's own render node and the modifiers it imports, when it reports them.
     if let Some(import) = dma_buf_import()
         && let Some((major, minor)) = import.render_node
     {
         let device = DrmDevice { major, minor };
-        let built = FrameProducer::builder(player)
-            .device(device)
-            .modifiers(import.modifiers)
-            .on_frame(signal.clone())
-            .explicit_sync(true)
-            .build();
+        let built =
+            FrameProducer::builder(player).device(device).modifiers(import.modifiers).on_frame(signal.clone()).build();
         match built {
             Ok(producer) => return Ok(producer),
             Err(error) => log::debug!("cannot render on GPUI's node {device}: {error}"),
         }
     }
-    FrameProducer::builder(player).on_frame(signal).explicit_sync(true).build()
+    FrameProducer::builder(player).on_frame(signal).build()
 }

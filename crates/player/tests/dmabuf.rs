@@ -48,3 +48,28 @@ fn produces_frames_and_resizes() {
     assert_eq!(resized.height(), 100);
     assert!(resized.sequence() > first.sequence());
 }
+
+#[test]
+fn a_held_frame_is_never_written_again() {
+    let cfg = PlayerConfig {
+        extra_options: vec![("ao".into(), "null".into())],
+        allow_generated_sources: true,
+        ..PlayerConfig::default()
+    };
+    let (player, _events) = Player::new(cfg, Backend::Embedded).unwrap();
+    let Ok(producer) = FrameProducer::builder(&player).size(64, 64).build() else {
+        eprintln!("skipped");
+        return;
+    };
+    player
+        .load(&LoadRequest { url: "av://lavfi:testsrc2=size=64x64:rate=60".into(), ..LoadRequest::default() })
+        .unwrap();
+    let held = wait_frame(&producer, |f| f.sequence() > 2);
+    let buffer = |f: &Frame| std::os::fd::AsRawFd::as_raw_fd(f.fd());
+    let mut last = held.sequence();
+    for _ in 0..20 {
+        let next = wait_frame(&producer, |f| f.sequence() > last);
+        assert_ne!(buffer(&next), buffer(&held), "frame {} took the buffer of a held one", next.sequence());
+        last = next.sequence();
+    }
+}

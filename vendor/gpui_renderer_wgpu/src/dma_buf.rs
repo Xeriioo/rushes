@@ -937,7 +937,7 @@ impl Surfaces {
                 bind_group,
                 texture_width: imported_texture.width(),
                 _texture: imported_texture,
-                _dma_buf: texture.clone(),
+                _dma_buf: texture.without_lease(),
             })
         })?;
         let found = (entry.bind_group.clone(), entry.texture_width);

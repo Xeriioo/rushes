@@ -154,7 +154,13 @@ fn run(client: Mpv, tx: Sender<PlayerEvent>, stop: Arc<AtomicBool>) {
             Some(Ok(ev)) => translate(ev, &mut state),
             Some(Err(err)) => {
                 tracing::warn!(%err, "mpv event error");
-                vec![PlayerEvent::Error(err.to_string())]
+                // The binding does not say which event failed: with nothing left to play, it was the end of the file.
+                if client.get_property("idle-active").unwrap_or(false) {
+                    state.last_position = None;
+                    vec![PlayerEvent::Failed(err.to_string())]
+                } else {
+                    vec![PlayerEvent::Error(err.to_string())]
+                }
             }
         };
         for ev in outgoing {

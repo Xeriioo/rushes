@@ -104,7 +104,9 @@ pub enum PlayerEvent {
     Restarted,
     /// Playback of the current file ended.
     Ended(EndReason),
-    /// mpv reported an error (for example the file could not be opened).
+    /// The file could not be opened, or playback stopped on an error. Nothing plays any more.
+    Failed(String),
+    /// mpv reported an error that does not stop playback.
     Error(String),
     /// The mpv core shut down; no more events follow.
     Shutdown,

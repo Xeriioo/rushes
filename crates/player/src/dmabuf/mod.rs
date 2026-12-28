@@ -3,9 +3,8 @@
 //! compositor, a test, ...). No UI toolkit is involved.
 //!
 //! Frames are complete (`glFinish`) when published, unless [`FrameProducerBuilder::explicit_sync`]
-//! is on: then they carry an acquire fence (a `sync_file`) the consumer must wait for. A published [`Frame`] stays unchanged until
-//! two newer frames have been published (ring of [`RING`] buffers); consumers import it (duplicate
-//! the fd) right away. The only `unsafe` code of the crate lives in this module's children.
+//! is on: then they carry an acquire fence (a `sync_file`) the consumer must wait for. A buffer is written
+//! again only once every clone of its [`Frame`], or of [`Frame::lease`], is dropped. The only `unsafe` code of the crate lives in this module's children.
 //!
 //! Create the producer *before* loading media: with `vo=libmpv` mpv fails to open the video output
 //! if no render context exists when a file starts.
@@ -26,8 +25,8 @@ use crate::config::Backend;
 use crate::error::{PlayerError, Result};
 use crate::player::Player;
 
-/// Number of buffers in the ring.
-pub const RING: usize = 3;
+/// Number of buffers in the ring: the last frame, the one on screen, two the GPU may still read, one to write.
+pub const RING: usize = 5;
 /// Largest frame side accepted, in pixels (keeps sizes far from `i32` overflow in GL/EGL).
 pub const MAX_DIMENSION: u32 = 16_384;
 /// `DRM_FORMAT_MOD_LINEAR`: importable on any device.
@@ -60,6 +59,7 @@ pub struct Frame {
     pub(crate) height: u32,
     pub(crate) sequence: u64,
     pub(crate) acquire_fence: Option<Arc<OwnedFd>>,
+    pub(crate) lease: Arc<()>,
 }
 
 impl Frame {
@@ -99,6 +99,10 @@ impl Frame {
     /// [`FrameProducerBuilder::explicit_sync`]. Duplicate it to hand it to the consumer.
     pub fn acquire_fence(&self) -> Option<&OwnedFd> {
         self.acquire_fence.as_deref()
+    }
+    /// Keeps the content of the buffer unchanged for as long as it is held.
+    pub fn lease(&self) -> Arc<()> {
+        Arc::clone(&self.lease)
     }
     /// The DRM device the buffer was allocated on.
     pub fn device(&self) -> DrmDevice {

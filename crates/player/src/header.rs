@@ -2,18 +2,23 @@
 
 use crate::error::{PlayerError, Result};
 
-/// Encode HTTP headers for `http-header-fields`: entries are comma-separated and a backslash
-/// escapes `,` and `\`, so a comma inside a value cannot split an entry. (mpv 0.41 silently
+/// Encode HTTP headers for `http-header-fields`: entries are comma-separated and `\,` is a
+/// comma inside a value. Nothing else is escaped, so a value where a backslash would be read as one is refused. (mpv 0.41 silently
 /// drops the whole option when it is given in `%len%` form: checked against a real server,
 /// which answered 401.)
 pub fn encode_header_fields(headers: &[(String, String)]) -> Result<String> {
     let mut items = Vec::with_capacity(headers.len());
     for (name, value) in headers {
-        if name.is_empty() || name.contains([':', '\r', '\n']) || value.contains(['\r', '\n']) {
+        if name.is_empty()
+            || name.contains([':', '\r', '\n'])
+            || value.contains(['\r', '\n'])
+            || value.contains("\\,")
+            || value.ends_with('\\')
+        {
             return Err(PlayerError::InvalidArgument(format!("invalid HTTP header name or value for {name:?}")));
         }
         let entry = format!("{name}: {value}");
-        items.push(entry.replace('\\', "\\\\").replace(',', "\\,"));
+        items.push(entry.replace(',', "\\,"));
     }
     Ok(items.join(","))
 }
@@ -70,9 +75,10 @@ mod tests {
     }
 
     #[test]
-    fn escapes_commas_and_backslashes() {
-        let out = encode_header_fields(&[h("X-A", "1,2"), h("X-B", "é\\")]).unwrap();
-        assert_eq!(out, "X-A: 1\\,2,X-B: é\\\\");
+    fn escapes_commas_and_nothing_else() {
+        let out = encode_header_fields(&[h("X-A", "1,2"), h("X-B", "a\\b")]).unwrap();
+        assert_eq!(out, "X-A: 1\\,2,X-B: a\\b");
+        assert!(encode_header_fields(&[h("X", "ends with \\")]).is_err(), "it would swallow the next header");
         assert_eq!(encode_header_fields(&[]).unwrap(), "");
     }
 

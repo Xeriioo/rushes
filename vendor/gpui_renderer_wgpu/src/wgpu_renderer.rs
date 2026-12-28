@@ -1632,6 +1632,20 @@ impl WgpuRendererCore {
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        // The producers may write their buffers again once the GPU has read them.
+        #[cfg(target_os = "linux")]
+        {
+            let leases: Vec<_> = scene
+                .surfaces
+                .iter()
+                .filter_map(|surface| surface.dma_buf.lease())
+                .collect();
+            if !leases.is_empty() {
+                self.resources()
+                    .queue
+                    .on_submitted_work_done(move || drop(leases));
+            }
+        }
         Ok(())
     }
 

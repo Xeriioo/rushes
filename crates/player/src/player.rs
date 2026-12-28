@@ -102,7 +102,8 @@ impl Player {
     /// Seek (precise).
     pub fn seek(&self, to: SeekTo) -> Result<()> {
         let (secs, mode) = match to {
-            SeekTo::Absolute(s) => (s, "absolute+exact"),
+            // mpv reads a negative time as counted from the end.
+            SeekTo::Absolute(s) => (s.max(0.), "absolute+exact"),
             SeekTo::Relative(s) => (s, "relative+exact"),
         };
         check_finite(secs, "seek")?;
@@ -223,12 +224,16 @@ impl Player {
         Ok(())
     }
 
-    /// Add and select an external subtitle file or URL.
+    /// Add and select an external subtitle file. Only a local one: mpv would download it while the caller waits, and
+    /// send it the headers of the film, token included.
     pub fn add_subtitle(&self, url: &str, title: Option<&str>, lang: Option<&str>) -> Result<()> {
         if url.is_empty() {
             return Err(PlayerError::InvalidArgument("empty subtitle url".into()));
         }
-        check_media_url(url, self.cfg.allow_generated_sources)?;
+        check_media_url(url, false)?;
+        if url.split_once("://").is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file")) {
+            return Err(PlayerError::InvalidArgument("subtitles must be a local file".into()));
+        }
         let mut args = vec![url, "select"];
         if title.is_some() || lang.is_some() {
             args.push(title.unwrap_or(""));

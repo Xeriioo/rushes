@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use glow::HasContext;
 use libmpv2::Mpv;
@@ -108,6 +109,8 @@ impl Gpu {
     }
 }
 
+const FREE_TIMEOUT: Duration = Duration::from_millis(50);
+
 /// The ring of the render thread.
 struct Ring {
     slots: Vec<Slot>,
@@ -115,6 +118,21 @@ struct Ring {
 }
 
 impl Ring {
+    /// A buffer nobody reads. The consumer lets go within a frame or two: wait for that rather than lose the frame,
+    /// but not for a window that is stuck.
+    fn free(&self, shared: &Shared) -> Option<&Slot> {
+        let since = Instant::now();
+        loop {
+            if let Some(slot) = self.slots.iter().find(|slot| slot.is_free()) {
+                return Some(slot);
+            }
+            if since.elapsed() > FREE_TIMEOUT || lock(&shared.wake).stop {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn release(&mut self, gl: &glow::Context) {
         for slot in self.slots.drain(..) {
             slot.delete(gl);
@@ -123,15 +141,23 @@ impl Ring {
 
     /// Replace the buffers with `RING` new ones of `size`, all with one modifier.
     fn rebuild(&mut self, gpu: &Gpu, size: (u32, u32), modifiers: &[u64], current: &AtomicU64) -> Result<()> {
-        self.release(&gpu.gl);
         let make = |m: &[u64]| Slot::new(&gpu.device, &gpu.display, &gpu.context, &gpu.gl, size, m);
         // Keep the modifier in use if the driver can still allocate it at the new size.
         let first = make(&[current.load(Ordering::Relaxed)]).or_else(|_| make(modifiers))?;
         let modifier = first.buffer.modifier;
-        self.slots.push(first);
-        for _ in 1..RING {
-            self.slots.push(make(&[modifier])?);
+        let mut slots = vec![first];
+        while slots.len() < RING {
+            match make(&[modifier]) {
+                Ok(slot) => slots.push(slot),
+                Err(e) => {
+                    // The old buffers stay in use: a picture at the wrong size beats none.
+                    slots.into_iter().for_each(|slot| slot.delete(&gpu.gl));
+                    return Err(e);
+                }
+            }
         }
+        self.release(&gpu.gl);
+        self.slots = slots;
         self.size = size;
         current.store(modifier, Ordering::Relaxed);
         Ok(())
@@ -206,10 +232,12 @@ fn run(
     let mut ring = Ring { slots: vec![], size: (0, 0) };
     let mut sequence = 0u64;
     let mut have_video = false;
+    // The size last asked for, which `ring.size` is not when its buffers could not be allocated.
+    let mut asked = ring.size;
     loop {
         let (mpv_frame, size) = {
             let mut wake = lock(&shared.wake);
-            while !wake.stop && !wake.mpv_frame && wake.size == ring.size {
+            while !wake.stop && !wake.mpv_frame && wake.size == asked {
                 wake = shared.cv.wait(wake).unwrap_or_else(PoisonError::into_inner);
             }
             if wake.stop {
@@ -217,19 +245,22 @@ fn run(
             }
             (std::mem::take(&mut wake.mpv_frame), wake.size)
         };
-        let resized = size != ring.size;
+        let mut resized = size != asked;
+        asked = size;
         if resized && let Err(e) = ring.rebuild(&gpu, size, &modifiers, &modifier) {
             tracing::error!(%e, "cannot rebuild the dma-buf ring");
-            ring.size = size; // do not spin; wait for the next resize
-            continue;
+            resized = false;
         }
         let new_frame = mpv_frame && ctx.has_new_frame();
         have_video |= new_frame;
         if ring.slots.is_empty() || !(new_frame || (resized && have_video)) {
             continue;
         }
+        let Some(slot) = ring.free(&shared) else {
+            tracing::debug!("every buffer is in use, a frame is lost");
+            continue;
+        };
         sequence += 1;
-        let slot = &ring.slots[(sequence as usize) % RING];
         let (w, h) = ring.size;
         // Unflipped: the top picture row goes to the buffer's first row, as importers read it.
         if let Err(e) = ctx.render(slot.fbo.0.get() as i32, w as i32, h as i32) {
@@ -260,6 +291,7 @@ fn run(
             height: h,
             sequence,
             acquire_fence,
+            lease: Arc::clone(&slot.lease),
         });
         on_frame();
     }

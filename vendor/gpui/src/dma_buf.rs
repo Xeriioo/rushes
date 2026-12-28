@@ -20,7 +20,11 @@ pub struct DmaBufTexture {
     fd: std::sync::Arc<std::os::fd::OwnedFd>,
     layout: DmaBufLayout,
     acquire: Option<std::sync::Arc<AcquireFence>>,
+    lease: Option<Lease>,
 }
+
+/// Something the producer watches: it may write the buffer again once every clone is dropped.
+type Lease = std::sync::Arc<dyn std::any::Any + Send + Sync>;
 
 /// A producer's fence, waited for once by the renderer.
 #[derive(Debug)]
@@ -53,6 +57,30 @@ impl DmaBufTexture {
             fd: std::sync::Arc::new(fd),
             layout,
             acquire: None,
+            lease: None,
+        }
+    }
+
+    /// Ties the buffer's content to `lease`. GPUI keeps a clone until the GPU has finished the last frame that draws
+    /// this texture, so a producer that finds its own the only one left can write the buffer again.
+    #[must_use]
+    pub fn with_lease(mut self, lease: Lease) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
+    /// The lease, for GPUI's renderer to hold while the GPU reads. Not for applications.
+    #[doc(hidden)]
+    pub fn lease(&self) -> Option<Lease> {
+        self.lease.clone()
+    }
+
+    /// The buffer alone, for a cache that keeps it open whatever it contains. Not for applications.
+    #[doc(hidden)]
+    pub fn without_lease(&self) -> Self {
+        Self {
+            lease: None,
+            ..self.clone()
         }
     }
 
