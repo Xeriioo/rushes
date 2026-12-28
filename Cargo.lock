@@ -243,6 +243,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "artwork"
+version = "0.1.0"
+dependencies = [
+ "fast_image_resize",
+ "image",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "as-slice"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1318,6 +1327,20 @@ dependencies = [
  "rayon-core",
  "smallvec",
  "zune-inflate",
+]
+
+[[package]]
+name = "fast_image_resize"
+version = "5.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbc7fe45cf92b43817ff62a3723e862b85bd1d06288f63007f7645d1d2f7a060"
+dependencies = [
+ "bytemuck",
+ "cfg-if",
+ "document-features",
+ "image",
+ "num-traits",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -2780,6 +2803,14 @@ name = "libmpv2-sys"
 version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edb32cabe7176b7d270b0dca6ff418b75187ae8d3854423e3d06fbff376841e4"
+
+[[package]]
+name = "library"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "libredox"
@@ -4263,6 +4294,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rushes"
+version = "0.1.0"
+dependencies = [
+ "artwork",
+ "env_logger",
+ "gpui",
+ "gpui_platform",
+ "jiff 0.2.46",
+ "library",
+ "log",
+ "ui",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5160,7 +5205,12 @@ dependencies = [
 name = "ui"
 version = "0.1.0"
 dependencies = [
+ "artwork",
  "gpui",
+ "image",
+ "library",
+ "log",
+ "unicode-segmentation",
 ]
 
 [[package]]
