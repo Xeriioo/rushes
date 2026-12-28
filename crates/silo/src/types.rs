@@ -303,6 +303,74 @@ pub struct Calendar {
     pub events: Vec<CalendarDay>,
 }
 
+/// How to cut the images made for seeking.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WatchTrickplay {
+    pub interval_ms: u32,
+    pub sheets: Vec<WatchTrickplaySheet>,
+    pub thumbnail_count: u32,
+    pub thumbnail_height: u32,
+    pub thumbnail_width: u32,
+    pub tile_columns: u32,
+    pub tile_rows: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WatchTrickplaySheet {
+    pub index: u32,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RequestMediaState {
+    pub requestable: bool,
+    pub requested_by_viewer: bool,
+    pub state: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// A title as the requests know it, in the library or not.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RequestMediaDetail {
+    pub tmdb_id: i64,
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<u32>,
+    pub overview: Option<String>,
+    pub director: Option<String>,
+    pub creators: Vec<String>,
+    pub poster_path: Option<String>,
+    pub availability: String,
+    pub library_content_id: Option<String>,
+    pub request: RequestMediaState,
+    pub seasons: Vec<RequestMediaSeason>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RequestMediaSeason {
+    pub season_number: u32,
+    pub episode_count: u32,
+    /// missing, partial or available.
+    pub availability: String,
+    pub requested: bool,
+}
+
+/// What is asked for. Without seasons for a film.
+#[derive(Clone, Debug, Serialize)]
+pub struct MediaRequestCreate {
+    pub media_type: String,
+    pub tmdb_id: i64,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_path: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seasons: Vec<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct EventsSocketTicket {
     pub ticket: String,

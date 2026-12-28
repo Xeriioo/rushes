@@ -3,8 +3,10 @@
 pub mod db;
 pub mod model;
 pub mod sample;
+pub mod sheet;
 pub mod sync;
 pub mod text;
 
 pub use db::Db;
-pub use model::{Art, Cast, Episode, Kind, Library, Next, Person, Remote, Scene, Title};
+pub use model::{Art, Kind, Library, Next, Remote, Scene, Title};
+pub use sheet::Sheet;

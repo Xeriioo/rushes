@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::sheet::{Person, Sheet};
 use crate::text::fold;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -15,6 +16,8 @@ pub enum Art {
     File(PathBuf),
     /// An address on the Silo server, fetched and kept on disk.
     Silo(Remote),
+    /// A rectangle of an image of the server: x, y, width, height.
+    Part(Remote, [u32; 4]),
     /// Shown before there is anything else to show.
     Welcome,
 }
@@ -100,35 +103,12 @@ impl Title {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Person {
-    pub id: String,
-    pub name: String,
-    pub photo: Option<Art>,
-}
-
-/// A person in a title.
-#[derive(Clone, Debug)]
-pub struct Cast {
-    pub person: usize,
-    pub role: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct Episode {
-    pub season: u32,
-    pub number: u32,
-    pub name: String,
-    pub image: Option<Art>,
-}
-
 /// Everything the screens show, read from the database in one go. Titles are named by their index in it.
 #[derive(Default)]
 pub struct Library {
     pub titles: Vec<Title>,
-    pub people: Vec<Person>,
-    pub cast: HashMap<usize, Vec<Cast>>,
-    pub episodes: HashMap<usize, Vec<Episode>>,
+    /// Pages by key. Only the sample content has them here: the others are read when they are opened.
+    pub sheets: HashMap<String, Sheet>,
     /// Started and not finished, last watched first.
     pub resume: Vec<usize>,
     index: HashMap<String, usize>,
@@ -181,14 +161,17 @@ impl Library {
         found
     }
 
-    pub fn by_person(&self, person: usize) -> Vec<usize> {
-        let mut found: Vec<usize> = self
-            .cast
-            .iter()
-            .filter(|(_, cast)| cast.iter().any(|c| c.person == person))
-            .map(|(&title, _)| title)
-            .collect();
-        found.sort_unstable();
-        found
+    /// Somebody of the sample content.
+    pub fn person(&self, id: &str) -> Option<Person> {
+        let mut person: Option<Person> = None;
+        for title in &self.titles {
+            let Some(member) = self.sheets.get(&title.id).and_then(|s| s.cast.iter().find(|m| m.id == id)) else {
+                continue;
+            };
+            let new =
+                || Person { id: id.into(), name: member.name.clone(), photo: member.photo.clone(), titles: vec![] };
+            person.get_or_insert_with(new).titles.push(title.id.clone());
+        }
+        person
     }
 }

@@ -1,10 +1,11 @@
 //! Brings what the server has into the database. Each step stands alone: whatever fails, the rest is up to date.
 
 use silo::Client;
-use silo::types::{CalendarEvent, CatalogItem, ItemDetail, MediaRequest};
+use silo::types::{CalendarEvent, CatalogItem, ItemDetail, MediaRequest, RequestMediaSeason};
 
 use crate::db::{self, Db};
 use crate::model::Kind;
+use crate::sheet::{SeasonState, seasons_note, tiles_note};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -87,5 +88,47 @@ pub async fn detail(client: &Client, db: &Db, id: &str) -> Result<()> {
     let body = client.item(id).await?;
     let detail: ItemDetail = serde_json::from_value(body.clone()).map_err(db::Error::from)?;
     db.put_detail(&detail, &body)?;
+    Ok(())
+}
+
+/// Everything the page of a title shows. `kind` is known from the card.
+pub async fn sheet(client: &Client, db: &Db, id: &str, kind: Kind) -> Result<()> {
+    detail(client, db, id).await?;
+    if kind == Kind::Film {
+        // Most servers have no such images: the page then has no scenes.
+        if let Some(tiles) = client.trickplay(id).await? {
+            db.set_note(&tiles_note(id), &tiles)?;
+        }
+        return Ok(());
+    }
+    let seasons = client.seasons(id).await?;
+    let mut episodes = Vec::new();
+    for season in &seasons {
+        episodes.extend(client.episodes(&season.content_id).await?);
+    }
+    db.put_seasons(id, &seasons, &episodes)?;
+    // The seasons the library misses, when the server takes requests.
+    let Some(tmdb) = db.tmdb(id)? else { return Ok(()) };
+    match client.request_detail("series", &tmdb).await {
+        Ok(known) => {
+            let state = |s: &RequestMediaSeason| match s.availability.as_str() {
+                "missing" if s.requested => SeasonState::Requested,
+                "missing" => SeasonState::Missing,
+                _ => SeasonState::Here,
+            };
+            let states: Vec<_> = known.seasons.iter().map(|s| (s.season_number, state(s))).collect();
+            db.set_note(&seasons_note(id), &states)?;
+        }
+        Err(silo::Error::Refused { .. }) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Somebody: the server knows all their titles, the pages already read only some.
+pub async fn person(client: &Client, db: &Db, id: &str) -> Result<()> {
+    let titles = client.titles_of(id).await?;
+    db.put_cards(&titles, 0)?;
+    db.put_titles_of(id, &titles)?;
     Ok(())
 }

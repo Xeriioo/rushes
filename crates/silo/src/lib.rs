@@ -7,6 +7,7 @@ mod client;
 mod error;
 mod events;
 mod marks;
+mod requests;
 pub mod types;
 
 pub use auth::{Poll, Waiting};

@@ -7,15 +7,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use silo::types::{CatalogItem, ItemDetail, ProgressEntry};
+use silo::types::{CatalogItem, Episode, ItemDetail, ProgressEntry, Season};
 
 use crate::model::{Art, Kind, Library, Next, Remote, Title};
 
 /// Each step brings the schema from its index to the next version. Never edit one that was released.
 const STEPS: [&str; 1] = [include_str!("schema.sql")];
-const SILO: &str = "silo";
+pub(crate) const SILO: &str = "silo";
 /// Past this share a title is finished: only the credits are left.
 const FINISHED: f64 = 0.95;
+
+/// What the user says of a title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Wanted,
+    Liked,
+    Seen,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -64,7 +72,7 @@ impl Db {
         Ok(Self(Arc::new(Mutex::new(sql))))
     }
 
-    fn sql(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn sql(&self) -> MutexGuard<'_, Connection> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -194,6 +202,77 @@ impl Db {
         Ok(())
     }
 
+    /// The seasons of a series and all their episodes.
+    pub fn put_seasons(&self, series: &str, seasons: &[Season], episodes: &[Episode]) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM season WHERE source = ?1 AND series = ?2", [SILO, series])?;
+            tx.execute("DELETE FROM episode WHERE source = ?1 AND series = ?2", [SILO, series])?;
+            let mut put = tx.prepare_cached("INSERT OR REPLACE INTO season VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+            for s in seasons {
+                put.execute(params![SILO, series, s.season_number, s.content_id, s.title, s.poster_url])?;
+            }
+            let mut put = tx.prepare_cached(
+                "INSERT OR REPLACE INTO episode (source, id, series, season, number, title, overview, minutes, still, aired)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for e in episodes {
+                put.execute(params![
+                    SILO,
+                    e.content_id,
+                    series,
+                    e.season_number,
+                    e.episode_number,
+                    e.title,
+                    e.overview.as_deref().unwrap_or(""),
+                    e.runtime,
+                    e.still_url,
+                    e.air_date,
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Adds the titles somebody is in. Their place in the credits is not known: after everybody else.
+    pub fn put_titles_of(&self, person: &str, titles: &[CatalogItem]) -> Result<()> {
+        self.write(|tx| {
+            let mut put = tx.prepare_cached(
+                "INSERT INTO credit SELECT ?1, ?2, 1000 + coalesce(max(place), 0), ?3, '' FROM credit
+                 WHERE source = ?1 AND title = ?2
+                 HAVING NOT EXISTS (SELECT 1 FROM credit WHERE source = ?1 AND title = ?2 AND person = ?3)",
+            )?;
+            for title in titles.iter().filter(|t| kind(&t.r#type).is_some()) {
+                put.execute(params![SILO, title.content_id, person])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The TMDB identifier of a title of the server.
+    pub fn tmdb(&self, id: &str) -> Result<Option<String>> {
+        let find = "SELECT key FROM copy WHERE source = ?1 AND id = ?2";
+        let key: Option<String> = self.sql().query_row(find, [SILO, id], |row| row.get(0)).optional()?;
+        Ok(key.filter(|k| k.starts_with("tmdb:")).and_then(|k| k.rsplit(':').next().map(str::to_owned)))
+    }
+
+    /// The user marked a title. Shown at once: the server follows.
+    pub fn mark(&self, id: &str, mark: Mark, on: bool) -> Result<()> {
+        let column = match mark {
+            Mark::Wanted => "wanted",
+            Mark::Liked => "liked",
+            Mark::Seen => "seen",
+        };
+        self.write(|tx| {
+            tx.execute(&format!("UPDATE copy SET {column} = ?3 WHERE source = ?1 AND id = ?2"), params![SILO, id, on])?;
+            if mark == Mark::Seen {
+                // Seen or not, it is no longer in progress.
+                tx.execute("DELETE FROM progress WHERE id = ?1", [id])?;
+                tx.execute("DELETE FROM resume WHERE title = ?1", [id])?;
+            }
+            Ok(())
+        })
+    }
+
     /// The titles whose page was never read, most recent first.
     pub fn without_detail(&self, limit: usize) -> Result<Vec<String>> {
         let sql = self.sql();
@@ -292,10 +371,20 @@ impl Db {
     }
 }
 
+pub(crate) fn share(position: f64, duration: f64) -> f64 {
+    if duration > 0. { (position / duration).clamp(0., 1.) } else { 0. }
+}
+
+pub(crate) fn art(row: &Row, column: usize) -> rusqlite::Result<Option<Art>> {
+    Ok(row.get::<_, Option<String>>(column)?.filter(|a| !a.is_empty()).map(|a| match a.strip_prefix("file:") {
+        Some(path) => Art::File(path.into()),
+        None => Art::Silo(Remote(a)),
+    }))
+}
+
 /// How far each title was watched, by identifier of the copy.
 fn lefts(sql: &Connection) -> Result<HashMap<String, (f32, Option<Next>)>> {
     let mut left = HashMap::new();
-    let share = |position: f64, duration: f64| if duration > 0. { (position / duration).clamp(0., 1.) } else { 0. };
     let mut films = sql.prepare("SELECT id, position, duration FROM progress WHERE done = 0 AND position > 0")?;
     let mut rows = films.query([])?;
     while let Some(row) = rows.next()? {
@@ -318,12 +407,6 @@ fn lefts(sql: &Connection) -> Result<HashMap<String, (f32, Option<Next>)>> {
 
 fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
     let (name, by): (String, String) = (row.get(4)?, row.get(5)?);
-    let art = |column: usize| -> rusqlite::Result<Option<Art>> {
-        Ok(row.get::<_, Option<String>>(column)?.filter(|a| !a.is_empty()).map(|a| match a.strip_prefix("file:") {
-            Some(path) => Art::File(path.into()),
-            None => Art::Silo(Remote(a)),
-        }))
-    };
     let on_silo = row.get::<_, String>(1)? == SILO;
     Ok(Title {
         id: key,
@@ -335,9 +418,9 @@ fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
         minutes: row.get(7)?,
         progress: 0.,
         overview: row.get(8)?,
-        poster: art(9)?,
-        backdrop: art(10)?,
-        logo: art(11)?,
+        poster: art(row, 9)?,
+        backdrop: art(row, 10)?,
+        logo: art(row, 11)?,
         scenes: Vec::new(),
         file: row.get::<_, Option<String>>(12)?.map(Into::into),
         silo: if on_silo { Some(row.get(2)?) } else { None },

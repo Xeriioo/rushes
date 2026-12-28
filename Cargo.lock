@@ -4716,11 +4716,16 @@ version = "0.1.0"
 dependencies = [
  "artwork",
  "env_logger",
+ "flume",
  "gpui",
  "gpui_platform",
  "jiff 0.2.46",
  "library",
  "log",
+ "serde",
+ "serde_json",
+ "silo",
+ "tokio",
  "ui",
 ]
 

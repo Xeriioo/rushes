@@ -1,8 +1,8 @@
 use crate::client::Client;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::types::{
     Calendar, CalendarEvent, CatalogItem, Episode, List, MediaRequest, ProgressEntry, Season, Section,
-    SectionCollection,
+    SectionCollection, WatchTrickplay,
 };
 
 /// Artwork widths, in device pixels: a poster is 200 px wide at most on screen, twice that on a dense one.
@@ -36,6 +36,22 @@ impl Client {
     /// Of a season or of a whole series.
     pub async fn episodes(&self, id: &str) -> Result<Vec<Episode>> {
         Ok(self.get::<List<Episode>>(&format!("/catalog/items/{id}/episodes"), &SIZES).await?.items)
+    }
+
+    /// The titles of the library somebody is in.
+    pub async fn titles_of(&self, person: &str) -> Result<Vec<CatalogItem>> {
+        let mut query = vec![("source", "person"), ("person_id", person), ("limit", PAGE)];
+        query.extend(SIZES);
+        Ok(self.get::<List<CatalogItem>>("/catalog", &query).await?.items)
+    }
+
+    /// The images for seeking. None when the server has not made any.
+    pub async fn trickplay(&self, id: &str) -> Result<Option<WatchTrickplay>> {
+        match self.get(&format!("/watch/{id}/trickplay"), &[]).await {
+            Ok(tiles) => Ok(Some(tiles)),
+            Err(Error::Refused { status: 404, .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn home(&self) -> Result<Vec<Section>> {
