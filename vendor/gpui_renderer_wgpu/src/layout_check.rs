@@ -19,17 +19,13 @@ pub(crate) fn check_layout(
     // 4 bytes per pixel (`DRM_FORMAT_ABGR8888`). u128 cannot overflow with u32 operands.
     let row = u128::from(width) * 4;
     if u128::from(stride) < row {
-        return Err(format!(
-            "stride {stride} is shorter than a row of {width} pixels ({row} bytes)"
-        ));
+        return Err(format!("stride {stride} is shorter than a row of {width} pixels ({row} bytes)"));
     }
     let end = u128::from(offset) + u128::from(stride) * u128::from(height - 1) + row;
     if let Some(size) = buffer_size
         && end > u128::from(size)
     {
-        return Err(format!(
-            "the layout reaches byte {end}, past the buffer's {size} bytes"
-        ));
+        return Err(format!("the layout reaches byte {end}, past the buffer's {size} bytes"));
     }
     Ok(())
 }

@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+player = { path = "crates/player" }
+stage = { path = "crates/stage" }
+ui = { path = "crates/ui" }
+
+gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
+
+anyhow = "1"
+env_logger = "0.11"
+flume = "0.12"
+glow = "0.18"
+libmpv2 = "7.0.1"
+libmpv2-sys = "4.0.1"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = { version = "0.1", features = ["log"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+
+# GPUI with dma-buf surfaces: see docs/video.md.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
+
+# Debug builds are what we run every day here: optimise what we do not write.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 4

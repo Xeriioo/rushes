@@ -13,11 +13,7 @@ pub(crate) fn wait_signalled(fence: BorrowedFd<'_>, timeout: Duration) -> std::i
         let remaining = deadline.saturating_duration_since(Instant::now());
         // Round up, so a sub-millisecond remainder is not a busy loop of zero timeouts.
         let millis = remaining.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
-        let mut poll = libc::pollfd {
-            fd: fence.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut poll = libc::pollfd { fd: fence.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid `pollfd`, and the count says so.
         match unsafe { libc::poll(&mut poll, 1, millis) } {
             0 if Instant::now() >= deadline => return Ok(false),
@@ -27,10 +23,7 @@ pub(crate) fn wait_signalled(fence: BorrowedFd<'_>, timeout: Duration) -> std::i
                 return if poll.revents & libc::POLLIN != 0 {
                     Ok(true)
                 } else {
-                    Err(std::io::Error::other(format!(
-                        "the fence polled {:#x}, not readable",
-                        poll.revents
-                    )))
+                    Err(std::io::Error::other(format!("the fence polled {:#x}, not readable", poll.revents)))
                 };
             }
             _ => {

@@ -22,34 +22,25 @@ struct Entry<V> {
 
 impl<K: Hash + Eq, V> SurfaceCache<K, V> {
     pub(crate) fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            frame: 0,
-        }
+        Self { entries: HashMap::new(), frame: 0 }
     }
 
     /// Starts a frame, dropping the entries that went unused for the last [`EVICT_AFTER_FRAMES`] frames.
     pub(crate) fn begin_frame(&mut self) {
         self.frame += 1;
         let frame = self.frame;
-        self.entries
-            .retain(|_, entry| frame - entry.last_used <= EVICT_AFTER_FRAMES);
+        self.entries.retain(|_, entry| frame - entry.last_used <= EVICT_AFTER_FRAMES);
     }
 
     /// The value for `key`, made with `make` if there is none, and marked as used in this frame. A value `make`
     /// fails to make is not kept, so the next frame tries again.
-    pub(crate) fn get_or_try_insert_with<E>(
-        &mut self,
-        key: K,
-        make: impl FnOnce() -> Result<V, E>,
-    ) -> Result<&V, E> {
+    pub(crate) fn get_or_try_insert_with<E>(&mut self, key: K, make: impl FnOnce() -> Result<V, E>) -> Result<&V, E> {
         let frame = self.frame;
         let entry = match self.entries.entry(key) {
             std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
-            std::collections::hash_map::Entry::Vacant(vacant) => vacant.insert(Entry {
-                value: make()?,
-                last_used: frame,
-            }),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(Entry { value: make()?, last_used: frame })
+            }
         };
         entry.last_used = frame;
         Ok(&entry.value)
