@@ -6,7 +6,7 @@ use axum::routing::get;
 use serde_json::{Value, json};
 
 use super::browse::visible;
-use super::{Routes, Shared};
+use super::{Routes, Shared, requests};
 use crate::auth::Viewer;
 use crate::card::{self, Sizes};
 use crate::data::{Kind, Node};
@@ -92,15 +92,10 @@ async fn seasons(
 /// Whether the seasons the server lacks can be asked for.
 async fn request_state(State(app): Shared, viewer: Viewer, Path(id): Path<String>) -> Result<Json<Value>, Problem> {
     let title = find(&app, &viewer, &id)?.title();
-    let requested: Vec<u32> = app
-        .store()
-        .requests
-        .iter()
-        .filter(|r| r.media_type == "series" && r.tmdb_id == title.tmdb_id && r.outcome == "active")
-        .flat_map(|r| r.seasons.clone())
-        .collect();
-    let missing: Vec<u32> = title.seasons.iter().filter(|s| !s.on_server).map(|s| s.number).collect();
-    let open: Vec<u32> = missing.iter().copied().filter(|n| !requested.contains(n)).collect();
+    let missing = requests::lacking_seasons(&app, title);
+    // A title has one open request at most, so nothing else can be asked for meanwhile.
+    let requested = requests::open_seasons(&app, title);
+    let open = if requested.is_some() { Vec::new() } else { missing.clone() };
     let state = if !open.is_empty() {
         "requestable"
     } else if !missing.is_empty() {
@@ -108,7 +103,8 @@ async fn request_state(State(app): Shared, viewer: Viewer, Path(id): Path<String
     } else {
         "none"
     };
-    let season = open.first().or(missing.first()).copied().unwrap_or(0);
+    let covered = requested.unwrap_or_default();
+    let season = open.first().or(covered.first()).or(missing.first()).copied().unwrap_or(0);
     let mut out = json!({
         "state": state,
         "season_number": season,

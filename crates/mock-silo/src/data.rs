@@ -79,6 +79,9 @@ struct Series {
     seasons: Vec<Vec<String>>,
     #[serde(default)]
     missing: Vec<u32>,
+    /// Seasons still airing, of which the server has only the episodes listed.
+    #[serde(default)]
+    partial: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -159,6 +162,8 @@ pub(crate) struct Season {
     pub episodes: Vec<String>,
     /// False for a season the server does not have yet, and offers to request.
     pub on_server: bool,
+    /// True while more episodes have aired than the server holds.
+    pub partial: bool,
 }
 
 /// A film or a series.
@@ -355,7 +360,7 @@ impl Catalog {
         }
         for series in fixtures.series {
             let index = u32::try_from(titles.len()).unwrap_or(u32::MAX);
-            let missing = series.missing;
+            let (missing, partial) = (series.missing, series.partial);
             titles.push(Title {
                 search: fold(&series.title),
                 sort: sort_key(&series.title),
@@ -376,7 +381,12 @@ impl Catalog {
                 art: true,
                 seasons: (1..)
                     .zip(series.seasons)
-                    .map(|(number, episodes)| Season { number, episodes, on_server: !missing.contains(&number) })
+                    .map(|(number, episodes)| Season {
+                        number,
+                        episodes,
+                        on_server: !missing.contains(&number),
+                        partial: partial.contains(&number),
+                    })
                     .collect(),
                 show_status: Some(series.show_status),
                 added_at: added_at(index),
