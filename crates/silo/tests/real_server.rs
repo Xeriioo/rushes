@@ -334,16 +334,6 @@ fn second_played(url: &str, at: f64, options: &[&str]) -> u32 {
     shown
 }
 
-/// Kind, time and flags of the first packets: where a stream says it begins.
-fn first_packets(input: &str) -> String {
-    let mut command = Command::new("ffprobe");
-    command.args(["-v", "error"]);
-    input_options(&mut command, input);
-    command.args(["-show_entries", "packet=codec_type,pts_time,flags", "-of", "csv=p=0"]);
-    let done = command.args(["-read_intervals", "%+#4", input]).output().unwrap();
-    String::from_utf8_lossy(&done.stdout).split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Codec of the video and of the audio.
 fn probe(input: &str) -> (String, String) {
     let mut command = Command::new("ffprobe");
@@ -419,19 +409,23 @@ async fn delivers(label: &str, attempt: &Attempt, position: f64) {
     let shown = second_played(&url, line.player_start_seconds, &[]);
     let jumped = second_shown(&url, line.player_start_seconds);
     println!("{label}: asked {position}, mpv shows {shown}, ffmpeg jumping there shows {jumped}");
+    // Loose on purpose: in HLS mpv sometimes opens one segment late.
+    assert!(near(f64::from(shown), position), "{label}: asked {position}, mpv shows {shown}");
+
     let base = Url::parse(&url).unwrap();
     if base.path().ends_with(".m3u8") {
-        let earlier = second_played(&url, line.player_start_seconds, &["--hr-seek-demuxer-offset=2"]);
-        println!("{label}: mpv seeking 2 s earlier in the stream shows {earlier}");
-        println!("{label}: the stream begins {}", first_packets(&url));
-        // Segments are 2 s long: whether the one for this position holds it.
+        // The server is not the late one: the 2 s segment for this position begins with it.
         let number = (position / 2.) as u32;
         let mut segment = base.join(&format!("segment/seg_{number:05}.ts")).unwrap();
         segment.set_query(base.query());
-        let holds = second_shown(segment.as_str(), 0.);
-        println!("{label}: segment {number} shows {holds}, begins {}", first_packets(segment.as_str()));
+        assert_eq!(second_shown(segment.as_str(), 0.), number * 2, "{label}: segment {number}");
+        // What makes mpv exact. Not below 2 s, where the same option shows second 4.
+        if position >= 2. {
+            let earlier = second_played(&url, line.player_start_seconds, &["--hr-seek-demuxer-offset=2"]);
+            println!("{label}: mpv seeking 2 s earlier in the stream shows {earlier}");
+            assert_eq!(f64::from(earlier), position, "{label}: with the demuxer offset");
+        }
     }
-    assert!(near(f64::from(shown), position), "{label}: asked {position}, mpv shows {shown}");
 }
 
 async fn converted(film: &str) {
