@@ -488,6 +488,22 @@ pub struct PlaybackPlan {
     pub effective_recipe: EffectiveRecipeV3,
     pub subtitle: SubtitleDecisionV3,
     pub source: PlaybackSource,
+    /// What the server can make of this file, best first.
+    #[serde(default)]
+    pub available_qualities: Vec<AvailableQualityV3>,
+    /// The label of the one that plays. Absent for the source, and from older servers.
+    pub active_quality: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct AvailableQualityV3 {
+    /// Sent back to choose it.
+    pub label: String,
+    pub display_name: Option<String>,
+    pub height: Option<u32>,
+    pub bitrate_kbps: Option<u32>,
+    /// The file itself, and not a conversion.
+    pub preserves_source: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -525,6 +541,7 @@ pub struct TrackIdentityV3 {
 pub struct EffectiveRecipeV3 {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
+    pub width: Option<u32>,
     pub height: Option<u32>,
     pub bitrate_kbps: Option<u32>,
 }
@@ -616,6 +633,19 @@ pub struct WatchSubtitleSignature {
 pub struct WatchFileVersion {
     pub file_id: String,
     pub resolution: String,
+    #[serde(default)]
+    pub codec_video: String,
+    #[serde(default)]
+    pub hdr: bool,
+    /// Bits per second.
+    #[serde(default)]
+    pub bitrate: u64,
+    /// `Director's Cut`, as the file says it.
+    pub edition_raw: Option<String>,
+    /// A film in several files: this one is that part, from 1.
+    pub presentation_part_index: Option<i64>,
+    #[serde(default)]
+    pub chapters: Vec<WatchChapter>,
     pub duration_seconds: f64,
     #[serde(default)]
     pub audio_tracks: Vec<WatchAudioTrack>,
@@ -636,6 +666,12 @@ pub struct WatchAudioTrack {
     pub embedded_title: Option<String>,
     pub codec: Option<String>,
     pub channels: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct WatchChapter {
+    pub title: String,
+    pub start_seconds: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
