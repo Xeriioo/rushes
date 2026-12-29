@@ -287,6 +287,7 @@ pub struct Toggle {
     id: SharedString,
     name: SharedString,
     on: bool,
+    over: bool,
     on_change: OnToggle,
 }
 
@@ -297,13 +298,19 @@ impl Toggle {
         on: bool,
         on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
     ) -> Self {
-        Self { id: id.into(), name: name.into(), on, on_change: Rc::new(on_change) }
+        Self { id: id.into(), name: name.into(), on, over: false, on_change: Rc::new(on_change) }
+    }
+
+    /// In the player: always dark.
+    pub fn over_film(mut self) -> Self {
+        self.over = true;
+        self
     }
 }
 
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let t = theme(cx);
+        let t = if self.over { Theme::dark() } else { theme(cx) };
         let at =
             use_spring(SharedString::from(format!("{}-at", self.id)), self.on as u8 as f32, Tune::PANEL, window, cx);
         let shade = at.clamp(0., 1.);

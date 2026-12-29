@@ -8,22 +8,26 @@ use gpui::{Context, ScrollHandle, Task, Window};
 use library::sheet::Episode;
 use library::{Art, Title, sync};
 use player::{EndReason, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, TrackKind};
-use silo::playback::Again;
+use silo::playback::{AUTO, Again};
 use silo::types::{
     AudioPreferenceUpdate, SelectedTracksV3, SubtitleInventoryItemV3, SubtitlePreferenceUpdate, SubtitleSearchResult,
-    TrackIdentityV3, WatchDetail, WatchMarker, WatchTrickplay,
+    TrackIdentityV3, WatchDetail, WatchFileVersion, WatchMarker, WatchTrickplay,
 };
 use tokio::sync::mpsc;
 use ui::anim::Entrance;
 use ui::spring::{Spring, Tune};
 
 use super::Screen;
+use super::controls::sound_icon;
+use super::player_menu::Panel;
 use crate::data::language;
 use crate::desktop::{Desktop, Now, Remote};
 use crate::engine::Engine;
 use crate::i18n::tr;
+use crate::knob::{self, DELAY, Knob};
 use crate::layout::{self, Box2};
 use crate::play::{self, Load, Order, Place, Refusal, Told};
+use crate::settings::Sight;
 use crate::state::{State, Tab, View};
 use crate::timeline::Timeline;
 
@@ -53,6 +57,12 @@ pub(super) const JUMP: f64 = 10.;
 const FLIGHT: Duration = Duration::from_millis(950);
 const LAND: Duration = Duration::from_millis(500);
 pub(super) const FADE: Duration = Duration::from_millis(420);
+/// Between the subtitles and the line of time.
+const ABOVE: f32 = 14.;
+/// What a key did is said for this long.
+pub(super) const FLASH: Duration = Duration::from_millis(900);
+/// The chapter before, rather than the start of this one, for this many seconds after it started.
+const AGAIN: f64 = 3.;
 
 /// A film or an episode.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,10 +76,39 @@ pub(super) struct What {
     pub minutes: f32,
 }
 
+/// When the film stops by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Menu {
-    Tracks,
-    Facts,
+pub(super) enum Sleep {
+    At(Instant),
+    /// With the film, or with the episode.
+    End,
+}
+
+impl Sleep {
+    pub fn after(minutes: u32) -> Self {
+        Self::At(Instant::now() + Duration::from_secs(u64::from(minutes) * 60))
+    }
+
+    /// Minutes left, the one that runs included. None when it waits for the end.
+    pub fn left(self, now: Instant) -> Option<u32> {
+        match self {
+            Self::At(at) => Some(at.saturating_duration_since(now).as_secs().div_ceil(60) as u32),
+            Self::End => None,
+        }
+    }
+
+    fn due(self, now: Instant) -> bool {
+        matches!(self, Self::At(at) if at <= now)
+    }
+}
+
+/// What a key just did, for a moment on the picture.
+pub(super) struct Flash {
+    pub icon: &'static str,
+    pub text: String,
+    pub since: Instant,
+    /// Seconds jumped so far: several presses add up.
+    jumped: f64,
 }
 
 /// Subtitles, as they were chosen.
@@ -129,7 +168,28 @@ pub(super) struct Playing {
     pub search: Search,
     /// Texts already fetched, by track.
     texts: HashMap<String, PathBuf>,
-    pub speed: usize,
+    /// In percent.
+    pub speed: u32,
+    /// Milliseconds the subtitles come later. For this film: the next one has others.
+    pub delay: i32,
+    /// What was asked for, see [`silo::playback::Wanted::quality`].
+    pub quality: String,
+    /// The film waits here for another stream that the user asked for.
+    held: Option<f64>,
+    /// The tracks before that, to go back to when it does not come.
+    undo: (Option<usize>, Subtitle),
+    /// Seconds of the film, and their names.
+    pub chapters: Vec<(f64, String)>,
+    pub sleep: Option<Sleep>,
+    pub flash: Option<Flash>,
+    /// The list of the keys is open.
+    pub keys: bool,
+    /// The options mpv was told.
+    dressed: Vec<(&'static str, String)>,
+    /// Nothing is said at this moment: the look of the subtitles is shown on a sample.
+    pub quiet: bool,
+    /// The last click paused the film or let it go on: a second one takes it back.
+    clicked: bool,
     pub mute: bool,
     pub stats: PlayerStats,
     pub tiles: Option<WatchTrickplay>,
@@ -142,8 +202,12 @@ pub(super) struct Playing {
     last: Option<Instant>,
     pub born: Entrance,
     /// The menu that is open, and the one still on screen while it closes.
-    pub menu: Option<Menu>,
-    pub drawn: Menu,
+    pub menu: Option<Panel>,
+    pub drawn: Panel,
+    /// The ones that led to it.
+    pub trail: Vec<Panel>,
+    /// When it took the place of another one, and whether it was further in.
+    pub turned: Option<(Instant, bool)>,
     /// Row of the menu the arrows are on.
     pub row: Option<usize>,
     pub menu_scroll: ScrollHandle,
@@ -182,8 +246,16 @@ impl Next {
     }
 }
 
-pub(super) const SPEEDS: [(f64, &str, &str); 4] =
-    [(1., "1×", "1×"), (1.25, "1,25×", "1.25×"), (1.5, "1,5×", "1.5×"), (2., "2×", "2×")];
+/// Percents offered at once, the ends of what can be chosen, and one step of the keys.
+pub(super) const SPEEDS: [u32; 7] = [50, 75, 100, 125, 150, 175, 200];
+const SPEED_STEP: u32 = 5;
+
+/// `1,25×`
+pub(super) fn speed_text(percent: u32) -> String {
+    let text = format!("{:.2}", f64::from(percent) / 100.);
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    format!("{}×", if crate::i18n::french() { text.replace('.', ",") } else { text.to_owned() })
+}
 
 impl Playing {
     fn new(what: What) -> Self {
@@ -213,7 +285,18 @@ impl Playing {
             subtitle: Subtitle::Nothing,
             search: Search::No,
             texts: HashMap::new(),
-            speed: 0,
+            speed: 100,
+            delay: 0,
+            quality: AUTO.to_owned(),
+            held: None,
+            undo: (None, Subtitle::Nothing),
+            chapters: Vec::new(),
+            sleep: None,
+            flash: None,
+            keys: false,
+            dressed: Vec::new(),
+            quiet: true,
+            clicked: false,
             mute: false,
             stats: PlayerStats::default(),
             tiles: None,
@@ -224,7 +307,9 @@ impl Playing {
             last: None,
             born: Entrance::now(),
             menu: None,
-            drawn: Menu::Tracks,
+            drawn: Panel::Root,
+            trail: Vec::new(),
+            turned: None,
             row: None,
             menu_scroll: ScrollHandle::new(),
             size: (0, 0),
@@ -254,6 +339,66 @@ impl Playing {
 
     pub fn local(&self) -> bool {
         self.what.file.is_some()
+    }
+
+    /// The file that plays, among those the server has of this film.
+    pub fn version(&self) -> Option<&WatchFileVersion> {
+        let versions = &self.detail.as_ref()?.versions;
+        let playing = self.load.as_ref().map(|l| l.source.media_file_id.as_str());
+        versions.iter().find(|v| Some(v.file_id.as_str()) == playing).or(versions.first())
+    }
+
+    /// The other files that hold the whole film, and this one.
+    pub fn versions(&self) -> impl Iterator<Item = &WatchFileVersion> {
+        let all = self.detail.as_ref().map_or(&[][..], |d| &d.versions);
+        all.iter().filter(|v| v.presentation_part_index.is_none_or(|part| part <= 1))
+    }
+
+    /// Number of the chapter this second is in.
+    pub fn chapter_at(&self, at: f64) -> Option<usize> {
+        self.chapters.iter().rposition(|(start, _)| *start <= at + 0.05)
+    }
+
+    fn read_chapters(&mut self) {
+        let named = self.version().map(|v| &v.chapters).filter(|c| !c.is_empty());
+        if let Some(chapters) = named {
+            self.chapters = chapters.iter().map(|c| (c.start_seconds, c.title.clone())).collect();
+        }
+    }
+
+    pub fn read_stats(&mut self) {
+        if let Some(player) = self.engine.as_ref().and_then(|e| e.player()) {
+            (self.stats, self.quiet) = (player.stats(), player.subtitle_text().is_none());
+        }
+    }
+
+    /// Whether the picture has more light than the screen, and has to be brought back to it.
+    pub fn wide_range(&self) -> bool {
+        matches!(self.stats.gamma.as_deref(), Some("pq" | "hlg"))
+    }
+
+    /// Where the chapters start, as shares of the film.
+    pub fn marks(&self) -> Vec<f32> {
+        let share = |(at, _): &(f64, String)| (at / self.place.duration.max(1.)) as f32;
+        let inside = |at: &f32| (0.002..0.998).contains(at);
+        self.chapters.iter().map(share).filter(inside).collect()
+    }
+
+    /// Stops on this image until another stream comes.
+    fn hold(&mut self) {
+        if self.held.is_none() {
+            self.undo = (self.audio, self.subtitle.clone());
+        }
+        (self.held, self.waiting) = (Some(self.position()), true);
+        self.tell(|p| p.pause());
+    }
+
+    fn let_go(&mut self) -> Option<f64> {
+        let held = self.held.take()?;
+        (self.waiting, self.moved) = (false, Instant::now());
+        let on = self.on;
+        self.tell(|p| p.set_paused(!on));
+        Some(held)
     }
 
     fn here(&self) -> Place {
@@ -314,13 +459,13 @@ impl Playing {
     /// The part of the film where something can be skipped, and what.
     pub fn skippable(&self) -> Option<(&'static str, f64)> {
         let intro = self.intro().map(|end| (tr("Passer le générique", "Skip intro"), end));
-        let recap = || self.inside(self.detail.as_ref()?.versions.first()?.recap);
+        let recap = || self.inside(self.version()?.recap);
         intro.or_else(|| recap().map(|end| (tr("Passer le résumé", "Skip recap"), end)))
     }
 
     /// Where the intro ends, when the film is in it.
     fn intro(&self) -> Option<f64> {
-        self.inside(self.detail.as_ref()?.versions.first()?.intro)
+        self.inside(self.version()?.intro)
     }
 
     fn inside(&self, marker: Option<WatchMarker>) -> Option<f64> {
@@ -330,7 +475,7 @@ impl Playing {
 
     /// Second the credits start at, when the server knows it and nothing follows them.
     fn credits(&self) -> Option<f64> {
-        let credits = self.detail.as_ref()?.versions.first()?.credits?;
+        let credits = self.version()?.credits?;
         let to_the_end = self.place.duration - credits.end_seconds < 60.;
         (to_the_end && credits.start_seconds > self.place.duration / 2.).then_some(credits.start_seconds)
     }
@@ -421,17 +566,24 @@ impl Screen {
             false => from.or(Some(0.)),
         };
         // The same mpv goes from one film to the next.
-        let (engine, full, mute) = match self.playing.take() {
-            Some(mut last) => (last.engine.take(), last.full, last.mute),
+        let mut playing = Playing::new(what);
+        playing.quality.clone_from(&self.settings.quality);
+        let engine = match self.playing.take() {
+            Some(mut last) => {
+                (playing.full, playing.mute, playing.sleep) = (last.full, last.mute, last.sleep);
+                // From one episode to the next, what was chosen for the series stays.
+                if last.what.title == playing.what.title {
+                    (playing.speed, playing.quality) = (last.speed, std::mem::take(&mut last.quality));
+                }
+                last.engine.take()
+            }
             None => {
                 self.fade_preview();
                 let engine = self.preview.take_engine();
                 engine.iter().for_each(|e| e.tell(|p| p.stop()));
-                (engine, false, false)
+                engine
             }
         };
-        let mut playing = Playing::new(what);
-        (playing.full, playing.mute) = (full, mute);
         playing.place.position = from.unwrap_or(0.);
         self.aspect = None;
         self.playing = Some(playing);
@@ -475,7 +627,12 @@ impl Screen {
         playing.before = engine.film().and_then(|f| f.picture()).map_or(0, |p| p.sequence());
         let (orders, receive) = mpsc::unbounded_channel();
         let (tell, told) = flume::unbounded();
-        let film = play::Film { id: playing.what.id.clone(), file: playing.what.file.clone(), from };
+        let film = play::Film {
+            id: playing.what.id.clone(),
+            file: playing.what.file.clone(),
+            from,
+            quality: playing.quality.clone(),
+        };
         let (client, db) = self.backend.as_ref().map_or((None, None), |b| (b.client.clone(), b.db()));
         let work = play::run(client, db, engine.machine.clone(), film, receive, tell);
         match &mut self.backend {
@@ -491,21 +648,9 @@ impl Screen {
             None => cx.background_executor().spawn(work).detach(),
         }
         let (frames, events) = (engine.frames.clone(), engine.events.clone());
-        let mute = playing.mute;
-        let settings = self.settings.clone();
-        engine.tell(|p| settings.apply(p));
-        if let Some(outputs) = engine.player().map(|p| p.outputs()) {
-            let output = settings.output.unwrap_or_else(|| "auto".into());
-            let chosen = cx.background_executor().spawn(async move { outputs.choose(&output) });
-            cx.spawn(async move |_, _| {
-                if let Err(error) = chosen.await {
-                    log::warn!("the output of the sound: {error}");
-                }
-            })
-            .detach();
-        }
+        let (mute, speed) = (playing.mute, f64::from(playing.speed) / 100.);
         engine.tell(|p| p.set_mute(mute));
-        engine.tell(|p| p.set_speed(1.));
+        engine.tell(|p| p.set_speed(speed));
         engine.tell(|p| p.shift_subtitles(0.));
         (playing.engine, playing.orders) = (Some(engine), Some(orders));
         playing._tasks = vec![
@@ -540,6 +685,26 @@ impl Screen {
             }),
         ];
         self.size_film(window);
+        self.dress_film();
+        self.send_sound(cx);
+    }
+
+    /// Sends the sound where the settings say.
+    pub(super) fn send_sound(&self, cx: &mut Context<Self>) {
+        let engine = self.playing.as_ref().and_then(|p| p.engine.as_ref());
+        let Some(outputs) = engine.and_then(|e| e.player()).map(|p| p.outputs()) else { return };
+        let output = self.settings.output.clone().unwrap_or_else(|| "auto".into());
+        let chosen = cx.background_executor().spawn(async move { outputs.choose(&output) });
+        cx.spawn(async move |_, _| {
+            if let Err(error) = chosen.await {
+                log::warn!("the output of the sound: {error}");
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn outputs(&self) -> Option<player::Outputs> {
+        self.playing.as_ref()?.engine.as_ref()?.player().map(|p| p.outputs())
     }
 
     fn read_tiles(&mut self, cx: &mut Context<Self>) {
@@ -604,8 +769,10 @@ impl Screen {
                 self.look_for_end(window, cx);
             }
             PlayerEvent::Restarted => {
-                p.seeking = None;
-                (p.moved, p.waiting) = (Instant::now(), false);
+                if p.held.is_none() {
+                    (p.seeking, p.waiting) = (None, false);
+                }
+                p.moved = Instant::now();
             }
             // The server knows the length better than a stream that starts in the middle.
             PlayerEvent::Duration(length) if p.load.as_ref().is_some_and(|l| l.source.duration_seconds.is_none()) => {
@@ -619,6 +786,11 @@ impl Screen {
             PlayerEvent::Tracks(tracks) => {
                 p.tracks = tracks;
                 self.settle_tracks();
+            }
+            // The server has names for them, the stream it makes may have none.
+            PlayerEvent::Chapters(chapters) if p.version().is_none_or(|v| v.chapters.is_empty()) => {
+                let offset = p.load.as_ref().map_or(0., |l| l.offset);
+                p.chapters = chapters.into_iter().map(|c| (c.time + offset, c.title)).collect();
             }
             PlayerEvent::Ended(EndReason::Eof) if p.loaded => {
                 p.loaded = false;
@@ -673,8 +845,27 @@ impl Screen {
                     p.audio = version.effective_audio_track_index.and_then(|k| usize::try_from(k).ok());
                 }
                 p.detail = Some(detail);
+                p.read_chapters();
             }
             Told::Load(load) => self.load(load, cx),
+            Told::Kept => {
+                if p.held.is_some() {
+                    (p.audio, p.subtitle) = std::mem::take(&mut p.undo);
+                }
+                if let Some(load) = &p.load {
+                    p.quality.clone_from(&load.quality);
+                }
+                p.search = Search::No;
+                let place = p.let_go();
+                self.complain(tr("Silo n’a pas pu changer la lecture.", "Silo could not change the playback."), cx);
+                if let Some(at) = place {
+                    self.seek(at, cx);
+                }
+            }
+            Told::Instead => {
+                let text = tr("Silo ne propose pas cette qualité ici.", "Silo does not offer this quality here.");
+                self.complain(text, cx);
+            }
             Told::Waiting => p.waiting = true,
             Told::Refused(refusal) => {
                 let text = refused(&refusal, p.local());
@@ -725,19 +916,48 @@ impl Screen {
         if let Some(taken) = taken {
             (p.subtitle, p.search) = (Subtitle::Silo(taken.track_id.clone()), Search::No);
         }
+        // Another file of the film has the same subtitles under other names.
+        if let Subtitle::Silo(id) = &p.subtitle
+            && !load.subtitles.iter().any(|t| &t.track_id == id)
+        {
+            let before = p.inventory().iter().find(|t| &t.track_id == id);
+            let same = before.and_then(|b| same_subtitle(b, &load.subtitles));
+            p.subtitle = same.map_or(Subtitle::Nothing, Subtitle::Silo);
+        }
+        let known = p.load.as_ref().map(|l| l.source.media_file_id.clone());
+        let other = known.is_some_and(|known| known != load.source.media_file_id);
+        if other && let Some(k) = load.audio.and_then(|k| usize::try_from(k).ok()) {
+            p.audio = Some(k);
+        }
+        p.quality.clone_from(&load.quality);
+        let held = p.let_go();
         // A stream that was cut has to be opened again, even at the same address.
         if load.same && p.loaded {
             p.load = Some(load);
             self.apply_subtitle();
+            if let Some(at) = held {
+                self.seek(at, cx);
+            }
             return self.changed(cx);
         }
-        p.seeking = Some(load.start + load.offset);
-        let request = p.request(&load, load.start);
+        // The film was taken elsewhere while this stream was on its way.
+        let start = match held.map(|at| at - load.offset) {
+            Some(at) if load.window.has(at + load.offset) => at.max(0.),
+            Some(at) if (at - load.start).abs() > 1. => {
+                p.order(Order::Again(Again::Moved, at + load.offset));
+                load.start
+            }
+            _ => load.start,
+        };
+        p.seeking = Some(held.unwrap_or(start + load.offset));
+        let request = p.request(&load, start);
         (p.loaded, p.settled) = (false, false);
         p.tracks.clear();
         let offset = load.offset;
         p.load = Some(load);
-        p.tell(|p| p.shift_subtitles(-offset));
+        p.read_chapters();
+        let late = f64::from(p.delay) / 1000.;
+        p.tell(|p| p.shift_subtitles(late - offset));
         p.tell(|p| p.load(&request));
         self.changed(cx);
     }
@@ -774,6 +994,7 @@ impl Screen {
             && let Some(id) = p.detail.as_ref().and_then(|d| first_subtitle(d, p.audio, p.inventory()))
         {
             p.subtitle = Subtitle::Silo(id);
+            p.order(Order::Chose(p.selection()));
         }
         self.apply_subtitle();
     }
@@ -821,13 +1042,24 @@ impl Screen {
         if p.loaded && p.seeking.is_none() {
             p.order(Order::At(p.here()));
         }
-        if menu == Some(Menu::Facts)
-            && let Some(player) = p.engine.as_ref().and_then(|e| e.player())
-        {
-            p.stats = player.stats();
+        if let Some(player) = p.engine.as_ref().and_then(|e| e.player()) {
+            match menu {
+                Some(Panel::Facts | Panel::Picture) => p.stats = player.stats(),
+                Some(Panel::Subtitles) => p.quiet = player.subtitle_text().is_none(),
+                _ => {}
+            }
         }
+        if p.sleep.is_some_and(|sleep| sleep.due(Instant::now())) {
+            p.sleep = None;
+            if let Some(next) = &mut self.next {
+                next.wait = None;
+            }
+            self.set_playing(false, window, cx);
+            self.flash("moon", tr("Bonne nuit", "Good night").to_owned(), cx);
+        }
+        let Some(p) = &mut self.playing else { return };
         let quiet = p.moved.elapsed();
-        if p.on && !p.ended && !p.gone && p.line.held().is_none() && quiet > STALL {
+        if p.on && p.held.is_none() && !p.ended && !p.gone && p.line.held().is_none() && quiet > STALL {
             p.waiting = true;
             if p.loaded && !p.local() && quiet > LOST {
                 p.loaded = false;
@@ -909,9 +1141,23 @@ impl Screen {
         {
             p.size = size;
             film.set_size(size.0, size.1);
-            // What the window cuts at the bottom must not take the subtitles along.
-            let cut = (b.h - self.motion.frame.h).max(0.) / 2. / b.h * 100.;
-            p.tell(|p| p.set_option("sub-pos", &(100. - cut).to_string()).map(drop));
+            self.dress_film();
+        }
+    }
+
+    /// Where the subtitles have to fit.
+    pub(super) fn sight(&self) -> Sight {
+        let up = self.playing.as_ref().is_some_and(|p| p.controls.goal > 0.) && self.controls_on();
+        let covered = if up { self.motion.frame.h - layout::timeline(self.motion.frame).y + ABOVE } else { 0. };
+        Sight { window: self.motion.frame.h, picture: self.full_picture().h, covered }
+    }
+
+    /// Tells mpv how the picture, the sound and the subtitles have to be.
+    pub(super) fn dress_film(&mut self) {
+        let sight = self.sight();
+        let Some(p) = &mut self.playing else { return };
+        if let Some(player) = p.engine.as_ref().and_then(|e| e.player()) {
+            self.settings.apply(player, sight, &mut p.dressed);
         }
     }
 
@@ -937,8 +1183,10 @@ impl Screen {
             let (what, at) = (p.what.clone(), p.position());
             return self.play(what, Some(at), window, cx);
         }
-        (p.on, p.moved, p.waiting) = (on, Instant::now(), false);
-        p.tell(|p| p.set_paused(!on));
+        (p.on, p.moved, p.waiting) = (on, Instant::now(), p.held.is_some());
+        if p.held.is_none() {
+            p.tell(|p| p.set_paused(!on));
+        }
         if p.loaded {
             p.order(Order::At(p.here()));
         }
@@ -957,6 +1205,11 @@ impl Screen {
         let Some(p) = &mut self.playing else { return };
         self.last_input = Instant::now();
         let to = to.clamp(0., (p.place.duration - 1.).max(0.));
+        if p.held.is_some() {
+            // Another stream is on its way: it starts there.
+            (p.held, p.seeking) = (Some(to), Some(to));
+            return cx.notify();
+        }
         let Some(load) = p.load.as_ref().filter(|_| !p.gone) else { return };
         let (whole, inside) = (load.original, load.window.has(to));
         if near && !(p.loaded && inside) {
@@ -1006,25 +1259,170 @@ impl Screen {
         cx.notify();
     }
 
-    pub(super) fn set_speed(&mut self, k: usize, cx: &mut Context<Self>) {
+    pub(super) fn set_speed(&mut self, percent: u32, cx: &mut Context<Self>) {
         let Some(p) = &mut self.playing else { return };
-        p.speed = k;
-        p.tell(|p| p.set_speed(SPEEDS[k].0));
+        p.speed = percent.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1]);
+        let speed = f64::from(p.speed) / 100.;
+        p.tell(|p| p.set_speed(speed));
         cx.notify();
     }
 
-    pub(super) fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+    pub(super) fn turn_speed(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(speed) = self.playing.as_ref().map(|p| p.speed) else { return };
+        self.set_speed(if up { speed + SPEED_STEP } else { speed - SPEED_STEP }, cx);
+    }
+
+    // The keys act where no menu shows it: they say what they did.
+
+    pub(super) fn speed_said(&mut self, up: bool, cx: &mut Context<Self>) {
+        self.turn_speed(up, cx);
+        let speed = self.playing.as_ref().map_or(100, |p| p.speed);
+        self.flash("play", speed_text(speed), cx);
+    }
+
+    pub(super) fn delay_said(&mut self, later: bool, cx: &mut Context<Self>) {
+        let Some(delay) = self.playing.as_ref().map(|p| p.delay) else { return };
+        self.delay_subtitles(if later { delay + DELAY } else { delay - DELAY }, cx);
+        let delay = self.playing.as_ref().map_or(0, |p| p.delay);
+        self.flash("cc", knob::seconds(delay), cx);
+    }
+
+    pub(super) fn mute_said(&mut self, cx: &mut Context<Self>) {
+        self.toggle_mute(cx);
+        let mute = self.playing.as_ref().is_some_and(|p| p.mute);
+        let level = Knob::Volume.text(Knob::Volume.get(&self.settings));
+        let text = if mute { tr("Son coupé", "Muted").to_owned() } else { level };
+        self.flash(sound_icon(if mute { 0 } else { self.settings.volume }), text, cx);
+    }
+
+    /// Milliseconds the subtitles come later.
+    pub(super) fn delay_subtitles(&mut self, ms: i32, cx: &mut Context<Self>) {
+        const MOST: i32 = 60_000;
         let Some(p) = &mut self.playing else { return };
-        p.menu = if p.menu == Some(menu) { None } else { Some(menu) };
-        if p.menu.is_some() {
-            (p.drawn, p.row) = (menu, None);
-        }
-        if menu == Menu::Facts
-            && let Some(player) = p.engine.as_ref().and_then(|e| e.player())
-        {
-            p.stats = player.stats();
+        p.delay = ms.clamp(-MOST, MOST);
+        let late = f64::from(p.delay) / 1000. - p.load.as_ref().map_or(0., |l| l.offset);
+        p.tell(|p| p.shift_subtitles(late));
+        cx.notify();
+    }
+
+    /// Says what a key did.
+    pub(super) fn flash(&mut self, icon: &'static str, text: String, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.playing {
+            p.flash = Some(Flash { icon, text, since: Instant::now(), jumped: 0. });
         }
         cx.notify();
+    }
+
+    /// A jump of the arrows. Presses that follow each other are one longer jump.
+    pub(super) fn jump_said(&mut self, by: f64, cx: &mut Context<Self>) {
+        let before = self.playing.as_ref().and_then(|p| p.flash.as_ref());
+        let before = before.filter(|f| f.jumped * by > 0. && f.since.elapsed() < FLASH).map_or(0., |f| f.jumped);
+        self.jump(by, cx);
+        let jumped = before + by;
+        let (icon, sign) = if by > 0. { ("fwd", "+") } else { ("back", "−") };
+        self.flash(icon, format!("{sign}{:.0} s", jumped.abs()), cx);
+        if let Some(flash) = self.playing.as_mut().and_then(|p| p.flash.as_mut()) {
+            flash.jumped = jumped;
+        }
+    }
+
+    /// One image further or back, on a film that is paused.
+    pub(super) fn step_image(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_playing(false, window, cx);
+        if let Some(p) = self.playing.as_ref().filter(|p| p.loaded && p.held.is_none()) {
+            p.tell(|p| p.step_frame(forward));
+        }
+    }
+
+    pub(super) fn step_chapter(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(p) = &self.playing else { return };
+        let at = p.position();
+        let here = p.chapter_at(at);
+        let to = match (forward, here) {
+            (true, here) => here.map_or(0, |k| k + 1),
+            // Its own start first, unless it was just left.
+            (false, Some(k)) if at - p.chapters[k].0 > AGAIN => k,
+            (false, Some(k)) if k > 0 => k - 1,
+            (false, _) => 0,
+        };
+        let Some((start, name)) = p.chapters.get(to).cloned() else { return };
+        self.seek(start, cx);
+        self.flash(if forward { "next" } else { "prev" }, chapter_name(&name, to), cx);
+    }
+
+    /// The episode before or after this one, in the order of the page.
+    pub(super) fn beside(&self, forward: bool) -> Option<What> {
+        let playing = self.playing.as_ref()?;
+        let title = self.library.titles.get(self.state.current).filter(|t| t.is_series())?;
+        let episodes = &Some(&self.page.sheet).filter(|s| s.id == title.id)?.episodes;
+        let at = episodes.iter().position(|e| e.id == playing.what.id)?;
+        let to = if forward { at + 1 } else { at.checked_sub(1)? };
+        let episode = episodes.get(to).filter(|e| e.season > 0 || episodes[at].season == 0)?;
+        Some(episode_of(title, episode))
+    }
+
+    /// The buttons around the play button: episodes of a series, chapters of a film.
+    pub(super) fn go_beside(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.playing.as_ref().is_some_and(|p| p.what.episode.is_some()) {
+            true => self.go_episode(forward, window, cx),
+            false => self.step_chapter(forward, cx),
+        }
+    }
+
+    pub(super) fn go_episode(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(what) = self.beside(forward) {
+            self.play(what, None, window, cx);
+        }
+    }
+
+    pub(super) fn sleep(&mut self, sleep: Option<Sleep>, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.playing {
+            p.sleep = sleep;
+        }
+        cx.notify();
+    }
+
+    /// Another quality of the same film. It goes on from the same image, with the same tracks.
+    pub(super) fn choose_quality(&mut self, label: String, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.playing else { return };
+        if p.quality == label || p.local() || p.gone {
+            return;
+        }
+        p.hold();
+        p.quality.clone_from(&label);
+        p.order(Order::Again(Again::Quality(label, p.selection()), p.position()));
+        cx.notify();
+    }
+
+    /// Another file of the same film, with the sound in the same language.
+    pub(super) fn choose_version(&mut self, file: &str, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.playing else { return };
+        let here = p.version().map(|v| v.file_id.clone());
+        let Some(wanted) = p.versions().find(|v| v.file_id == file && here.as_deref() != Some(file)) else { return };
+        let spoken = |of: &WatchFileVersion, k: usize| of.audio_tracks.get(k)?.language.as_deref().map(language);
+        let heard = p.version().zip(p.audio).and_then(|(v, k)| spoken(v, k));
+        let same = (0..wanted.audio_tracks.len()).find(|k| heard.is_some() && spoken(wanted, *k) == heard);
+        let audio = same.map(|k| k as i64).or(wanted.effective_audio_track_index);
+        p.hold();
+        p.order(Order::Version(file.to_owned(), p.position(), audio));
+        cx.notify();
+    }
+
+    /// A click on the film. The second one of a double click takes the first one back.
+    pub(super) fn click_picture(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.playing else { return };
+        if count == 2 {
+            if std::mem::take(&mut p.clicked) {
+                self.toggle_play(window, cx);
+            }
+            return self.toggle_full(window, cx);
+        }
+        let closed = std::mem::take(&mut p.keys) | p.menu.take().is_some();
+        p.clicked = !closed;
+        if closed {
+            return cx.notify();
+        }
+        self.toggle_play(window, cx);
     }
 
     pub(super) fn toggle_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1041,7 +1439,7 @@ impl Screen {
             (self.state.scenes, self.state.hot_card) = (on, None);
             self.page.strip |= on;
             if let Some(p) = &mut self.playing {
-                p.menu = None;
+                (p.menu, p.keys) = (None, false);
                 p.line.leave();
             }
             self.changed(cx);
@@ -1053,15 +1451,18 @@ impl Screen {
         if p.audio == Some(k) {
             return;
         }
-        p.audio = Some(k);
         if p.converted() {
-            p.waiting = true;
+            p.hold();
+            p.audio = Some(k);
             p.order(Order::Again(Again::Tracks(p.selection()), p.position()));
-        } else if let Some(id) = p.tracks_of(TrackKind::Audio).nth(k).map(|t| t.id) {
-            p.tell(|p| p.select_audio(Some(id)));
+        } else {
+            p.audio = Some(k);
+            if let Some(id) = p.tracks_of(TrackKind::Audio).nth(k).map(|t| t.id) {
+                p.tell(|p| p.select_audio(Some(id)));
+            }
+            p.order(Order::Chose(p.selection()));
         }
-        let version = p.detail.as_ref().and_then(|d| d.versions.first());
-        let language = version.and_then(|v| v.audio_tracks.get(k)).and_then(|t| t.language.clone());
+        let language = p.version().and_then(|v| v.audio_tracks.get(k)).and_then(|t| t.language.clone());
         p.order(Order::PreferAudio(AudioPreferenceUpdate { audio_track_index: k as i64, audio_language: language }));
         cx.notify();
     }
@@ -1080,11 +1481,15 @@ impl Screen {
             subtitle_language: chosen.and_then(|t| t.language.clone()),
             subtitle_mode: Some(if chosen.is_some() { "always" } else { "off" }.into()),
         };
-        p.subtitle = wanted;
         p.order(Order::PreferSubtitle(habit));
+        if burned {
+            p.hold();
+        }
+        p.subtitle = wanted;
         if burned {
             p.order(Order::Again(Again::Tracks(p.selection()), p.position()));
         } else {
+            p.order(Order::Chose(p.selection()));
             self.apply_subtitle();
         }
         cx.notify();
@@ -1169,6 +1574,13 @@ impl Screen {
     /// Presents what follows. A film that has nothing after it goes on to its last image.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ended = self.playing.as_ref().is_some_and(|p| p.ended);
+        if self.playing.as_ref().is_some_and(|p| p.sleep == Some(Sleep::End)) {
+            // To its last image, and nothing after it.
+            if ended {
+                self.quit_film(window, cx);
+            }
+            return;
+        }
         self.next = self.what_next();
         if self.next.is_none() || ended && self.playing.as_ref().is_some_and(|p| p.stay) {
             if ended {
@@ -1182,7 +1594,7 @@ impl Screen {
         self.state.view = View::End;
         self.state.scenes = false;
         if let Some(p) = &mut self.playing {
-            p.menu = None;
+            (p.menu, p.keys) = (None, false);
         }
         self.changed(cx);
     }
@@ -1305,17 +1717,28 @@ impl Screen {
             p.launched = None;
             self.motion.tune_picture(Tune::PICTURE);
         }
-        let show = view == View::Play && !scenes && !(idle && p.on && p.menu.is_none() && !p.line.busy());
+        let busy = p.menu.is_some() || p.keys || p.line.busy();
+        let show = view == View::Play && !scenes && !(idle && p.on && !busy);
         if !show && p.controls.goal > 0. && view == View::Play && !scenes {
             cx.hide_cursor_until_mouse_moves();
         }
+        let changed = (p.controls.goal > 0.) != show;
         p.controls.goal = if show { 1. } else { 0. };
+        if p.flash.as_ref().is_some_and(|f| f.since.elapsed() > FLASH + FADE) {
+            p.flash = None;
+        }
         let now = ui::anim::now(cx);
         let dt = p.last.map_or(0., |last| (now - last).as_secs_f32()).min(ui::anim::MAX_STEP);
         let stepping = p.controls.step(dt, reduced);
         p.last = stepping.then_some(now);
         let fading = p.shown.is_some_and(|since| since.elapsed() < FADE);
-        moving | stepping | p.line.step(now, reduced) | fading | p.launched.is_some() | !p.born.done(1900)
+        let moving = moving | stepping | p.line.step(now, reduced) | fading | p.launched.is_some();
+        let moving = moving | !p.born.done(1900) | p.flash.is_some();
+        if changed {
+            // The subtitles make room for the controls.
+            self.dress_film();
+        }
+        moving
     }
 }
 
@@ -1338,6 +1761,24 @@ pub(super) fn heading(what: &What) -> String {
             format!("{}, {} {season}, {} {number}", what.title, tr("saison", "season"), tr("épisode", "episode"))
         }
     }
+}
+
+/// The name of a chapter, or its number when the film does not name it.
+pub(super) fn chapter_name(name: &str, k: usize) -> String {
+    match name.trim() {
+        "" => format!("{} {}", tr("Chapitre", "Chapter"), k + 1),
+        name => name.to_owned(),
+    }
+}
+
+/// The same subtitles in another file of the film.
+fn same_subtitle(wanted: &SubtitleInventoryItemV3, tracks: &[SubtitleInventoryItemV3]) -> Option<String> {
+    let spoken = |t: &SubtitleInventoryItemV3| t.language.as_deref().map(language);
+    let same = |t: &&SubtitleInventoryItemV3| !t.unplayable && spoken(t) == spoken(wanted) && t.forced == wanted.forced;
+    let near = |t: &&SubtitleInventoryItemV3| t.hearing_impaired == wanted.hearing_impaired;
+    let exact = tracks.iter().filter(same).filter(near).find(|t| t.label == wanted.label);
+    let found = exact.or_else(|| tracks.iter().filter(same).find(near)).or_else(|| tracks.iter().find(same))?;
+    Some(found.track_id.clone())
 }
 
 fn refused(refusal: &Refusal, local: bool) -> &'static str {
@@ -1389,6 +1830,46 @@ fn first_subtitle(detail: &WatchDetail, audio: Option<usize>, tracks: &[Subtitle
         _ => forced(&heard),
     };
     found.map(|t| t.track_id.clone())
+}
+
+/// A film without mpv, for the machines that have no graphics card: what the user does ends in the orders it returns,
+/// and what the server says is told by hand.
+#[cfg(test)]
+impl Screen {
+    pub(super) fn pretend(&mut self, what: What, cx: &mut Context<Self>) -> mpsc::UnboundedReceiver<Order> {
+        let (orders, asked) = mpsc::unbounded_channel();
+        let mut playing = Playing::new(what);
+        (playing.orders, playing.loaded, playing.shown) = (Some(orders), true, Some(Instant::now()));
+        self.playing = Some(playing);
+        self.state.view = View::Play;
+        self.last_input = Instant::now();
+        self.changed(cx);
+        asked
+    }
+
+    pub(super) fn answer(&mut self, told: Told, window: &mut Window, cx: &mut Context<Self>) {
+        self.told(told, window, cx);
+        // mpv would open it at once.
+        if let Some(p) = &mut self.playing {
+            p.loaded = p.load.is_some();
+        }
+    }
+
+    pub(super) fn second(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tick(window, cx);
+    }
+
+    pub(super) fn waits(&self) -> bool {
+        self.playing.as_ref().is_some_and(|p| p.held.is_some())
+    }
+
+    /// The last image was shown.
+    pub(super) fn film_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.playing {
+            (p.ended, p.place.position) = (true, p.place.duration);
+        }
+        self.finish(window, cx);
+    }
 }
 
 #[cfg(test)]
