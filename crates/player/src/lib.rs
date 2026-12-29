@@ -26,5 +26,6 @@ pub use header::encode_header_fields;
 pub use parse::{parse_chapters, parse_tracks};
 pub use player::{Outputs, Player};
 pub use types::{
-    AudioDevice, Chapter, EndReason, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, TrackKind, VideoParams,
+    AudioDevice, Beside, Chapter, EndReason, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, TrackKind,
+    VideoParams,
 };

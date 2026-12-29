@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, ScrollHandle, Task, Window};
 use library::sheet::Episode;
 use library::{Art, Title, sync};
-use player::{EndReason, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, TrackKind};
+use player::{Beside, EndReason, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, TrackKind};
 use silo::playback::{AUTO, Again};
 use silo::types::{
     AudioPreferenceUpdate, SelectedTracksV3, SubtitleInventoryItemV3, SubtitlePreferenceUpdate, SubtitleSearchResult,
@@ -414,6 +414,11 @@ impl Playing {
             paused: !self.on,
             audio: self.audio.filter(|_| load.original && !self.local()).map(|k| k as i64 + 1),
             without_subtitles: !self.local(),
+            beside: match &self.what.file {
+                Some(file) if library::offline::is_copy(file) => Beside::Folder,
+                Some(_) => Beside::Named,
+                None => Beside::Nothing,
+            },
             ..LoadRequest::default()
         }
     }
@@ -798,6 +803,9 @@ impl Screen {
             }
             PlayerEvent::Tracks(tracks) => {
                 p.tracks = tracks;
+                if p.local() {
+                    p.tracks.iter_mut().filter(|t| t.external).for_each(read_name);
+                }
                 self.settle_tracks();
             }
             // The server has names for them, the stream it makes may have none.
@@ -1774,6 +1782,25 @@ pub(super) fn chapter_name(name: &str, k: usize) -> String {
     }
 }
 
+/// What the name of a subtitle file says, `1.fre.forced.srt` once the name of the film is taken off: mpv takes all of it
+/// for a title, and finds the language only when it comes last.
+fn read_name(track: &mut Track) {
+    let Some(name) = track.title.take() else { return };
+    let words: Vec<String> = name.split('.').map(str::to_lowercase).collect();
+    // The last one says how the file is written.
+    let words = &words[..words.len().saturating_sub(1)];
+    let says = |word: &str| words.iter().any(|w| w == word);
+    track.forced |= says("forced");
+    let code = |w: &&String| (2..=3).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase());
+    let code = words.iter().filter(|w| !matches!(w.as_str(), "sdh" | "cc" | "hi" | "und")).rfind(code);
+    if track.lang.is_none() {
+        track.lang = code.cloned();
+    }
+    if says("sdh") || says("cc") {
+        track.title = Some(tr("malentendants", "SDH").to_owned());
+    }
+}
+
 /// The same subtitles in another file of the film.
 fn same_subtitle(wanted: &SubtitleInventoryItemV3, tracks: &[SubtitleInventoryItemV3]) -> Option<String> {
     let spoken = |t: &SubtitleInventoryItemV3| t.language.as_deref().map(language);
@@ -1897,6 +1924,33 @@ mod tests {
             "language": language, "forced": forced, "default": false, "hearing_impaired": impaired,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_name_of_a_subtitle_file_is_read() {
+        crate::i18n::set_french(true);
+        let read = |name: &str, lang: Option<&str>| {
+            let mut track = Track {
+                id: 1,
+                stream: None,
+                kind: TrackKind::Subtitle,
+                title: Some(name.into()),
+                lang: lang.map(Into::into),
+                codec: None,
+                channels: None,
+                default: false,
+                forced: false,
+                external: true,
+                selected: false,
+                dolby_vision_profile: None,
+            };
+            read_name(&mut track);
+            (track.lang.unwrap_or_default(), track.forced, track.title.is_some())
+        };
+        assert_eq!(read("1.fre.forced.srt", None), ("fre".into(), true, false));
+        assert_eq!(read("2.eng.sdh.srt", Some("eng")), ("eng".into(), false, true));
+        assert_eq!(read("fr.srt", Some("fr")), ("fr".into(), false, false));
+        assert_eq!(read("srt", None), (String::new(), false, false));
     }
 
     #[test]

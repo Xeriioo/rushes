@@ -106,6 +106,11 @@ fn job(row: &Row) -> rusqlite::Result<Job> {
 
 const JOB: &str = "SELECT id, title, season, folder, entry, revision, version FROM kept";
 
+/// Whether this file has the name of a copy: its subtitles are then the files next to it.
+pub fn is_copy(file: &Path) -> bool {
+    file.file_name().is_some_and(|name| name.to_string_lossy().starts_with(NAME))
+}
+
 /// Deletes what was made here in a folder, and the folder if nothing else is in it.
 fn clear(folder: &Path) {
     let Ok(files) = std::fs::read_dir(folder) else { return };
