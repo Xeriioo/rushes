@@ -9,9 +9,11 @@ pub mod line;
 pub mod spring;
 pub mod theme;
 pub mod tile;
+pub mod tooltip;
 
 pub use assets::{Assets, load_fonts};
 pub use controls::{Button, Look, Segments, Toggle, icon};
 pub use input::TextField;
 pub use theme::{Theme, theme};
 pub use tile::{Caption, Tile};
+pub use tooltip::Tip;
