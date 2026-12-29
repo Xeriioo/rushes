@@ -77,9 +77,11 @@ pub async fn catch_up(client: &Client, db: &Db) -> Result<()> {
                 updated_at: p.updated_at.clone(),
             })
             .collect();
-        client.catch_up(&items).await?;
-        for p in part {
-            db.sent(&p.media_item_id, &p.updated_at)?;
+        let settled = client.catch_up(&items).await?;
+        for (p, settled) in part.iter().zip(settled) {
+            if settled {
+                db.sent(&p.media_item_id, &p.updated_at)?;
+            }
         }
     }
     Ok(())

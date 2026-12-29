@@ -129,6 +129,8 @@ pub(super) struct Playing {
     pub stats: PlayerStats,
     pub tiles: Option<WatchTrickplay>,
     pub line: Timeline,
+    /// Where the film was when the hand took the line: what is looked for with it is not watched.
+    pub taken: Option<f64>,
     /// The hand rests on the line: the exact image, after the nearest one that came at once.
     exact: Task<()>,
     pub controls: Spring,
@@ -210,6 +212,7 @@ impl Playing {
             stats: PlayerStats::default(),
             tiles: None,
             line: Timeline::new(),
+            taken: None,
             exact: Task::ready(()),
             controls: Spring::unit(0., Tune::CONTROLS),
             last: None,
@@ -248,7 +251,20 @@ impl Playing {
     }
 
     fn here(&self) -> Place {
-        Place { position: self.position(), paused: !self.on, ..self.place }
+        let looking = self.taken.filter(|_| self.line.held().is_some());
+        Place { position: looking.unwrap_or(self.position()), paused: !self.on, ..self.place }
+    }
+
+    /// Opens `load` at this second of it, with the tracks that were chosen.
+    fn request(&self, load: &Load, start: f64) -> LoadRequest {
+        LoadRequest {
+            url: load.url.clone(),
+            start: (start > 0.).then_some(start),
+            paused: !self.on,
+            audio: self.audio.filter(|_| load.original && !self.local()).map(|k| k as i64 + 1),
+            without_subtitles: !self.local(),
+            ..LoadRequest::default()
+        }
     }
 
     fn order(&self, order: Order) {
@@ -578,7 +594,10 @@ impl Screen {
             }
             PlayerEvent::Ended(EndReason::Eof) if p.loaded => {
                 p.loaded = false;
-                if !p.local() && p.place.duration - p.place.position > CUT {
+                let missing = p.place.duration - p.place.position;
+                // The length of some files of this PC is only a guess.
+                let cut = missing > CUT && (!p.local() || p.place.position < p.place.duration * OVER);
+                if cut {
                     self.broken("cut", window, cx);
                 } else {
                     p.ended = true;
@@ -586,7 +605,8 @@ impl Screen {
                     self.finish(window, cx);
                 }
             }
-            PlayerEvent::Failed(error) => {
+            // Before that, it is about the last film.
+            PlayerEvent::Failed(error) if p.load.is_some() => {
                 log::warn!("the player stopped: {error}");
                 p.loaded = false;
                 self.broken("load_failed", window, cx);
@@ -677,21 +697,14 @@ impl Screen {
         if let Some(taken) = taken {
             (p.subtitle, p.search) = (Subtitle::Silo(taken.track_id.clone()), Search::No);
         }
-        if load.same {
+        // A stream that was cut has to be opened again, even at the same address.
+        if load.same && p.loaded {
             p.load = Some(load);
             self.apply_subtitle();
             return self.changed(cx);
         }
-        let start = (load.start > 0.).then_some(load.start);
         p.seeking = Some(load.start + load.offset);
-        let request = LoadRequest {
-            url: load.url.clone(),
-            start,
-            paused: !p.on,
-            audio: p.audio.filter(|_| load.original && p.what.file.is_none()).map(|k| k as i64 + 1),
-            without_subtitles: p.what.file.is_none(),
-            ..LoadRequest::default()
-        };
+        let request = p.request(&load, load.start);
         (p.loaded, p.settled) = (false, false);
         p.tracks.clear();
         let offset = load.offset;
@@ -923,8 +936,9 @@ impl Screen {
         (p.seeking, p.moved) = (Some(to), Instant::now());
         // mpv let go of the file at its end.
         if p.ended && whole {
-            let request = LoadRequest { url: load.url.clone(), start: Some(to - load.offset), ..Default::default() };
+            let request = LoadRequest { paused: false, ..p.request(load, to - load.offset) };
             (p.ended, p.settled, p.on) = (false, false, true);
+            p.tracks.clear();
             p.tell(|p| p.load(&request));
         } else if p.loaded && inside {
             let at = to - load.offset;
@@ -1061,7 +1075,8 @@ impl Screen {
         self.close_over_film();
         let Some(mut p) = self.playing.take() else { return };
         self.leaving = p.picture().map(|(picture, _)| (picture, Instant::now()));
-        let (at, share) = (p.position(), p.position() / p.place.duration.max(1.));
+        let at = p.here().position;
+        let share = at / p.place.duration.max(1.);
         let over = share >= OVER;
         if p.shown.is_some() {
             self.left = Some((p.what.id.clone(), if over { 0. } else { at }));

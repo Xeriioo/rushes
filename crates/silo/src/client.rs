@@ -224,6 +224,17 @@ impl Client {
         self.send(As::Profile, false, build).await.map(drop)
     }
 
+    /// Same, with an answer.
+    pub(crate) async fn answer_with<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T> {
+        let build = || self.http.request(method.clone(), self.url(path)).json(body);
+        Ok(self.send(As::Profile, false, build).await?.json().await?)
+    }
+
     /// Bytes that belong to a film being played, at an address the server gave. The session only goes to its own server.
     pub(crate) async fn media(&self, address: &str) -> Result<Vec<u8>> {
         let url = self.absolute(address)?;

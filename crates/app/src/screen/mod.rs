@@ -641,8 +641,10 @@ impl Screen {
         let b = layout::timeline(self.motion.frame);
         let on = self.controls_on();
         let Some(p) = self.playing.as_mut().filter(|_| on) else { return false };
+        let before = p.position();
         let held = p.menu.is_none() && p.line.press(at.x.into(), at.y.into(), b);
         if held {
+            p.taken = Some(before);
             let share = p.line.held().unwrap_or(0.);
             let to = f64::from(share) * p.duration();
             self.seek_to(to, true, cx);

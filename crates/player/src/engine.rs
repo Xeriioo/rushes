@@ -151,11 +151,25 @@ fn run(client: Mpv, tx: Sender<PlayerEvent>, stop: Arc<AtomicBool>) {
                 let _ = send(PlayerEvent::Shutdown);
                 return;
             }
+            // The size is not said again when two files in a row have the same.
+            Some(Ok(Event::VideoReconfig)) => {
+                let read = |name: &str| client.get_property::<i64>(name).unwrap_or(0);
+                let size = (read("dwidth"), read("dheight"));
+                let new = size != state.size;
+                match (u32::try_from(size.0), u32::try_from(size.1)) {
+                    (Ok(w), Ok(h)) if w > 0 && h > 0 && new => {
+                        state.size = size;
+                        vec![PlayerEvent::VideoSize(w, h)]
+                    }
+                    _ => Vec::new(),
+                }
+            }
             Some(Ok(ev)) => translate(ev, &mut state),
             Some(Err(err)) => {
                 tracing::warn!(%err, "mpv event error");
                 // The binding does not say which event failed: with nothing left to play, it was the end of the file.
                 if client.get_property("idle-active").unwrap_or(false) {
+                    state.size = (0, 0);
                     let played = state.last_position.take().is_some();
                     // Without a sound card the film plays silent, and mpv gives that as the reason of its end.
                     if played && matches!(err, Error::Raw(mpv_error::AoInitFailed)) {
@@ -189,7 +203,7 @@ fn translate(ev: Event<'_>, state: &mut State) -> Vec<PlayerEvent> {
         Event::PlaybackRestart => vec![PlayerEvent::Restarted],
         Event::QueueOverflow => vec![PlayerEvent::Error("mpv event queue overflow".into())],
         Event::EndFile(reason) => {
-            state.last_position = None;
+            (state.last_position, state.size) = (None, (0, 0));
             let reason = match reason {
                 r if r == mpv_end_file_reason::Eof => EndReason::Eof,
                 r if r == mpv_end_file_reason::Stop => EndReason::Stop,
