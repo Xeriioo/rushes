@@ -277,7 +277,7 @@ fn a_title_opens_and_is_rated(cx: &mut TestAppContext) {
         assert!(started.elapsed() < Duration::from_secs(20), "the server never knew");
         w.pass();
     }
-    assert_eq!(w.get(|s| s.library.titles[title].rated), 7);
+    w.until("the rating shows", |s| s.library.titles[title].rated == 7);
     w.click("unfold");
     assert!(w.get(|s| s.state.open));
     w.keys("down down");

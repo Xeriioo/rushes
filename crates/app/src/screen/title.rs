@@ -386,6 +386,18 @@ impl Screen {
                         this.page.marking.insert((id.clone(), mark), wanted);
                         this.send_mark(client, db, id, before, mark, wanted, cx);
                     }
+                    Some(Ok(())) => {
+                        // The library may have been read again in between, without it.
+                        if let Some(k) = this.library.find(&before.id) {
+                            let title = &mut this.library.titles[k];
+                            match mark {
+                                Mark::Wanted => title.wanted = on,
+                                Mark::Liked => title.liked = on,
+                                Mark::Seen => (title.seen, title.progress, title.next) = (on, 0., None),
+                            }
+                            cx.notify();
+                        }
+                    }
                     Some(Err(error)) => {
                         log::warn!("a mark was refused: {error}");
                         if wanted == on {
@@ -497,15 +509,18 @@ impl Screen {
             Ok::<_, silo::Error>(())
         });
         cx.spawn(async move |this, cx| {
-            let Some(Err(error)) = sent.await else { return };
-            log::warn!("a rating was refused: {error}");
+            let Some(sent) = sent.await else { return };
             _ = this.update(cx, |this, cx| {
                 if this.viewer != viewer || this.page.rating != turn {
                     return;
                 }
                 if let Some(k) = this.library.find(&key) {
-                    this.library.titles[k].rated = before;
+                    // The library may have been read again in between, without it.
+                    this.library.titles[k].rated = if sent.is_ok() { rated } else { before };
+                    cx.notify();
                 }
+                let Err(error) = sent else { return };
+                log::warn!("a rating was refused: {error}");
                 this.complain(tr("Silo n’a pas enregistré. Réessaie.", "Silo did not save it. Try again."), cx);
             });
         })
