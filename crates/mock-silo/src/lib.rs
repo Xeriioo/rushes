@@ -10,6 +10,7 @@ mod data;
 mod media;
 mod page;
 mod problem;
+mod room;
 mod server;
 mod state;
 
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use state::{LogEntry, PlaybackMode};
+pub use state::{DOUBLE, LogEntry, PlaybackMode, RoomsMode};
 
 /// Credentials of the only account.
 pub const USERNAME: &str = "demo";
@@ -142,6 +143,28 @@ impl Mock {
     /// Tells the events sockets that a title of the library changed. False for an unknown id.
     pub fn item_changed(&self, content_id: &str) -> bool {
         self.app.item_changed(content_id)
+    }
+
+    /// What the server says of watching together.
+    pub fn set_rooms(&self, mode: RoomsMode) {
+        self.app.switches().rooms = mode;
+    }
+
+    /// Puts the clock of the rooms ahead of this one, by so many seconds.
+    pub fn set_ahead(&self, seconds: f64) {
+        self.app.switches().ahead = seconds;
+    }
+
+    /// What somebody else does in the only room, or what happens to it: `join`, `leave`, `play`, `pause`, `seek`,
+    /// `stall`, `recover`, `guests` (they may do everything), `stop`, `cut` (the sockets, as a network does), `renew`,
+    /// `close`, or `state`. Returns the room afterwards: where each member says it is.
+    pub fn room(&self, act: &str, at: Option<f64>) -> Option<serde_json::Value> {
+        self.app.act_in_room(act, at)
+    }
+
+    /// Opens a room held by somebody else, for a film or an episode. Returns its code.
+    pub fn foreign_room(&self, content_id: &str) -> Option<String> {
+        self.app.foreign_room(content_id)
     }
 
     /// The requests received so far: method, path and status, never a token.
