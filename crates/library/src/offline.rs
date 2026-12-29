@@ -54,12 +54,8 @@ pub enum Trouble {
 }
 
 impl Trouble {
-    const ALL: [(Self, &str); 4] = [
-        (Self::Space, "space"),
-        (Self::Limit, "limit"),
-        (Self::Preparing, "preparing"),
-        (Self::Refused, "refused"),
-    ];
+    const ALL: [(Self, &str); 4] =
+        [(Self::Space, "space"), (Self::Limit, "limit"), (Self::Preparing, "preparing"), (Self::Refused, "refused")];
 
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|t| t.0 == self).map_or("", |t| t.1)
@@ -85,6 +81,7 @@ pub struct Kept {
 }
 
 /// What the work needs of a row.
+#[derive(Clone)]
 struct Job {
     id: String,
     title: String,
@@ -183,7 +180,6 @@ impl Db {
                 episode: row.get::<_, Option<u32>>(2)?.zip(row.get(3)?),
                 size,
                 done,
-                // Deleted by somebody: it is fetched again.
                 path,
                 trouble: row.get::<_, Option<String>>(6)?.as_deref().and_then(Trouble::named),
             })
@@ -259,12 +255,12 @@ impl<F: Fn()> Keeper<F> {
         for gone in self.db.jobs("state = 2")? {
             clear(&gone.folder);
             if let Some(entry) = &gone.entry {
-                self.client.drop_download(&self.device, entry).await?;
+                self.forget(entry).await?;
             }
             self.db.change("DELETE FROM kept WHERE id = ?1 AND state = 2", [&gone.id])?;
         }
-        let registry = self.client.downloads(&self.device).await?;
-        self.take_back(&registry).await?;
+        self.take_back(&self.client.downloads(&self.device).await?).await?;
+        self.find_again()?;
         for here in self.db.jobs("state = 1 AND told = 0")? {
             self.tell(&here).await?;
         }
@@ -277,7 +273,7 @@ impl<F: Fn()> Keeper<F> {
                 let soonest = self.later.values().min().map(|at| at.saturating_duration_since(now));
                 return Ok(soonest.unwrap_or(ROUND).min(ROUND));
             };
-            let end = match self.fetch(next, &registry).await {
+            let end = match self.fetch(next).await {
                 Ok(end) => end,
                 Err(sync::Error::Silo(error)) => match (limited(&error), &error) {
                     (Some(wait), _) => End::Later(Trouble::Limit, wait),
@@ -298,11 +294,6 @@ impl<F: Fn()> Keeper<F> {
                     self.later.insert(next.id.clone(), Instant::now() + wait);
                     let set = "UPDATE kept SET trouble = ?2 WHERE id = ?1 AND state = 0";
                     self.db.change(set, params![next.id, trouble.name()])?;
-                    // The registry is old by now: it says whether the file is ready.
-                    if trouble == Trouble::Preparing {
-                        (self.changed)();
-                        return Ok(wait);
-                    }
                 }
             }
             (self.changed)();
@@ -318,7 +309,25 @@ impl<F: Fn()> Keeper<F> {
                 self.db.change("DELETE FROM kept WHERE id = ?1", [&job.id])?;
                 (self.changed)();
             }
-            self.client.drop_download(&self.device, &entry.id).await?;
+            self.forget(&entry.id).await?;
+        }
+        Ok(())
+    }
+
+    /// A whole copy that somebody deleted is fetched again.
+    fn find_again(&self) -> Work<()> {
+        for copy in self.db.kept()?.iter().filter(|c| c.path.as_ref().is_some_and(|path| !path.exists())) {
+            let set = "UPDATE kept SET state = 0, path = NULL, version = NULL, told = 0 WHERE id = ?1 AND state = 1";
+            self.db.change(set, [&copy.id])?;
+        }
+        Ok(())
+    }
+
+    /// Nothing here depends on an entry that the server wants to keep.
+    async fn forget(&self, entry: &str) -> Work<()> {
+        match self.client.drop_download(&self.device, entry).await {
+            Err(error @ Error::Refused { .. }) => log::warn!("an entry stays in the registry: {error}"),
+            done => done?,
         }
         Ok(())
     }
@@ -342,14 +351,15 @@ impl<F: Fn()> Keeper<F> {
     }
 
     /// The entry of a copy in the registry, made if there is none.
-    async fn entry(&self, job: &Job, registry: &[DownloadEntry]) -> Work<DownloadEntry> {
+    async fn entry(&self, job: &Job) -> Work<DownloadEntry> {
+        let registry = self.client.downloads(&self.device).await?;
         let episode = job.episode.then_some(job.id.as_str());
         let same = |e: &&DownloadEntry| e.content_id == job.title && e.episode_id.as_deref() == episode;
         if let Some(known) = registry.iter().find(same) {
             if !matches!(known.status.as_str(), "failed" | "cancelled" | "revoked") {
                 return Ok(known.clone());
             }
-            self.client.drop_download(&self.device, &known.id).await?;
+            self.forget(&known.id).await?;
         }
         match self.client.download(&self.device, &job.title, episode).await {
             // Made since the registry was read, by a request whose answer was lost.
@@ -362,14 +372,14 @@ impl<F: Fn()> Keeper<F> {
         }
     }
 
-    async fn fetch(&self, job: &Job, registry: &[DownloadEntry]) -> Work<End> {
-        let entry = self.entry(job, registry).await?;
+    async fn fetch(&self, job: &Job) -> Work<End> {
+        let entry = self.entry(job).await?;
         let known = self.db.change(
             "UPDATE kept SET entry = ?2, revision = ?3, size = ?4 WHERE id = ?1",
             params![job.id, entry.id, entry.revision, entry.file_size],
         )?;
         if !known {
-            self.client.drop_download(&self.device, &entry.id).await?;
+            self.forget(&entry.id).await?;
             return Ok(End::Done);
         }
         if entry.status == "preparing" {
@@ -410,7 +420,9 @@ impl<F: Fn()> Keeper<F> {
                 return Ok(End::Later(Trouble::Preparing, PREPARING));
             }
             // Nothing is left to ask for: the part is as long as the file, or longer.
-            Err(Error::Refused { status: 416, .. }) => self.client.download_file(&self.device, &entry.id, 0, None).await?,
+            Err(Error::Refused { status: 416, .. }) => {
+                self.client.download_file(&self.device, &entry.id, 0, None).await?
+            }
             answer => answer?,
         };
         let size = transfer.size.unwrap_or(entry.file_size);
@@ -474,20 +486,77 @@ impl<F: Fn()> Keeper<F> {
             return Ok(End::Done);
         }
         (self.changed)();
-        let told = Job { entry: Some(entry.id), revision: entry.revision, folder: job.folder.clone(), ..unnamed(job) };
+        let told = Job { entry: Some(entry.id), revision: entry.revision, ..job.clone() };
         self.tell(&told).await?;
         Ok(End::Done)
     }
 }
 
-fn unnamed(job: &Job) -> Job {
-    Job {
-        id: job.id.clone(),
-        title: job.title.clone(),
-        episode: job.episode,
-        folder: PathBuf::new(),
-        entry: None,
-        revision: 0,
-        version: None,
+#[cfg(test)]
+mod tests {
+    use mock_silo::{Mock, Options};
+    use silo::Url;
+
+    use super::*;
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copies_come_go_and_come_back() {
+        let root = std::env::temp_dir().join(format!("rushes-kept-{}", std::process::id()));
+        let (media, dir) = (root.join("media"), root.join("kept"));
+        std::fs::create_dir_all(&media).unwrap();
+        let film: Vec<u8> = (0..900_000u32).flat_map(u32::to_le_bytes).collect();
+        for name in ["h264-4k24.mkv", "hevc10-4k24.mkv"] {
+            std::fs::write(media.join(name), &film).unwrap();
+        }
+        let mock = Mock::start(Options { media_dir: media, ..Default::default() }).unwrap();
+        let client = Client::new(Url::parse(&mock.url()).unwrap(), None, None, || {}).unwrap();
+        client.sign_in(mock_silo::USERNAME, mock_silo::PASSWORD).await.unwrap();
+        let client = client.acting_as(Some(silo::Proof { id: "pr-camille".into(), token: None }));
+        let device = Device { id: "test-kept".into(), name: "Test".into() };
+        let db = Db::in_memory().unwrap();
+        let film_id = "aiguilles".to_owned();
+        db.keep(&dir, &[Wanted { id: film_id.clone(), title: film_id.clone(), episode: None }]).unwrap();
+
+        let wake = Arc::new(Notify::new());
+        let work = tokio::spawn(run(client.clone(), db.clone(), device.clone(), wake.clone(), || {}));
+        let path = || db.kept().unwrap().first().and_then(|k| k.path.clone());
+        until("the copy is whole", || path().is_some()).await;
+        let file = path().unwrap();
+        assert!(file.starts_with(&dir));
+        assert_eq!(std::fs::read(&file).unwrap(), film);
+        let mut told = false;
+        for _ in 0..100 {
+            told = client.downloads(&device).await.unwrap().iter().any(|e| e.status == "completed");
+            if told {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(told, "the server does not know that the copy is whole");
+
+        std::fs::remove_file(&file).unwrap();
+        wake.notify_one();
+        until("the deleted copy is back", || file.exists() && path().is_some()).await;
+
+        // A file of the user in the folder is not ours.
+        let own = file.with_file_name("notes.txt");
+        std::fs::write(&own, "mine").unwrap();
+        db.unkeep(&[film_id]).unwrap();
+        assert!(!file.exists() && own.exists() && db.kept().unwrap().is_empty());
+        wake.notify_one();
+        until("the row is gone", || db.jobs("1").unwrap().is_empty()).await;
+        assert!(client.downloads(&device).await.unwrap().iter().all(|e| e.content_id != "aiguilles"));
+        work.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -4,6 +4,7 @@
 mod auth;
 mod catalog;
 mod client;
+pub mod downloads;
 mod error;
 mod events;
 mod marks;

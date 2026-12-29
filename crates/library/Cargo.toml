@@ -10,14 +10,15 @@ description = "What there is to watch: model, database, search, merge of sources
 jiff.workspace = true
 log.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 silo.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 mock-silo = { path = "../mock-silo" }
-tokio.workspace = true
 
 [lints]
 workspace = true

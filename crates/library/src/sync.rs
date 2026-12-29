@@ -17,6 +17,8 @@ pub enum Error {
     Silo(#[from] silo::Error),
     #[error(transparent)]
     Db(#[from] db::Error),
+    #[error("the disk: {0}")]
+    Disk(std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

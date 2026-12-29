@@ -13,7 +13,7 @@ use crate::model::{Art, Kind, Library, Next, Remote, Title};
 use crate::text::fold;
 
 /// Each step brings the schema from its index to the next version. Never edit one that was released.
-const STEPS: [&str; 1] = [include_str!("schema.sql")];
+const STEPS: [&str; 2] = [include_str!("schema.sql"), include_str!("kept.sql")];
 pub(crate) const SILO: &str = "silo";
 /// Past this share a title is finished: only the credits are left.
 const FINISHED: f64 = 0.95;
@@ -79,7 +79,7 @@ impl Db {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
         let mut sql = self.sql();
         let tx = sql.transaction()?;
         let done = work(&tx)?;

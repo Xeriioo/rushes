@@ -2,6 +2,7 @@
 
 pub mod db;
 pub mod model;
+pub mod offline;
 pub mod sample;
 pub mod sheet;
 pub mod sync;

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
 use reqwest::{Method, Response, StatusCode};
 use serde_json::json;
 
@@ -69,7 +69,8 @@ impl Client {
         }
         // No capabilities: mpv plays everything, and the file has to come as it is.
         let name: String = device.name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(100).collect();
-        let headers = [(DEVICE, device.id.as_str()), ("X-Silo-Device-Name", &name), ("X-Silo-Device-Platform", "linux")];
+        let headers =
+            [(DEVICE, device.id.as_str()), ("X-Silo-Device-Name", &name), ("X-Silo-Device-Platform", "linux")];
         let made: DownloadCreated =
             self.with_headers(Method::POST, "/downloads", &[], &headers, Some(&body)).await?.json().await?;
         made.items.into_iter().next().ok_or_else(|| Error::Unexpected("no entry for a download".into()))
@@ -117,7 +118,7 @@ impl Client {
             None => (0, answer.content_length()),
         };
         // A weak one cannot say that the rest belongs to the same bytes.
-        let version = text(ETAG).filter(|v| !v.starts_with("W/"));
+        let version = text(ETAG).filter(|v| !v.starts_with("W/")).or_else(|| text(LAST_MODIFIED));
         Ok(Transfer { from: start, size, version, answer })
     }
 
