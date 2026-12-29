@@ -18,6 +18,17 @@ pub(super) fn routes() -> Routes {
         .route("/artwork/trickplay/{file_id}/{sheet}", get(sheet))
 }
 
+/// Stands in for TMDB's images, which clients fetch themselves for titles found by a request.
+pub(super) fn tmdb() -> Routes {
+    Routes::new().route("/t/p/{size}/mock/{file}", get(foreign))
+}
+
+async fn foreign(State(app): Shared, Path((_, file)): Path<(String, String)>) -> Result<Response, Problem> {
+    let id = file.strip_suffix(".jpg").ok_or_else(gone)?;
+    let bytes = app.art.get(ArtKind::Poster, &format!("tmdb-{id}"), 500).await.ok_or_else(gone)?;
+    Ok(image(ArtKind::Poster.content_type(), bytes))
+}
+
 /// A bad or expired link is a missing picture, not an authentication failure.
 fn gone() -> Problem {
     Problem::not_found("This artwork link is not valid any more.")

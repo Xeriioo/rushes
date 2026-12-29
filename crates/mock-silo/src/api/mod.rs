@@ -12,6 +12,7 @@ mod marks;
 mod playback;
 mod profiles;
 mod requests;
+mod settings;
 mod subtitles;
 mod system;
 mod titles;
@@ -53,10 +54,11 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .merge(collections::routes())
         .merge(downloads::routes())
         .merge(events::routes())
+        .merge(settings::routes())
         .fallback(unknown)
         .method_not_allowed_fallback(wrong_method)
         .layer(middleware::from_fn_with_state(Arc::clone(&app), observe));
-    Router::new().nest("/api/v2", api).merge(control::routes()).with_state(app)
+    Router::new().nest("/api/v2", api).merge(control::routes()).merge(artwork::tmdb()).with_state(app)
 }
 
 /// Slowness, injected failures and the request log.
