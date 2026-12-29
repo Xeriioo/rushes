@@ -44,7 +44,7 @@ async fn item(
     Ok(Json(card::detail(&app, &data, node, sizes)))
 }
 
-/// Episodes of a season, or of every season of a series.
+/// Episodes of a season, and of nothing else: the server does not know a series here.
 async fn episodes(
     State(app): Shared,
     viewer: Viewer,
@@ -52,16 +52,13 @@ async fn episodes(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Problem> {
     let sizes = Sizes::from_params(&params)?;
-    let node = find(&app, &viewer, &id)?;
-    let data = app.store().profile(&viewer.profile).clone();
-    let only = match node {
-        Node::Season(_, season) => Some(season.number),
-        _ => None,
+    let Node::Season(title, season) = find(&app, &viewer, &id)? else {
+        return Err(Problem::not_found("Item not found"));
     };
-    let title = node.title();
+    let data = app.store().profile(&viewer.profile).clone();
     let items: Vec<Value> = title
         .episodes()
-        .filter(|(s, _)| only.is_none_or(|n| n == s.number))
+        .filter(|(s, _)| s.number == season.number)
         .filter_map(|(s, n)| card::episode(&app, &data, Node::Episode(title, s, n), sizes))
         .collect();
     Ok(Json(json!({ "items": items, "page": { "has_more": false } })))

@@ -33,9 +33,9 @@ impl Client {
         Ok(self.get::<List<Season>>(&format!("/catalog/series/{series}/seasons"), &SIZES).await?.items)
     }
 
-    /// Of a season or of a whole series.
-    pub async fn episodes(&self, id: &str) -> Result<Vec<Episode>> {
-        Ok(self.get::<List<Episode>>(&format!("/catalog/items/{id}/episodes"), &SIZES).await?.items)
+    /// Of one season. The server has no episodes for the identifier of a series: ask for its seasons first.
+    pub async fn episodes(&self, season: &str) -> Result<Vec<Episode>> {
+        Ok(self.get::<List<Episode>>(&format!("/catalog/items/{season}/episodes"), &SIZES).await?.items)
     }
 
     /// The titles of the library somebody is in.
