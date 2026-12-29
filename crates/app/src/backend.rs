@@ -111,10 +111,18 @@ pub struct Backend {
     service: Option<tokio::task::JoinHandle<()>>,
     /// The last film played, until the server knows where it was left.
     film: Option<tokio::task::JoinHandle<()>>,
+    /// The streams behind the pages, until the server has closed them.
+    previews: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// How long closing the app waits for the server to be told where the film was left.
 const GOODBYE: Duration = Duration::from_secs(1);
+
+async fn over(all: Vec<tokio::task::JoinHandle<()>>) {
+    for one in all {
+        _ = one.await;
+    }
+}
 
 impl Paths {
     /// Everything in one directory, the session too: for development and tests.
@@ -185,6 +193,7 @@ impl Backend {
             images,
             service: None,
             film: None,
+            previews: Vec::new(),
         };
         backend.open_database();
         let dir = backend.images.dir.clone();
@@ -250,8 +259,11 @@ impl Backend {
     /// Same as [`Backend::run`], for a film: closing the app gives it the time to end.
     pub fn run_film<F: Future<Output = ()> + Send + 'static>(&mut self, film: F) -> impl Future<Output = ()> + use<F> {
         let (send, receive) = tokio::sync::oneshot::channel();
+        let previews = std::mem::take(&mut self.previews);
         self.film = self.runtime.as_ref().map(|runtime| {
             runtime.spawn(async move {
+                // The server counts its streams: the preview must not be the one too many.
+                _ = tokio::time::timeout(GOODBYE, over(previews)).await;
                 film.await;
                 _ = send.send(());
             })
@@ -259,10 +271,18 @@ impl Backend {
         async move { _ = receive.await }
     }
 
+    /// Same as [`Backend::run_film`], for what runs behind the pages.
+    pub fn run_preview(&mut self, preview: impl Future<Output = ()> + Send + 'static) {
+        self.previews.retain(|p| !p.is_finished());
+        self.previews.extend(self.runtime.as_ref().map(|runtime| runtime.spawn(preview)));
+    }
+
     /// Waits for the film that was just left, not for long.
     pub fn say_goodbye(&mut self) {
-        if let (Some(runtime), Some(film)) = (&self.runtime, self.film.take()) {
-            _ = runtime.block_on(async { tokio::time::timeout(GOODBYE, film).await });
+        let mut last = std::mem::take(&mut self.previews);
+        last.extend(self.film.take());
+        if let Some(runtime) = self.runtime.as_ref().filter(|_| !last.is_empty()) {
+            _ = runtime.block_on(async { tokio::time::timeout(GOODBYE, over(last)).await });
         }
     }
 

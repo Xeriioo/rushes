@@ -148,7 +148,7 @@ pub struct LoadRequest {
     pub paused: bool,
     /// Audio track to start with, counted from 1. mpv chooses when there is none.
     pub audio: Option<i64>,
-    /// Without sound: the sound card is not even opened.
+    /// Without sound: the sound card is not even opened. Little is read ahead: it may be left at any time.
     pub silent: bool,
     /// No subtitles until some are selected, whatever the file says.
     pub without_subtitles: bool,

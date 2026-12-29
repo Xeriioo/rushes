@@ -476,7 +476,7 @@ impl Screen {
         let f = self.motion.frame;
         let x = f32::from(self.pointer.x);
         let max = match self.state.page {
-            Page::Collections if x < layout::LEFT + layout::NAMES_W => {
+            Page::Collections if x < layout::LEFT + layout::names_w(self.motion.frame) => {
                 layout::names_max(self.home.collections.len(), f)
             }
             Page::Requests if x > f.w - layout::RIGHT - layout::ASIDE_W - 16. => {

@@ -7,7 +7,7 @@ use ui::spring::Tune;
 use ui::theme::{Type, alpha, mix, theme};
 
 use super::{HOVER, Screen};
-use crate::layout::{self, LEFT, NAME_H, NAMES_TOP, NAMES_W};
+use crate::layout::{self, LEFT, NAME_H, NAMES_TOP};
 use crate::state::{Page, View};
 
 impl Screen {
@@ -84,7 +84,7 @@ impl Screen {
                 .absolute()
                 .left(px(10. * on))
                 .top(px(y + 26. * (1. - e)))
-                .w(px(NAMES_W))
+                .w(px(layout::names_w(self.motion.frame)))
                 .h(px(NAME_H))
                 .opacity(e)
                 .cursor_pointer()
@@ -127,7 +127,7 @@ impl Screen {
             .absolute()
             .left(px(LEFT))
             .top_0()
-            .w(px(NAMES_W + 10.))
+            .w(px(layout::names_w(self.motion.frame) + 10.))
             .h_full()
             .opacity(opacity)
             .children(names)

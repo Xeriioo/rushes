@@ -71,7 +71,7 @@ impl Player {
             opts.push(format!("aid={audio}"));
         }
         if req.silent {
-            opts.push("aid=no".into());
+            opts.extend(["aid=no", "demuxer-max-bytes=32MiB", "demuxer-max-back-bytes=1MiB"].map(Into::into));
         }
         if req.without_subtitles {
             opts.push("sid=no".into());

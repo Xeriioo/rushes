@@ -28,14 +28,18 @@ pub const SHELF_W: f32 = 190.;
 const SHELF_SCALE: f32 = SHELF_W / POSTER_W;
 const SHELF_PITCH: f32 = 206.;
 const SHELF_ROW: f32 = 340.;
-/// Names of the collections: top of the first, height of one, width.
+/// Names of the collections: top of the first, height of one.
 pub const NAMES_TOP: f32 = 44.;
 pub const NAME_H: f32 = 80.;
-pub const NAMES_W: f32 = 460.;
+
+/// Width of the names of the collections. A small window leaves room for two posters next to them.
+pub fn names_w(f: Frame) -> f32 {
+    (f.content() - 2. * SHELF_PITCH + 16. - 24.).clamp(300., 460.)
+}
 
 /// Where the large posters start in the page, and how many stand on a line.
 fn shelf(page: Page, f: Frame) -> (f32, f32, usize) {
-    let (left, top) = if page == Page::Collections { (484., 56.) } else { (310., 158.) };
+    let (left, top) = if page == Page::Collections { (names_w(f) + 24., 56.) } else { (310., 158.) };
     (left, top, (((f.content() - left + 16.) / SHELF_PITCH) as usize).max(1))
 }
 

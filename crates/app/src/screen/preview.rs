@@ -1,15 +1,19 @@
 //! The film of the picture, silent, behind the home screen and the page of a title. It leaves no trace: nothing here
-//! writes where it is. For now only the files of this PC, see docs/silo.md.
+//! writes where it is, and the server is asked to keep nothing, see docs/silo.md.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
 use library::Title;
 use player::{LoadRequest, PlayerEvent};
+use tokio::sync::oneshot;
 
 use super::{Screen, film};
+use crate::desktop;
 use crate::engine::Engine;
+use crate::play;
 use crate::state::View;
 
 /// The picture rests this long on a title before its film starts.
@@ -24,6 +28,13 @@ const SPARE: Duration = Duration::from_secs(60);
 const INSIDE: f32 = 0.1;
 /// The page of a title shows a picture a little wider than the window.
 const MARGIN: f32 = 100.;
+
+#[derive(Clone)]
+enum Source {
+    File(PathBuf),
+    /// Identifier of the film or of the episode on the server.
+    Silo(String),
+}
 
 pub(super) struct Preview {
     engine: Option<Engine>,
@@ -41,6 +52,10 @@ pub(super) struct Preview {
     /// When the window was left.
     pub away: Option<Instant>,
     battery: bool,
+    /// The stream of the server closes when this goes.
+    stream: Option<oneshot::Sender<()>>,
+    /// What the server would have to convert: asked once.
+    converted: HashSet<String>,
     start: Task<()>,
     _listen: Vec<Task<()>>,
 }
@@ -58,6 +73,8 @@ impl Default for Preview {
             used: Instant::now(),
             away: None,
             battery: false,
+            stream: None,
+            converted: HashSet::new(),
             start: Task::ready(()),
             _listen: Vec::new(),
         }
@@ -85,7 +102,7 @@ impl Preview {
 
     /// Gives mpv to a film that is really watched.
     pub fn take_engine(&mut self) -> Option<Engine> {
-        (self.of, self.shown, self.start) = (None, None, Task::ready(()));
+        (self.of, self.shown, self.stream, self.start) = (None, None, None, Task::ready(()));
         self._listen.clear();
         self.engine.take()
     }
@@ -104,8 +121,8 @@ impl Preview {
 }
 
 impl Screen {
-    /// The title whose film can run behind the picture, its file, and the second to start at.
-    fn to_preview(&self, cx: &Context<Self>) -> Option<(String, PathBuf, f64)> {
+    /// The title whose film can run behind the picture, where it is, and the second to start at.
+    fn to_preview(&self, cx: &Context<Self>) -> Option<(String, Source, f64)> {
         let seen = matches!(self.state.view, View::Home | View::Title) && !self.state.open;
         let away = self.preview.away.is_some_and(|since| since.elapsed() > AWAY);
         if !seen || away || self.preview.battery || !self.settings.animate || cx.reduce_motion() {
@@ -113,7 +130,15 @@ impl Screen {
         }
         let title = self.library.titles.get(self.state.current)?;
         let share = if title.progress > 0. && self.settings.resume { title.progress } else { INSIDE };
-        Some((title.id.clone(), title.file.clone()?, f64::from(share * title.minutes) * 60.))
+        let source = match &title.file {
+            Some(file) => Source::File(file.clone()),
+            None if !self.playable(title) => return None,
+            None => Source::Silo(self.what(self.state.current)?.id),
+        };
+        if matches!(&source, Source::Silo(id) if self.preview.converted.contains(id)) {
+            return None;
+        }
+        Some((title.id.clone(), source, f64::from(share * title.minutes) * 60.))
     }
 
     /// Follows the title in the picture.
@@ -127,10 +152,11 @@ impl Screen {
             engine.tell(|p| p.stop());
             self.preview.used = Instant::now();
         }
+        self.preview.stream = None;
         self.preview.of = wanted.as_ref().map(|(id, ..)| id.clone());
         self.preview.start = match wanted {
             None => Task::ready(()),
-            Some((_, file, from)) => cx.spawn(async move |this, cx| {
+            Some((_, source, from)) => cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(WAIT).await;
                 let Ok(missing) = this.update(cx, |this, _| this.preview.engine.is_none()) else { return };
                 if missing {
@@ -140,9 +166,37 @@ impl Screen {
                         Err(error) => return log::debug!("no film behind the picture: {error}"),
                     }
                 }
-                _ = this.update(cx, |this, cx| this.start_preview(&file, from, cx));
+                let (url, from) = match source {
+                    Source::File(file) => (file.to_string_lossy().into_owned(), from),
+                    Source::Silo(id) => {
+                        if cx.background_executor().spawn(desktop::metered()).await {
+                            return;
+                        }
+                        let Ok(Some(answer)) = this.update(cx, |this, _| this.ask_preview(&id, from)) else { return };
+                        match answer.await {
+                            Ok(Some(stream)) => stream,
+                            Ok(None) => {
+                                _ = this.update(cx, |this, _| this.preview.converted.insert(id));
+                                return;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                };
+                _ = this.update(cx, |this, cx| this.start_preview(url, from, cx));
             }),
         };
+    }
+
+    /// Asks the server for a stream, open until `preview.stream` goes.
+    fn ask_preview(&mut self, id: &str, from: f64) -> Option<oneshot::Receiver<Option<(String, f64)>>> {
+        let machine = self.preview.engine.as_ref()?.machine.clone();
+        let backend = self.backend.as_mut()?;
+        let client = backend.client.clone()?;
+        let ((tell, answer), (stay, left)) = (oneshot::channel(), oneshot::channel());
+        backend.run_preview(play::preview(client, machine, id.to_owned(), from, tell, left));
+        self.preview.stream = Some(stay);
+        Some(answer)
     }
 
     /// The still comes back under the last image.
@@ -153,19 +207,14 @@ impl Screen {
         self.preview.shown = None;
     }
 
-    fn start_preview(&mut self, file: &Path, from: f64, cx: &mut Context<Self>) {
+    fn start_preview(&mut self, url: String, from: f64, cx: &mut Context<Self>) {
         let preview = &mut self.preview;
         let Some(engine) = &preview.engine else { return };
         while engine.events.try_recv().is_ok() {}
         let (frames, events) = (engine.frames.clone(), engine.events.clone());
         engine.tell(|p| p.set_speed(1.));
-        let request = LoadRequest {
-            url: file.to_string_lossy().into_owned(),
-            start: Some(from),
-            silent: true,
-            without_subtitles: true,
-            ..LoadRequest::default()
-        };
+        let request =
+            LoadRequest { url, start: Some(from), silent: true, without_subtitles: true, ..LoadRequest::default() };
         engine.tell(|p| p.load(&request));
         (preview.aspect, preview.shown, preview.ran) = (None, None, (from, from));
         preview._listen = vec![
@@ -213,6 +262,8 @@ impl Screen {
             // Over, or unreadable: the still says as much.
             PlayerEvent::Ended(player::EndReason::Eof) | PlayerEvent::Failed(_) => {
                 self.fade_preview();
+                // Without its shape no frame is shown: the last ones come after the end.
+                (self.preview.stream, self.preview.aspect) = (None, None);
                 cx.notify();
             }
             _ => {}
