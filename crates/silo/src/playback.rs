@@ -503,7 +503,9 @@ mod tests {
         // The films are not on every machine that runs this.
         let films = std::env::temp_dir().join(format!("rushes-films-{}", uuid().unwrap()));
         std::fs::create_dir_all(&films).unwrap();
-        std::fs::write(films.join("h264-4k24.mkv"), [7; 4096]).unwrap();
+        for name in ["h264-4k24.mkv", "hevc10-4k24.mkv"] {
+            std::fs::write(films.join(name), [7; 4096]).unwrap();
+        }
         let (_mock, client, file) = ready_with(Options { media_dir: films.clone(), ..Options::default() }).await;
         let mut attempt = playing(start(&client, &file, 42.).await);
         assert!(attempt.is_original() && attempt.reaches(3.));
