@@ -28,7 +28,7 @@ flume = "0.12"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 glow = "0.18"
-jiff = "0.2"
+jiff = { version = "0.2", features = ["serde"] }
 libmpv2 = "7.0.1"
 libloading = "0.8"
 libmpv2-sys = "4.0.1"

@@ -17,7 +17,7 @@ const STEPS: [&str; 4] =
     [include_str!("schema.sql"), include_str!("kept.sql"), include_str!("facts.sql"), include_str!("local.sql")];
 pub(crate) const SILO: &str = "silo";
 /// Past this share a title is finished: only the credits are left.
-const FINISHED: f64 = 0.95;
+pub(crate) const FINISHED: f64 = 0.95;
 
 /// What the user says of a title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

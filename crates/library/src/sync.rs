@@ -1,5 +1,6 @@
 //! Brings what the server has into the database. Each step stands alone: whatever fails, the rest is up to date.
 
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use silo::Client;
 use silo::Shelf;
@@ -8,6 +9,7 @@ use silo::types::{
 };
 
 use crate::db::{self, Db, Mark};
+use crate::diary;
 use crate::model::Kind;
 use crate::sheet::{SeasonState, seasons_note, similar_note, tiles_note};
 
@@ -132,8 +134,53 @@ pub async fn requests(client: &Client, db: &Db) -> Result<()> {
 pub async fn calendar(client: &Client, db: &Db) -> Result<()> {
     let today = jiff::Zoned::now().date();
     let end = today.saturating_add(jiff::Span::new().days(AHEAD_DAYS));
-    let events: Vec<CalendarEvent> = client.calendar(&today.to_string(), &end.to_string(), None).await?;
-    db.set_note(CALENDAR, &events)?;
+    db.set_note(CALENDAR, &between(client, today, end).await?)?;
+    Ok(())
+}
+
+/// What comes out in the four weeks from `start`.
+pub async fn period(client: &Client, db: &Db, start: Date) -> Result<()> {
+    let events = between(client, start, diary::last_day(start)).await?;
+    db.put_period(start, jiff::Zoned::now().date(), &events)?;
+    Ok(())
+}
+
+/// The days are those of this PC.
+async fn between(client: &Client, start: Date, end: Date) -> Result<Vec<CalendarEvent>> {
+    let zone = jiff::tz::TimeZone::system();
+    Ok(client.calendar(&start.to_string(), &end.to_string(), zone.iana_name()).await?)
+}
+
+/// A page of the history: the one that starts now, or the one after `cursor`. Returns the cursor of the next one.
+pub async fn history(client: &Client, db: &Db, cursor: Option<&str>) -> Result<Option<String>> {
+    let page = client.history(cursor).await?;
+    let next = page.next().map(str::to_owned);
+    let cards: Vec<CatalogItem> = page.items.iter().map(|card| card.card.clone()).collect();
+    db.put_cards(&cards, 0)?;
+    db.put_history(&page.items, cursor.is_none(), next.is_none())?;
+    Ok(next)
+}
+
+/// The episodes of the series of the history that nobody opened: without them it cannot say what was watched.
+/// `read` is called after each.
+pub async fn history_episodes(client: &Client, db: &Db, read: impl Fn()) -> Result<()> {
+    for series in db.unread_series()? {
+        match episodes(client, db, &series).await {
+            Ok(()) => read(),
+            Err(Error::Silo(silo::Error::Refused { .. } | silo::Error::Unexpected(_))) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+async fn episodes(client: &Client, db: &Db, series: &str) -> Result<()> {
+    let seasons = client.seasons(series).await?;
+    let mut episodes = Vec::new();
+    for season in &seasons {
+        episodes.extend(client.episodes(&season.content_id).await?);
+    }
+    db.put_seasons(series, &seasons, &episodes)?;
     Ok(())
 }
 
@@ -199,12 +246,7 @@ pub async fn sheet(client: &Client, db: &Db, id: &str, kind: Kind) -> Result<()>
         }
         return Ok(());
     }
-    let seasons = client.seasons(id).await?;
-    let mut episodes = Vec::new();
-    for season in &seasons {
-        episodes.extend(client.episodes(&season.content_id).await?);
-    }
-    db.put_seasons(id, &seasons, &episodes)?;
+    episodes(client, db, id).await?;
     // The seasons the library misses, when the server takes requests.
     let Some(tmdb) = db.tmdb(id)? else { return Ok(()) };
     match client.request_detail("series", &tmdb).await {
