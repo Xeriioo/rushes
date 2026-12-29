@@ -7,8 +7,17 @@ publish.workspace = true
 description = "What there is to watch: model, database, search, merge of sources"
 
 [dependencies]
+jiff.workspace = true
+log.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+silo.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+mock-silo = { path = "../mock-silo" }
+tokio.workspace = true
 
 [lints]
 workspace = true

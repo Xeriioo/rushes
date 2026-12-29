@@ -1,13 +1,13 @@
 //! Sample content for working on the screens: the titles of the prototype, or thousands of invented ones.
 //! The prototype's artwork comes from a real library and stays out of git, `sample.json` with it.
 
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::model::{Art, Cast, Episode, Kind, Library, Person, Scene, Title};
+use crate::model::{Art, Kind, Library, Next, Scene, Title};
+use crate::sheet::{Episode, Member, Season, SeasonState, Sheet};
 
 #[derive(Deserialize)]
 struct Sample {
@@ -66,6 +66,11 @@ pub fn load(root: &Path) -> io::Result<Library> {
         logo: (t.logo_width > 0).then(|| Art::File(root.join(format!("img/l-{}.png", t.id)))),
         scenes: t.scenes.into_iter().map(|s| Scene { image: Art::File(root.join(s.image)), at: s.at }).collect(),
         file: t.clip.map(|c| root.join(c)),
+        silo: None,
+        next: None,
+        wanted: false,
+        liked: false,
+        seen: false,
         id: t.id,
         title: t.title,
         by: t.by,
@@ -75,24 +80,43 @@ pub fn load(root: &Path) -> io::Result<Library> {
         overview: t.overview,
     });
     let mut library = Library::new(titles.collect());
-    let mut known = HashMap::new();
+    library.resume = library.started();
+    for t in &library.titles {
+        let mut sheet = Sheet { id: t.id.clone(), scenes: t.scenes.clone(), read: true, ..Default::default() };
+        sheet.facts.resolution = "1080p".into();
+        for language in ["fr", "en"] {
+            sheet.facts.sound.push(language.into());
+            sheet.facts.subtitles.push(language.into());
+        }
+        library.sheets.insert(t.id.clone(), sheet);
+    }
     for c in sample.cast {
-        let Some(title) = library.find(&c.title) else { continue };
-        let person = *known.entry(c.person.clone()).or_insert_with(|| {
-            let photo = file(format!("img/c/{}.jpg", c.person));
-            library.people.push(Person { id: c.person, name: c.name, photo });
-            library.people.len() - 1
-        });
-        library.cast.entry(title).or_default().push(Cast { person, role: c.role });
+        let photo = file(format!("img/c/{}.jpg", c.person));
+        if let Some(sheet) = library.sheets.get_mut(&c.title) {
+            sheet.cast.push(Member { id: c.person, name: c.name, role: c.role, photo });
+        }
     }
     for e in sample.episodes {
-        let Some(title) = library.find(&e.title) else { continue };
         let image = file(e.image);
-        library.episodes.entry(title).or_default().push(Episode {
+        if e.number == 4
+            && let Some(title) = library.titles.iter_mut().find(|t| t.id == e.title && t.progress > 0.)
+        {
+            title.next = Some(Next { id: format!("{}-4", e.title), season: e.season, number: 4 });
+        }
+        let Some(sheet) = library.sheets.get_mut(&e.title) else { continue };
+        if sheet.seasons.is_empty() {
+            let state = |n| if n == e.season { SeasonState::Here } else { SeasonState::Missing };
+            sheet.seasons = (1..=3).map(|number| Season { number, state: state(number) }).collect();
+        }
+        sheet.episodes.push(Episode {
+            id: format!("{}-{}", e.title, e.number),
             season: e.season,
             number: e.number,
             name: e.name,
             image,
+            minutes: 60.,
+            progress: 0.,
+            seen: false,
         });
     }
     Ok(library)
@@ -128,6 +152,7 @@ pub fn grow(library: Library, count: usize, root: &Path, links: &Path) -> io::Re
         titles.push(title);
     }
     let mut grown = Library::new(titles);
-    (grown.people, grown.cast, grown.episodes) = (library.people, library.cast, library.episodes);
+    grown.resume = grown.started();
+    grown.sheets = library.sheets;
     Ok(grown)
 }

@@ -41,6 +41,13 @@ impl Picture {
         self.stills.push(Still { title, art, side, born });
     }
 
+    /// The library was read again: see `State::renumber`.
+    pub fn renumber(&mut self, to: impl Fn(usize) -> Option<usize>) {
+        for still in &mut self.stills {
+            still.title = to(still.title).unwrap_or(usize::MAX);
+        }
+    }
+
     /// Forgets the stills that are covered. Returns whether something still moves.
     pub fn step(&mut self, reduced: bool) -> bool {
         if let Some(covered) = self.stills.iter().rposition(|s| s.born.elapsed() >= FADE) {

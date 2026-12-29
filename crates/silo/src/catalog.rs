@@ -1,0 +1,100 @@
+use crate::client::Client;
+use crate::error::{Error, Result};
+use crate::types::{
+    Calendar, CalendarEvent, CatalogItem, Episode, List, MediaRequest, ProgressEntry, Season, Section,
+    SectionCollection, WatchTrickplay,
+};
+
+/// Artwork widths, in device pixels: a poster is 200 px wide at most on screen, twice that on a dense one.
+const SIZES: [(&str, &str); 5] = [
+    ("poster_width", "400"),
+    ("backdrop_width", "1920"),
+    ("logo_width", "800"),
+    ("still_width", "640"),
+    ("photo_width", "300"),
+];
+const PAGE: &str = "200";
+
+impl Client {
+    /// One page of a wall, last added first. `kind` is `movie` or `series`.
+    pub async fn catalog(&self, kind: &str, cursor: Option<&str>) -> Result<List<CatalogItem>> {
+        let mut query = vec![("type", kind), ("sort", "-added_at"), ("limit", PAGE), ("skip_total", "true")];
+        query.extend(SIZES);
+        query.extend(cursor.map(|c| ("cursor", c)));
+        self.get("/catalog", &query).await
+    }
+
+    /// The whole answer, an `ItemDetail`: it is kept as it is for the title page.
+    pub async fn item(&self, id: &str) -> Result<serde_json::Value> {
+        self.get(&format!("/catalog/items/{id}"), &SIZES).await
+    }
+
+    pub async fn seasons(&self, series: &str) -> Result<Vec<Season>> {
+        Ok(self.get::<List<Season>>(&format!("/catalog/series/{series}/seasons"), &SIZES).await?.items)
+    }
+
+    /// Of a season or of a whole series.
+    pub async fn episodes(&self, id: &str) -> Result<Vec<Episode>> {
+        Ok(self.get::<List<Episode>>(&format!("/catalog/items/{id}/episodes"), &SIZES).await?.items)
+    }
+
+    /// The titles of the library somebody is in.
+    pub async fn titles_of(&self, person: &str) -> Result<Vec<CatalogItem>> {
+        let mut query = vec![("source", "person"), ("person_id", person), ("limit", PAGE)];
+        query.extend(SIZES);
+        Ok(self.get::<List<CatalogItem>>("/catalog", &query).await?.items)
+    }
+
+    /// The images for seeking. None when the server has not made any.
+    pub async fn trickplay(&self, id: &str) -> Result<Option<WatchTrickplay>> {
+        match self.get(&format!("/watch/{id}/trickplay"), &[]).await {
+            Ok(tiles) => Ok(Some(tiles)),
+            Err(Error::Refused { status: 404, .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn home(&self) -> Result<Vec<Section>> {
+        let mut query = vec![("item_limit", "24")];
+        query.extend(SIZES);
+        Ok(self.get::<SectionCollection>("/home/sections", &query).await?.sections)
+    }
+
+    pub async fn watchlist(&self) -> Result<Vec<CatalogItem>> {
+        self.all("/watchlist", PAGE).await
+    }
+
+    pub async fn favorites(&self) -> Result<Vec<CatalogItem>> {
+        self.all("/favorites", PAGE).await
+    }
+
+    pub async fn progress(&self) -> Result<Vec<ProgressEntry>> {
+        self.all("/progress", "100").await
+    }
+
+    pub async fn my_requests(&self) -> Result<Vec<MediaRequest>> {
+        self.all("/requests/mine", "50").await
+    }
+
+    /// What comes out between two dates, `2026-12-28`.
+    pub async fn calendar(&self, start: &str, end: &str) -> Result<Vec<CalendarEvent>> {
+        let days: Calendar = self.get("/calendar", &[("start", start), ("end", end)]).await?;
+        Ok(days.events.into_iter().flat_map(|day| day.items).collect())
+    }
+
+    /// Every page of a list. `limit` is the longest page the server gives.
+    async fn all<T: serde::de::DeserializeOwned>(&self, path: &str, limit: &str) -> Result<Vec<T>> {
+        let mut found = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut query = vec![("limit", limit)];
+            query.extend(cursor.as_deref().map(|c| ("cursor", c)));
+            let page: List<T> = self.get(path, &query).await?;
+            cursor = page.next().map(str::to_owned);
+            found.extend(page.items);
+            if cursor.is_none() {
+                return Ok(found);
+            }
+        }
+    }
+}

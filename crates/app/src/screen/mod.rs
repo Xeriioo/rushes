@@ -1,8 +1,10 @@
 //! The window: turns what the user does into changes of the state, and draws what the springs say.
 
+mod hello;
 mod home;
 mod parts;
 mod posters;
+mod title;
 
 use std::time::{Duration, Instant};
 
@@ -11,12 +13,13 @@ use gpui::{
     Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, Subscription, Task, Window, div, px,
 };
-use library::Library;
 use library::model::Sort;
+use library::{Art, Library};
 use ui::anim::Entrance;
 use ui::input::Changed;
 use ui::{TextField, theme};
 
+use crate::backend::{Backend, Content, News, Told};
 use crate::data::Home;
 use crate::i18n::tr;
 use crate::layout::{self, Frame, resist};
@@ -24,6 +27,7 @@ use crate::meter;
 use crate::motion::Motion;
 use crate::picture::{self, Picture};
 use crate::state::{Page, State, View};
+use hello::{Hello, Step};
 
 /// The pointer rests this long on a poster before the picture follows.
 const HOVER: Duration = Duration::from_millis(110);
@@ -33,10 +37,24 @@ const IDLE: Duration = Duration::from_secs(20);
 const SLOP: f32 = 7.;
 /// Between two wheel events that open or close the drawer.
 const WHEEL_PAUSE: Duration = Duration::from_millis(500);
+/// How long an error stays.
+const TROUBLE: Duration = Duration::from_secs(6);
 
 pub struct Screen {
     library: Library,
     home: Home,
+    /// None with the sample content.
+    backend: Option<Backend>,
+    hello: Hello,
+    /// The server does not answer.
+    offline: bool,
+    /// Everything there is was read, once at least.
+    whole: bool,
+    /// Something the user asked for did not work. Goes away by itself.
+    trouble: Option<String>,
+    /// The page of the current title, and the work that reads it.
+    page: title::Open,
+    reading: Task<()>,
     state: State,
     motion: Motion,
     picture: Picture,
@@ -59,6 +77,7 @@ pub struct Screen {
     pointer: Point<Pixels>,
     _subscriptions: Vec<Subscription>,
     _idle: Task<()>,
+    _news: Task<()>,
 }
 
 struct Drag {
@@ -76,11 +95,26 @@ enum Axis {
     Row,
     Page,
     Drawer,
+    Cards,
 }
 
 impl Screen {
-    pub fn new(library: Library, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let home = Home::new(&library);
+    pub fn new(
+        library: Library,
+        backend: Option<(Backend, flume::Receiver<Told>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let home = Home::new(&library, &[], &[]);
+        let (backend, news) = backend.unzip();
+        let news = cx.spawn_in(window, async move |this, cx| {
+            let Some(news) = news else { return };
+            while let Ok((library, news)) = news.recv_async().await {
+                if this.update_in(cx, |this: &mut Self, window, cx| this.hear(library, news, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let mut state = State { row: home.row(), ..Default::default() };
         state.focus(0);
         state.list = home.recent.clone();
@@ -100,6 +134,8 @@ impl Screen {
                     this.changed(cx);
                 }
             }),
+            // What had the keyboard is gone, a button for one: the arrows still have to work.
+            cx.on_focus_lost(window, |this: &mut Self, window, cx| window.focus(&this.focus, cx)),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
         ];
         let idle = cx.spawn(async move |this, cx| {
@@ -121,6 +157,13 @@ impl Screen {
         let mut screen = Self {
             library,
             home,
+            backend,
+            hello: Hello::new(cx),
+            offline: false,
+            whole: true,
+            trouble: None,
+            page: title::Open::default(),
+            reading: Task::ready(()),
             state,
             motion,
             picture: Picture::default(),
@@ -139,16 +182,81 @@ impl Screen {
             pointer: Point::default(),
             _subscriptions: subscriptions,
             _idle: idle,
+            _news: news,
         };
         screen.changed(cx);
+        screen.resume_session(window, cx);
         screen
+    }
+
+    fn hear(&mut self, library: u32, news: News, window: &mut Window, cx: &mut Context<Self>) {
+        // The session belongs to the server, not to a library.
+        let current = self.backend.as_ref().is_some_and(|b| b.is_current(library));
+        if !current && !matches!(news, News::Session) {
+            return;
+        }
+        match news {
+            News::Content(content) => self.show(*content, cx),
+            News::Online(on) => {
+                if on {
+                    ui::art::retry(cx);
+                }
+                self.offline = !on;
+                cx.notify();
+            }
+            News::Session => self.keep_session(cx),
+            News::SignedOut => self.session_ended(Step::Browser, window, cx),
+            News::Locked => self.session_ended(Step::Pin, window, cx),
+            News::Unreadable => self.complain(
+                tr("La bibliothèque de ce PC ne s’ouvre pas.", "The library on this PC cannot be opened."),
+                cx,
+            ),
+        }
+    }
+
+    fn session_ended(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        (self.hello.ended, self.offline) = (Some(step), true);
+        self.greet(step, window, cx);
+    }
+
+    /// The library was read again. What is on screen stays where it is: only its numbers change.
+    fn show(&mut self, content: Content, cx: &mut Context<Self>) {
+        // Without a server there is no listing to wait for.
+        let alone = self.backend.as_ref().is_some_and(|b| b.account.as_ref().is_some_and(|a| a.server.is_none()));
+        self.whole = content.whole || alone;
+        let before = std::mem::replace(&mut self.library, content.library);
+        self.home = Home::new(&self.library, &content.requests, &content.calendar);
+        let to = |old: usize| self.library.find(&before.titles.get(old)?.id);
+        // At rest on the first poster, it stays on the first: what was watched last comes there.
+        let first = self.state.focus == 0 && self.state.view != View::Title && self.state.page != Page::Person;
+        let empty = self.state.row.is_empty();
+        self.state.renumber(to, self.home.row());
+        if first {
+            self.state.focus(0);
+        }
+        self.motion.renumber(to);
+        self.picture.renumber(to);
+        if self.state.view == View::Title && !self.page.sheet.id.is_empty() {
+            self.read_again(cx);
+        }
+        if empty {
+            self.state.focus(0);
+            self.motion.restart();
+            self.title_in = Entrance::now();
+        } else {
+            let (k, count) = (self.state.focus, self.state.row.len());
+            self.state.sx = layout::row_follow(self.state.sx, k, count, self.motion.frame);
+        }
+        self.changed(cx);
     }
 
     /// The state changed: everything it decides follows.
     fn changed(&mut self, cx: &mut Context<Self>) {
         let frame = self.motion.frame;
         self.state.recent_top = home::sections(&self.home, frame).recent_top;
+        self.refresh_person();
         self.state.refresh(&self.library, &self.home.recent);
+        self.refresh_cards();
         self.motion.aim(&self.state, frame, ASPECT);
         let page = self.state.open.then_some(self.state.page);
         if page != self.last_page {
@@ -157,8 +265,9 @@ impl Screen {
             self.shown = page.unwrap_or(self.shown);
         }
         let current = self.state.current;
-        if let Some(title) = self.library.titles.get(current) {
-            self.picture.show(current, title.backdrop.clone(), self.side);
+        match self.library.titles.get(current) {
+            Some(title) => self.picture.show(current, title.backdrop.clone(), self.side),
+            None => self.picture.show(usize::MAX, Some(Art::Welcome), 0.),
         }
         cx.notify();
     }
@@ -211,13 +320,19 @@ impl Screen {
             self.title_in = Entrance::now();
         }
         self.state.open_title(title);
+        self.read_sheet(cx);
         window.focus(&self.focus, cx);
         self.changed(cx);
     }
 
-    fn leave_title(&mut self, cx: &mut Context<Self>) {
+    fn back_up(&mut self, cx: &mut Context<Self>) {
         let before = self.state.current;
-        self.state.leave_title();
+        self.state.back();
+        match (self.state.view, self.state.page) {
+            (View::Title, _) => self.read_sheet(cx),
+            (View::Home, Page::Person) => self.read_person(cx),
+            _ => {}
+        }
         if self.state.current != before {
             self.side = 0.;
             self.title_in = Entrance::now();
@@ -245,9 +360,36 @@ impl Screen {
         let f = self.motion.frame;
         match self.state.page {
             Page::Films | Page::Series => layout::wall_max(self.state.list.len(), f),
+            Page::Person => layout::person_max(self.state.starring.len(), f),
             Page::Home => (home::sections(&self.home, f).height - (f.h - 160.)).max(0.),
             _ => 0.,
         }
+    }
+
+    /// Whether a click here would do something.
+    fn pointed(&self) -> bool {
+        let (x, y) = (self.pointer.x.into(), self.pointer.y.into());
+        match self.state.view {
+            View::Title => self.motion.card_at(x, y).is_some(),
+            _ => self.motion.poster_at(x, y).is_some(),
+        }
+    }
+
+    /// Says what went wrong, for a few seconds.
+    fn complain(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.trouble = Some(text.to_owned());
+        cx.notify();
+        let text = text.to_owned();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TROUBLE).await;
+            _ = this.update(cx, |this, cx| {
+                if this.trouble.as_ref() == Some(&text) {
+                    this.trouble = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     // ---- pointer -------------------------------------------------------------------------
@@ -260,7 +402,10 @@ impl Screen {
         self.hover = None;
         self.drag = Some(Drag {
             from: (event.position.x.into(), event.position.y.into()),
-            scroll: (self.motion.sx.get(), self.motion.sy.get()),
+            scroll: (
+                if self.state.view == View::Title { self.motion.tx.get() } else { self.motion.sx.get() },
+                self.motion.sy.get(),
+            ),
             axis: None,
             last: 0.,
             velocity: 0.,
@@ -289,18 +434,19 @@ impl Screen {
         let f = self.motion.frame;
         let page_max = self.page_max();
         let s = &mut self.state;
-        let Some(drag) = self.drag.as_mut().filter(|_| s.view == View::Home) else { return };
+        let Some(drag) = self.drag.as_mut().filter(|_| matches!(s.view, View::Home | View::Title)) else { return };
         let (dx, dy) = (f32::from(to.x) - drag.from.0, f32::from(to.y) - drag.from.1);
         let axis = *match &mut drag.axis {
             Some(axis) => axis,
             None if dx.hypot(dy) < SLOP => return,
+            axis if s.view == View::Title => axis.insert(Axis::Cards),
             axis => axis.insert(match (s.open, dx.abs() > dy.abs()) {
                 (false, true) => Axis::Row,
                 (false, false) => Axis::Drawer,
                 (true, _) => Axis::Page,
             }),
         };
-        let moved = if axis == Axis::Row { dx } else { dy };
+        let moved = if matches!(axis, Axis::Row | Axis::Cards) { dx } else { dy };
         let dt = drag.at.elapsed().as_secs_f32().max(0.001);
         drag.velocity = 0.6 * drag.velocity + 0.4 * (moved - drag.last) / dt;
         (drag.last, drag.at) = (moved, Instant::now());
@@ -308,6 +454,10 @@ impl Screen {
             Axis::Row => {
                 s.sx = resist(drag.scroll.0 - dx, layout::row_max(s.row.len(), f));
                 self.motion.sx.jump(s.sx);
+            }
+            Axis::Cards => {
+                s.tx = resist(drag.scroll.0 - dx, layout::cards_max(s.strip, f));
+                self.motion.tx.jump(s.tx);
             }
             Axis::Page => {
                 let to = drag.scroll.1 - dy;
@@ -349,6 +499,10 @@ impl Screen {
                 s.sx = (s.sx - velocity * 0.24).clamp(0., layout::row_max(s.row.len(), f));
                 self.motion.sx.kick(-velocity);
             }
+            Axis::Cards => {
+                s.tx = (s.tx - velocity * 0.24).clamp(0., layout::cards_max(s.strip, f));
+                self.motion.tx.kick(-velocity);
+            }
             Axis::Page => {
                 let pulled = self.motion.lift.get();
                 if pulled > 90. || (pulled > 10. && velocity > 600.) {
@@ -376,6 +530,12 @@ impl Screen {
 
     fn click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (x, y) = (self.pointer.x.into(), self.pointer.y.into());
+        if self.state.view == View::Title {
+            if let Some(k) = self.motion.card_at(x, y) {
+                self.open_card(k, cx);
+            }
+            return;
+        }
         let Some(title) = self.motion.poster_at(x, y) else { return };
         match self.state.view {
             View::Home if self.state.open => self.open_title(title, window, cx),
@@ -389,6 +549,14 @@ impl Screen {
     }
 
     fn hover_at(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.view == View::Title {
+            let under = self.motion.card_at(at.x.into(), at.y.into());
+            if under != self.state.hot_card {
+                self.state.hot_card = under;
+                self.changed(cx);
+            }
+            return;
+        }
         if self.state.view != View::Home {
             return;
         }
@@ -420,11 +588,14 @@ impl Screen {
 
     fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.wake(cx);
-        if self.state.view != View::Home || self.drag.is_some() {
+        if !matches!(self.state.view, View::Home | View::Title) || self.drag.is_some() {
             return;
         }
         let delta = event.delta.pixel_delta(px(40.));
         let (dx, dy) = (-f32::from(delta.x), -f32::from(delta.y));
+        if self.state.view == View::Title {
+            return self.scroll_cards(if dx.abs() > dy.abs() { dx } else { dy }, cx);
+        }
         let rested = self.last_wheel.elapsed();
         if self.state.open {
             if self.state.sy <= 0. && dy < 0. {
@@ -464,7 +635,17 @@ impl Screen {
         let typing = self.filter.focus_handle(cx).is_focused(window);
         let (view, open) = (self.state.view, self.state.open);
         match (view, stroke.key.as_str()) {
-            (View::Title, "escape" | "up") => self.leave_title(cx),
+            (View::Hello, "enter") => self.hello_enter(window, cx),
+            (View::Hello, "escape") => self.hello_back(window, cx),
+            (View::Hello, "up" | "down") => self.hello_walk(stroke.key == "down", cx),
+            (View::Hello, "tab") => self.hello_tab(window, cx),
+            (View::Title, "escape" | "up") => self.back_up(cx),
+            (View::Title, "right" | "left") => self.walk_cards(stroke.key == "right", cx),
+            (View::Title, "enter") => match self.state.hot_card {
+                Some(k) => self.open_card(k, cx),
+                None => return,
+            },
+            (View::Home, "escape") if open && self.state.page == Page::Person => self.back_up(cx),
             (View::Home, "escape") => self.close(window, cx),
             (View::Home, "enter") if typing => {
                 if let Some(&title) = self.state.list.first() {
@@ -554,8 +735,7 @@ impl Render for Screen {
             window.request_animation_frame();
         }
         let t = theme(cx);
-        let pointing =
-            self.drag.is_none() && self.motion.poster_at(self.pointer.x.into(), self.pointer.y.into()).is_some();
+        let pointing = self.drag.is_none() && self.pointed();
         let root = div()
             .id("root")
             .size_full()
@@ -574,8 +754,11 @@ impl Render for Screen {
             .child(self.title_block(window, cx))
             .child(self.drawer(window, cx))
             .child(self.posters(window, cx))
+            .children(self.cards(window, cx))
             .child(self.rail(cx))
             .children(self.back(cx))
+            .children(self.notice(window, cx))
+            .children(self.hello_panel(window, cx))
             .children(meter::probe(started));
         ui::art::end_frame(window, cx);
         ui::line::start_frame(cx);

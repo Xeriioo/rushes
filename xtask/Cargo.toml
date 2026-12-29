@@ -7,6 +7,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+quote = "1"
+serde_json.workspace = true
+syn = { version = "2", features = ["full"] }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 

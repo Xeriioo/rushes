@@ -31,7 +31,18 @@ pub struct Pixels {
 
 /// Decodes an image so that it covers `width` × `height`. It is never enlarged: the GPU does that as well.
 pub fn decode(bytes: &[u8], width: u32, height: u32) -> Result<Pixels, Error> {
-    let source = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.decode()?;
+    decode_part(bytes, None, width, height)
+}
+
+/// Same, for a rectangle of the image: x, y, width, height.
+pub fn decode_part(bytes: &[u8], part: Option<[u32; 4]>, width: u32, height: u32) -> Result<Pixels, Error> {
+    let mut source = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.decode()?;
+    if let Some([x, y, w, h]) = part {
+        if x >= source.width() || y >= source.height() || w == 0 || h == 0 {
+            return Err(Error::Missing);
+        }
+        source = source.crop_imm(x, y, w, h);
+    }
     let (w, h) = (source.width(), source.height());
     let ratio = (width as f32 / w as f32).max(height as f32 / h as f32).min(1.);
     let (to_w, to_h) = (((w as f32 * ratio).round() as u32).max(1), ((h as f32 * ratio).round() as u32).max(1));
@@ -71,6 +82,14 @@ mod tests {
         let pixels = decode(&png(400, 200), 100, 100).unwrap();
         assert_eq!((pixels.width, pixels.height), (200, 100));
         assert_eq!(pixels.bgra[..4], [50, 100, 200, 255]);
+    }
+
+    #[test]
+    fn cuts_a_part_and_refuses_one_outside() {
+        let bytes = png(400, 200);
+        let pixels = decode_part(&bytes, Some([100, 50, 80, 40]), 1000, 1000).unwrap();
+        assert_eq!((pixels.width, pixels.height), (80, 40));
+        assert!(decode_part(&bytes, Some([400, 0, 80, 40]), 10, 10).is_err());
     }
 
     #[test]

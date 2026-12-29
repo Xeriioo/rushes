@@ -1,0 +1,146 @@
+//! Brings what the server has into the database. Each step stands alone: whatever fails, the rest is up to date.
+
+use silo::Client;
+use silo::types::{CalendarEvent, CatalogItem, ItemDetail, MediaRequest, RequestMediaSeason};
+
+use crate::db::{self, Db, Mark};
+use crate::model::Kind;
+use crate::sheet::{SeasonState, seasons_note, tiles_note};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Silo(#[from] silo::Error),
+    #[error(transparent)]
+    Db(#[from] db::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Names of the notes.
+pub const REQUESTS: &str = "requests";
+pub const CALENDAR: &str = "calendar";
+const ROUND: &str = "round";
+/// How far ahead the calendar looks. The server refuses a longer range.
+const AHEAD_DAYS: i64 = 30;
+
+/// Lists all the titles. `shown` is called each time there is something new to show.
+pub async fn catalog(client: &Client, db: &Db, shown: impl Fn()) -> Result<()> {
+    let round = db.note::<i64>(ROUND)?.unwrap_or(0) + 1;
+    db.set_note(ROUND, &round)?;
+    for (name, kind) in [("movie", Kind::Film), ("series", Kind::Series)] {
+        let mut cursor: Option<String> = None;
+        let mut pages = 0u32;
+        loop {
+            let page = client.catalog(name, cursor.as_deref()).await?;
+            db.put_cards(&page.items, round)?;
+            // The first page fills the screen. After that, less and less often: each reading costs more.
+            if pages.is_power_of_two() || pages == 0 {
+                shown();
+            }
+            pages += 1;
+            cursor = page.next().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        // Only a listing that reached its end can tell what is gone.
+        let gone = db.sweep(kind, round)?;
+        if gone > 0 {
+            log::info!("{gone} titles are no longer on the server");
+        }
+        shown();
+    }
+    Ok(())
+}
+
+/// The titles added since the last listing: the first page is enough most of the time.
+pub async fn latest(client: &Client, db: &Db) -> Result<()> {
+    for name in ["movie", "series"] {
+        db.put_cards(&client.catalog(name, None).await?.items, 0)?;
+    }
+    Ok(())
+}
+
+/// Progress, and what to go on with.
+pub async fn marks(client: &Client, db: &Db) -> Result<()> {
+    db.put_progress(&client.progress().await?)?;
+    let row =
+        client.home().await?.into_iter().filter(|s| matches!(s.section_type.as_str(), "continue_watching" | "next_up"));
+    let cards: Vec<CatalogItem> = row.flat_map(|s| s.items).collect();
+    db.put_resume(&cards)?;
+    Ok(())
+}
+
+/// The watchlist and the favourites, which may have changed on another device while nobody listened.
+pub async fn lists(client: &Client, db: &Db) -> Result<()> {
+    db.put_marked(Mark::Wanted, &client.watchlist().await?)?;
+    db.put_marked(Mark::Liked, &client.favorites().await?)?;
+    Ok(())
+}
+
+/// The requests of the profile.
+pub async fn requests(client: &Client, db: &Db) -> Result<()> {
+    let requests: Vec<MediaRequest> = client.my_requests().await?;
+    db.set_note(REQUESTS, &requests)?;
+    Ok(())
+}
+
+/// What comes out soon.
+pub async fn calendar(client: &Client, db: &Db) -> Result<()> {
+    let today = jiff::Zoned::now().date();
+    let end = today.saturating_add(jiff::Span::new().days(AHEAD_DAYS));
+    let events: Vec<CalendarEvent> = client.calendar(&today.to_string(), &end.to_string()).await?;
+    db.set_note(CALENDAR, &events)?;
+    Ok(())
+}
+
+/// The whole page of one title.
+pub async fn detail(client: &Client, db: &Db, id: &str) -> Result<()> {
+    let body = client.item(id).await?;
+    let detail: ItemDetail = serde_json::from_value(body.clone()).map_err(db::Error::from)?;
+    db.put_detail(&detail, &body)?;
+    Ok(())
+}
+
+/// Everything the page of a title shows. `kind` is known from the card.
+pub async fn sheet(client: &Client, db: &Db, id: &str, kind: Kind) -> Result<()> {
+    detail(client, db, id).await?;
+    if kind == Kind::Film {
+        // Most servers have no such images: the page then has no scenes.
+        if let Some(tiles) = client.trickplay(id).await? {
+            db.set_note(&tiles_note(id), &tiles)?;
+        }
+        return Ok(());
+    }
+    let seasons = client.seasons(id).await?;
+    let mut episodes = Vec::new();
+    for season in &seasons {
+        episodes.extend(client.episodes(&season.content_id).await?);
+    }
+    db.put_seasons(id, &seasons, &episodes)?;
+    // The seasons the library misses, when the server takes requests.
+    let Some(tmdb) = db.tmdb(id)? else { return Ok(()) };
+    match client.request_detail("series", &tmdb).await {
+        Ok(known) => {
+            let state = |s: &RequestMediaSeason| match s.availability.as_str() {
+                "missing" if s.requested => SeasonState::Requested,
+                "missing" => SeasonState::Missing,
+                _ => SeasonState::Here,
+            };
+            let states: Vec<_> = known.seasons.iter().map(|s| (s.season_number, state(s))).collect();
+            db.set_note(&seasons_note(id), &states)?;
+        }
+        Err(silo::Error::Refused { .. }) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Somebody: the server knows all their titles, the pages already read only some.
+pub async fn person(client: &Client, db: &Db, id: &str) -> Result<()> {
+    let titles = client.titles_of(id).await?;
+    db.put_cards(&titles, 0)?;
+    db.put_titles_of(id, &titles)?;
+    Ok(())
+}

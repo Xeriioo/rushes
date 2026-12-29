@@ -18,6 +18,10 @@ jobs:
     # The player and GPUI need the system versions the app targets: Debian 13, as the dev container.
     container: debian:13
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [lint, test]
     steps:
       - name: System packages
         run: |
@@ -34,10 +38,16 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustup" toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.task }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest,cargo-deny
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo nextest run --workspace --no-tests pass
-      - run: cargo deny check
+      # The two halves share nothing: side by side they take half the time.
+      - if: matrix.task == 'lint'
+        run: |
+          cargo fmt --all --check
+          cargo deny check
+          cargo clippy --workspace --all-targets -- -D warnings
+      - if: matrix.task == 'test'
+        run: cargo nextest run --workspace --no-tests pass

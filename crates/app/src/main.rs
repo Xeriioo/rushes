@@ -1,5 +1,6 @@
 //! Rushes: films and series, from Silo and from this PC.
 
+mod backend;
 mod data;
 mod i18n;
 mod layout;
@@ -23,7 +24,17 @@ pub const APP_ID: &str = "io.github.xeriioo.Rushes";
 fn main() {
     env_logger::init();
     i18n::from_environment();
-    let library = sample();
+    let sample = sample();
+    let backend = match &sample {
+        Some(_) => None,
+        None => {
+            let (tell, news) = flume::unbounded();
+            backend::Backend::open(tell)
+                .map(|backend| (backend, news))
+                .map_err(|e| log::error!("no data directory: {e}"))
+                .ok()
+        }
+    };
     gpui_platform::application().with_assets(ui::Assets).run(move |cx: &mut App| {
         if let Err(error) = ui::load_fonts(cx) {
             log::error!("the fonts cannot be loaded: {error}");
@@ -35,14 +46,19 @@ fn main() {
         if std::env::var_os("RUSHES_REDUCE_MOTION").is_some() {
             cx.set_reduce_motion(true);
         }
-        ui::art::init(Arc::new(fetch), cx);
+        match &backend {
+            Some((backend, _)) => ui::art::init(Arc::new(backend.fetcher()), cx),
+            None => ui::art::init(Arc::new(fetch), cx),
+        }
         let options = WindowOptions {
             app_id: Some(APP_ID.into()),
             window_min_size: Some(size(px(720.), px(540.))),
             titlebar: Some(gpui::TitlebarOptions { title: Some(NAME.into()), ..Default::default() }),
             ..Default::default()
         };
-        let window = cx.open_window(options, |window, cx| cx.new(|cx| screen::Screen::new(library, window, cx)));
+        let library = sample.unwrap_or_default();
+        let window =
+            cx.open_window(options, |window, cx| cx.new(|cx| screen::Screen::new(library, backend, window, cx)));
         cx.spawn(async move |cx| {
             if let Err(error) = window.await {
                 log::error!("no window: {error}");
@@ -57,20 +73,18 @@ fn main() {
 fn fetch(art: &Art) -> Result<Vec<u8>, artwork::Error> {
     match art {
         Art::File(path) => Ok(std::fs::read(path)?),
-        Art::Silo(_) => Err(artwork::Error::Missing),
+        Art::Silo(_) | Art::Part(..) => Err(artwork::Error::Missing),
+        Art::Welcome => Ok(backend::WELCOME.to_vec()),
     }
 }
 
 /// `RUSHES_SAMPLE=<prototype>` shows its content, `RUSHES_COUNT=20000` repeats it.
-fn sample() -> Library {
-    let Some(root) = std::env::var_os("RUSHES_SAMPLE").map(PathBuf::from) else { return Library::default() };
+fn sample() -> Option<Library> {
+    let root = std::env::var_os("RUSHES_SAMPLE").map(PathBuf::from)?;
     let count = std::env::var("RUSHES_COUNT").ok().and_then(|n| n.parse().ok());
     let loaded = library::sample::load(&root).and_then(|library| match count {
         Some(count) => library::sample::grow(library, count, &root, &std::env::temp_dir().join("rushes-copies")),
         None => Ok(library),
     });
-    loaded.unwrap_or_else(|error| {
-        log::error!("no sample content: {error}");
-        Library::default()
-    })
+    loaded.map_err(|error| log::error!("no sample content: {error}")).ok()
 }

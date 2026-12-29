@@ -102,9 +102,10 @@ fn start(shared: &Rc<RefCell<Gallery>>, window: &Window, cx: &mut App) {
             continue;
         }
         let (fetch, wanted) = (gallery.fetch.clone(), key.clone());
-        let decoded = cx
-            .background_executor()
-            .spawn(async move { artwork::decode(&fetch(&wanted.art)?, wanted.width, wanted.height) });
+        let decoded = cx.background_executor().spawn(async move {
+            let part = if let Art::Part(_, part) = wanted.art { Some(part) } else { None };
+            artwork::decode_part(&fetch(&wanted.art)?, part, wanted.width, wanted.height)
+        });
         let (shared, name) = (shared.clone(), key.clone());
         let task = cx.spawn(async move |cx: &mut AsyncApp| {
             let decoded = decoded.await;

@@ -76,10 +76,9 @@ impl Screen {
             out.push(block(0., y, heading(tr("Reprendre", "Continue"))));
             for (i, &title) in self.home.resume.iter().take(f.cards(WIDE.0)).enumerate() {
                 let film = &self.library.titles[title];
-                let note = if film.is_series() {
-                    tr("Épisode en cours", "Episode in progress").into()
-                } else {
-                    data::left(film)
+                let note = match film.is_series() && film.next.is_none() {
+                    true => tr("Épisode en cours", "Episode in progress").into(),
+                    false => data::left(film),
                 };
                 let card = self.card("resume", title, WIDE.1, note, true, window, cx);
                 out.push(block(i as f32 * WIDE.0, y + 38., card));
@@ -96,14 +95,18 @@ impl Screen {
                 out.push(block(0., y, heading(tr("Tes demandes", "Your requests"))));
                 let rows = self.home.requests.iter().take(LISTED).enumerate();
                 let last = self.home.requests.len().min(LISTED) - 1;
-                let rows = rows.map(|(i, r)| self.request_row(r, i == last, window, cx)).collect::<Vec<_>>();
+                let rows = rows
+                    .map(|(i, r)| opens(("request", i), r.title, self.request_row(r, i == last, window, cx), cx))
+                    .collect::<Vec<_>>();
                 out.push(block(0., y + 32., div().w(px(half)).children(rows).into_any_element()));
             }
             if !self.home.soon.is_empty() {
                 out.push(block(right, y, heading(tr("Bientôt", "Coming soon"))));
                 let last = self.home.soon.len().min(LISTED) - 1;
                 let rows = self.home.soon.iter().take(LISTED).enumerate();
-                let rows = rows.map(|(i, r)| self.soon_row(r, i == last, window, cx)).collect::<Vec<_>>();
+                let rows = rows
+                    .map(|(i, r)| opens(("soon", i), r.title, self.soon_row(r, i == last, window, cx), cx))
+                    .collect::<Vec<_>>();
                 out.push(block(right, y + 32., div().w(px(half)).children(rows).into_any_element()));
             }
         }
@@ -214,11 +217,9 @@ impl Screen {
             .into_any_element()
     }
 
-    fn row_of(&self, title: Option<usize>, last: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
+    fn row_of(&self, art: Option<&Art>, last: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let t = theme(cx);
-        let image = title
-            .and_then(|i| self.library.titles.get(i)?.poster.as_ref())
-            .and_then(|a| art::get(a, 200., 300., window, cx));
+        let image = art.and_then(|a| art::get(a, 200., 300., window, cx));
         div()
             .relative()
             .flex()
@@ -232,7 +233,7 @@ impl Screen {
 
     pub(super) fn request_row(&self, r: &Request, last: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let t = theme(cx);
-        self.row_of(r.title, last, window, cx)
+        self.row_of(r.art.as_ref(), last, window, cx)
             .child(
                 div()
                     .flex_1()
@@ -260,7 +261,7 @@ impl Screen {
 
     fn soon_row(&self, r: &Soon, last: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let t = theme(cx);
-        self.row_of(r.title, last, window, cx)
+        self.row_of(r.art.as_ref(), last, window, cx)
             .child(
                 div()
                     .flex_1()
@@ -270,6 +271,15 @@ impl Screen {
             )
             .child(div().flex_none().body(14.5).text_color(t.muted).child(r.date.clone()))
     }
+}
+
+/// A row that opens the page of its title, when the library has it.
+fn opens(id: (&'static str, usize), title: Option<usize>, row: gpui::Div, cx: &mut Context<Screen>) -> AnyElement {
+    let Some(title) = title else { return row.into_any_element() };
+    row.id(id)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| this.open_title(title, window, cx)))
+        .into_any_element()
 }
 
 /// The scene where the film was left, or one from its middle.

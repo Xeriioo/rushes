@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::sheet::{Person, Sheet};
 use crate::text::fold;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -13,8 +14,36 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Art {
     File(PathBuf),
-    /// A path on the Silo server, fetched and kept on disk.
-    Silo(String),
+    /// An address on the Silo server, fetched and kept on disk.
+    Silo(Remote),
+    /// A rectangle of an image of the server: x, y, width, height.
+    Part(Remote, [u32; 4]),
+    /// Shown before there is anything else to show.
+    Welcome,
+}
+
+/// A signed address. The signature changes, the picture does not: two addresses with the same path are the same picture.
+#[derive(Clone, Debug)]
+pub struct Remote(pub String);
+
+impl Remote {
+    pub fn path(&self) -> &str {
+        self.0.split('?').next().unwrap_or_default()
+    }
+}
+
+impl PartialEq for Remote {
+    fn eq(&self, other: &Self) -> bool {
+        self.path() == other.path()
+    }
+}
+
+impl Eq for Remote {}
+
+impl std::hash::Hash for Remote {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.path().hash(state);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -44,8 +73,24 @@ pub struct Title {
     pub scenes: Vec<Scene>,
     /// A video file on this PC.
     pub file: Option<PathBuf>,
+    /// Its identifier on the Silo server.
+    pub silo: Option<String>,
+    /// The episode to go on with, for a series.
+    pub next: Option<Next>,
+    /// Added by the user to what they want to see.
+    pub wanted: bool,
+    pub liked: bool,
+    pub seen: bool,
     /// Title and director without case nor accents, for the live filter.
     pub folded: String,
+}
+
+/// Where a series was left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Next {
+    pub id: String,
+    pub season: u32,
+    pub number: u32,
 }
 
 impl Title {
@@ -58,36 +103,16 @@ impl Title {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Person {
-    pub id: String,
-    pub name: String,
-    pub photo: Option<Art>,
-}
-
-/// A person in a title.
-#[derive(Clone, Debug)]
-pub struct Cast {
-    pub person: usize,
-    pub role: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct Episode {
-    pub season: u32,
-    pub number: u32,
-    pub name: String,
-    pub image: Option<Art>,
-}
-
 /// Everything the screens show, read from the database in one go. Titles are named by their index in it.
 #[derive(Default)]
 pub struct Library {
     pub titles: Vec<Title>,
-    pub people: Vec<Person>,
-    pub cast: HashMap<usize, Vec<Cast>>,
-    pub episodes: HashMap<usize, Vec<Episode>>,
+    /// Pages by key. Only the sample content has them here: the others are read when they are opened.
+    pub sheets: HashMap<String, Sheet>,
+    /// Started and not finished, last watched first.
+    pub resume: Vec<usize>,
     index: HashMap<String, usize>,
+    copies: HashMap<String, usize>,
 }
 
 /// Order of a wall.
@@ -102,7 +127,20 @@ pub enum Sort {
 impl Library {
     pub fn new(titles: Vec<Title>) -> Self {
         let index = titles.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect();
-        Self { titles, index, ..Default::default() }
+        let silo = |(i, t): (usize, &Title)| Some((t.silo.clone()?, i));
+        let copies = titles.iter().enumerate().filter_map(silo).collect();
+        Self { titles, index, copies, ..Default::default() }
+    }
+
+    /// The titles in progress, in the order of the library.
+    pub fn started(&self) -> Vec<usize> {
+        let started = |t: &Title| t.progress > 0. && t.progress < 0.95;
+        self.titles.iter().enumerate().filter(|(_, t)| started(t)).map(|(i, _)| i).collect()
+    }
+
+    /// The title that has this identifier on the Silo server.
+    pub fn on_silo(&self, id: &str) -> Option<usize> {
+        self.copies.get(id).copied()
     }
 
     pub fn find(&self, id: &str) -> Option<usize> {
@@ -123,14 +161,17 @@ impl Library {
         found
     }
 
-    pub fn by_person(&self, person: usize) -> Vec<usize> {
-        let mut found: Vec<usize> = self
-            .cast
-            .iter()
-            .filter(|(_, cast)| cast.iter().any(|c| c.person == person))
-            .map(|(&title, _)| title)
-            .collect();
-        found.sort_unstable();
-        found
+    /// Somebody of the sample content.
+    pub fn person(&self, id: &str) -> Option<Person> {
+        let mut person: Option<Person> = None;
+        for title in &self.titles {
+            let Some(member) = self.sheets.get(&title.id).and_then(|s| s.cast.iter().find(|m| m.id == id)) else {
+                continue;
+            };
+            let new =
+                || Person { id: id.into(), name: member.name.clone(), photo: member.photo.clone(), titles: vec![] };
+            person.get_or_insert_with(new).titles.push(title.id.clone());
+        }
+        person
     }
 }

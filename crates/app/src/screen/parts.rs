@@ -2,6 +2,7 @@
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, IntoElement, MouseButton, Window, div, px};
+use library::db::Mark;
 use library::model::Sort;
 use ui::anim::use_spring;
 use ui::spring::Tune;
@@ -38,7 +39,7 @@ impl Screen {
             let size = image.size(0);
             let aspect = size.width.0 as f32 / size.height.0.max(1) as f32;
             // Same weight for a long line and for a square mark.
-            let width = (LOGO_AREA * aspect).sqrt().clamp(120., 400.);
+            let width = (LOGO_AREA * aspect).sqrt().max(300.).min(LOGO_HEIGHT * aspect).min(400.);
             div().w(px(width)).h(px(width / aspect)).child(art::cover(Some(image), 0., &theme(cx)))
         });
         let title = match logo {
@@ -49,7 +50,10 @@ impl Screen {
         let meta = if at_home && film.progress > 0. { data::left(film) } else { data::facts(film) };
         let play = match film.progress {
             p if p <= 0. => tr("Regarder", "Watch").to_owned(),
-            _ if film.is_series() => tr("Reprendre", "Resume").to_owned(),
+            _ if film.is_series() => match &film.next {
+                Some(next) => format!("{} {}", tr("Reprendre l’épisode", "Resume episode"), next.number),
+                None => tr("Reprendre", "Resume").to_owned(),
+            },
             p => format!("{} {}", tr("Reprendre à", "Resume at"), library::text::clock(p * film.minutes * 60.)),
         };
         let current = self.state.current;
@@ -68,8 +72,17 @@ impl Screen {
                 )
             })
             .when(!at_home, |d| {
-                d.child(Button::new("later", Look::Dark).icon("book").name(tr("À voir", "Watchlist")))
-                    .child(Button::new("seen", Look::Dark).icon("check").name(tr("Vu", "Watched")))
+                let mark = |id: &'static str, icon, name: &str, on, mark| {
+                    Button::new(id, Look::Dark)
+                        .icon(icon)
+                        .name(name.to_owned())
+                        .on(on)
+                        .disabled(self.offline)
+                        .on_click(cx.listener(move |this, _, _, cx| this.mark(mark, cx)))
+                };
+                d.child(mark("later", "book", tr("À voir", "Watchlist"), film.wanted, Mark::Wanted))
+                    .child(mark("seen", "check", tr("Vu", "Watched"), film.seen, Mark::Seen))
+                    .child(mark("liked", "heart", tr("Favori", "Favourite"), film.liked, Mark::Liked))
                     .child(Button::new("keep", Look::Dark).icon("down").name(tr("Garder hors ligne", "Keep offline")))
             });
         div()
@@ -104,7 +117,8 @@ impl Screen {
                             .opacity(m.overview.alpha())
                             .body(15.5)
                             .line_height(px(23.25))
-                            .line_clamp(4)
+                            .line_clamp(3)
+                            .text_ellipsis()
                             .child(film.overview.clone()),
                     )
                     .child(actions),
@@ -116,7 +130,20 @@ impl Screen {
         let m = &self.motion;
         let t = theme(cx);
         let page = m.page.alpha();
-        let content = (page > 0.02 && self.shown == Page::Home).then(|| self.home_page(page, window, cx));
+        let content = match self.shown {
+            Page::Home if page > 0.02 => Some(self.home_page(page, window, cx).into_any_element()),
+            Page::Person if page > 0.02 => Some(self.person_page(page, window, cx)),
+            _ => None,
+        };
+        let low = self.title_low(cx);
+        let nothing = (self.library.titles.is_empty() && self.state.view == View::Home).then(|| {
+            let text = match self.whole {
+                true => tr("Ta bibliothèque est vide", "Your library is empty"),
+                false if self.offline => "",
+                false => tr("Lecture de ta bibliothèque…", "Reading your library…"),
+            };
+            div().absolute().left(px(LEFT)).top(px(98.)).body(16.).text_color(t.muted).child(text)
+        });
         let head = m.wall_head.alpha();
         let head = (head > 0.02).then(|| self.wall_head(head, cx));
         let hovered = window.use_keyed_state("grip-hover", cx, |_, _| false);
@@ -133,7 +160,9 @@ impl Screen {
             .bg(t.bg)
             .overflow_hidden()
             .children(content)
+            .children(nothing)
             .children(head)
+            .children(low)
             .when(grip > 0.02, |d| {
                 d.child(
                     div()
@@ -288,6 +317,65 @@ impl Screen {
             }))
     }
 
+    /// Top right, when the server does not answer.
+    pub(super) fn notice(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(text) = &self.trouble {
+            return Some(self.bar(1., text.clone(), None, cx));
+        }
+        let show = self.offline && matches!(self.state.view, View::Home | View::Title);
+        let opacity = use_spring("notice", if show { 1. } else { 0. }, Tune::FADE, window, cx).clamp(0., 1.);
+        if opacity < 0.02 {
+            return None;
+        }
+        let here = self.library.titles.iter().filter(|t| t.file.is_some()).count();
+        let text = match here {
+            0 => tr("Silo ne répond pas.", "Silo does not answer.").to_owned(),
+            1 => tr("Silo ne répond pas. Un titre est sur ce PC.", "Silo does not answer. One title is on this PC.")
+                .into(),
+            n if crate::i18n::french() => format!("Silo ne répond pas. {n} titres sont sur ce PC."),
+            n => format!("Silo does not answer. {n} titles are on this PC."),
+        };
+        let ended = self.hello.ended;
+        let (text, label) = match ended {
+            Some(_) => {
+                (tr("Ta session est terminée.", "Your session is over.").to_owned(), tr("Se connecter", "Sign in"))
+            }
+            None => (text, tr("Réessayer", "Try again")),
+        };
+        let again = Button::new("retry", Look::Tile).small().label(label).on_click(cx.listener(
+            move |this, _, window, cx| match (ended, &mut this.backend) {
+                (Some(step), _) => this.greet(step, window, cx),
+                (None, Some(backend)) => backend.serve(),
+                _ => {}
+            },
+        ));
+        Some(self.bar(opacity, text, Some(again), cx))
+    }
+
+    fn bar(&self, opacity: f32, text: String, button: Option<Button>, cx: &Context<Self>) -> AnyElement {
+        let t = theme(cx);
+        div()
+            .absolute()
+            .right(px(24.))
+            .top(px(20.))
+            .h(px(52.))
+            .pl(px(18.))
+            .pr(px(if button.is_some() { 9. } else { 18. }))
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .rounded(px(15.))
+            .bg(t.panel)
+            .border_1()
+            .border_color(t.line)
+            .opacity(opacity)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().medium(14.5).text_color(t.fg).whitespace_nowrap().child(text))
+            .children(button)
+            .into_any_element()
+    }
+
     pub(super) fn back(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let opacity = self.motion.back.alpha();
         (opacity > 0.02).then(|| {
@@ -295,11 +383,13 @@ impl Screen {
                 Button::new("back", Look::Panel)
                     .icon("left")
                     .name(tr("Retour", "Back"))
-                    .on_click(cx.listener(|this, _, _, cx| this.leave_title(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.back_up(cx))),
             )
         })
     }
 }
 
 /// Surface of a logo on the picture, in square pixels.
-const LOGO_AREA: f32 = 13_300.;
+const LOGO_AREA: f32 = 14_100.;
+/// Tallest logo, for the ones that are nearly square.
+const LOGO_HEIGHT: f32 = 112.;
