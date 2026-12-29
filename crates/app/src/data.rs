@@ -180,8 +180,11 @@ fn date(iso: &str) -> String {
     }
 }
 
-/// `Encore 1 h 33`.
+/// What is left of what was started: `Encore 1 h 33`, or `Saison 1, épisode 4`.
 pub fn left(t: &Title) -> String {
+    if let Some(next) = &t.next {
+        return format!("{} {}, {} {}", tr("Saison", "Season"), next.season, tr("épisode", "episode"), next.number);
+    }
     let left = length(t.minutes * (1. - t.progress));
     match tr("fr", "en") {
         "fr" => format!("Encore {left}"),

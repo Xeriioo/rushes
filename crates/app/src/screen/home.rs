@@ -76,12 +76,9 @@ impl Screen {
             out.push(block(0., y, heading(tr("Reprendre", "Continue"))));
             for (i, &title) in self.home.resume.iter().take(f.cards(WIDE.0)).enumerate() {
                 let film = &self.library.titles[title];
-                let note = match &film.next {
-                    Some(n) => {
-                        format!("{} {}, {} {}", tr("Saison", "Season"), n.season, tr("épisode", "episode"), n.number)
-                    }
-                    None if film.is_series() => tr("Épisode en cours", "Episode in progress").into(),
-                    None => data::left(film),
+                let note = match film.is_series() && film.next.is_none() {
+                    true => tr("Épisode en cours", "Episode in progress").into(),
+                    false => data::left(film),
                 };
                 let card = self.card("resume", title, WIDE.1, note, true, window, cx);
                 out.push(block(i as f32 * WIDE.0, y + 38., card));

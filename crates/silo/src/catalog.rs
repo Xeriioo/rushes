@@ -61,11 +61,11 @@ impl Client {
     }
 
     pub async fn progress(&self) -> Result<Vec<ProgressEntry>> {
-        self.all("/progress").await
+        self.all("/progress", "100").await
     }
 
     pub async fn my_requests(&self) -> Result<Vec<MediaRequest>> {
-        self.all("/requests/mine").await
+        self.all("/requests/mine", "50").await
     }
 
     /// What comes out between two dates, `2026-12-28`.
@@ -74,11 +74,12 @@ impl Client {
         Ok(days.events.into_iter().flat_map(|day| day.items).collect())
     }
 
-    async fn all<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
+    /// Every page of a list. `limit` is the longest page the server gives.
+    async fn all<T: serde::de::DeserializeOwned>(&self, path: &str, limit: &str) -> Result<Vec<T>> {
         let mut found = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let mut query = vec![("limit", "100")];
+            let mut query = vec![("limit", limit)];
             query.extend(cursor.as_deref().map(|c| ("cursor", c)));
             let page: List<T> = self.get(path, &query).await?;
             cursor = page.next().map(str::to_owned);

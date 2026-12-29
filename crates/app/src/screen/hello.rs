@@ -41,6 +41,8 @@ pub(super) struct Hello {
     pin: Entity<TextField>,
     waiting: Option<Waiting>,
     profiles: Vec<Profile>,
+    /// The profile under the pointer or reached with the arrows.
+    picked: Option<usize>,
     chosen: Option<Who>,
     problem: Option<String>,
     busy: bool,
@@ -73,6 +75,7 @@ impl Hello {
             pin: secret("Code PIN", "PIN", cx),
             waiting: None,
             profiles: Vec::new(),
+            picked: None,
             chosen: None,
             problem: None,
             busy: false,
@@ -184,8 +187,24 @@ impl Screen {
             Step::Browser => self.open_browser(window, cx),
             Step::Password => self.give_password(window, cx),
             Step::Pin => self.give_pin(window, cx),
-            Step::Profiles => {}
+            Step::Profiles => {
+                let picked = self.hello.profiles.get(self.hello.picked.unwrap_or(0)).cloned();
+                if let Some(profile) = picked {
+                    self.choose(profile, window, cx);
+                }
+            }
         }
+    }
+
+    /// The arrows, in the list of profiles.
+    pub(super) fn hello_walk(&mut self, down: bool, cx: &mut Context<Self>) {
+        let last = self.hello.profiles.len().saturating_sub(1);
+        self.hello.picked = Some(match self.hello.picked {
+            None => 0,
+            Some(k) if down => (k + 1).min(last),
+            Some(k) => k.saturating_sub(1),
+        });
+        cx.notify();
     }
 
     /// Tab: the other field.
@@ -577,8 +596,8 @@ impl Screen {
 
     fn profile_row(&self, i: usize, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        let hovered = window.use_keyed_state(("profile-hover", i), cx, |_, _| false);
-        let grow = use_spring(("profile", i), if *hovered.read(cx) { 1.05 } else { 1. }, Tune::PANEL, window, cx);
+        let grow =
+            use_spring(("profile", i), if self.hello.picked == Some(i) { 1.05 } else { 1. }, Tune::PANEL, window, cx);
         let (w, h) = (112. * grow, 63. * grow);
         let address = profile.avatar_url.clone().filter(|a| !a.is_empty()).map(|a| Art::Silo(Remote(a)));
         let image = address.as_ref().and_then(|a| art::get(a, 112., 112., window, cx));
@@ -593,12 +612,10 @@ impl Screen {
             .flex()
             .items_center()
             .cursor_pointer()
-            .on_hover(move |on, _, cx| {
-                hovered.update(cx, |hovered, cx| {
-                    *hovered = *on;
-                    cx.notify();
-                })
-            })
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                this.hello.picked = on.then_some(i);
+                cx.notify();
+            }))
             .on_click(cx.listener(move |this, _, window, cx| this.choose(chosen.clone(), window, cx)))
             .child(
                 div().relative().flex_none().w(px(112.)).h(px(63.)).child(

@@ -117,7 +117,8 @@ impl Screen {
                             .opacity(m.overview.alpha())
                             .body(15.5)
                             .line_height(px(23.25))
-                            .line_clamp(4)
+                            .line_clamp(3)
+                            .text_ellipsis()
                             .child(film.overview.clone()),
                     )
                     .child(actions),
@@ -135,6 +136,14 @@ impl Screen {
             _ => None,
         };
         let low = self.title_low(cx);
+        let nothing = (self.library.titles.is_empty() && self.state.view == View::Home).then(|| {
+            let text = match self.whole {
+                true => tr("Ta bibliothèque est vide", "Your library is empty"),
+                false if self.offline => "",
+                false => tr("Lecture de ta bibliothèque…", "Reading your library…"),
+            };
+            div().absolute().left(px(LEFT)).top(px(98.)).body(16.).text_color(t.muted).child(text)
+        });
         let head = m.wall_head.alpha();
         let head = (head > 0.02).then(|| self.wall_head(head, cx));
         let hovered = window.use_keyed_state("grip-hover", cx, |_, _| false);
@@ -151,6 +160,7 @@ impl Screen {
             .bg(t.bg)
             .overflow_hidden()
             .children(content)
+            .children(nothing)
             .children(head)
             .children(low)
             .when(grip > 0.02, |d| {

@@ -43,6 +43,8 @@ pub struct Content {
     pub library: Library,
     pub requests: Vec<MediaRequest>,
     pub calendar: Vec<CalendarEvent>,
+    /// The server gave its whole catalog, once at least: an empty library is really empty.
+    pub whole: bool,
 }
 
 /// Who the app belongs to. No secret here.
@@ -272,6 +274,7 @@ fn show(db: &Db, news: &flume::Sender<News>) {
             library: db.read()?,
             requests: db.note(sync::REQUESTS)?.unwrap_or_default(),
             calendar: db.note(sync::CALENDAR)?.unwrap_or_default(),
+            whole: db.note::<SystemTime>(LISTED)?.is_some(),
         })
     };
     match read() {
@@ -370,12 +373,9 @@ async fn refresh(
     stale: &Stale,
     all: bool,
 ) -> library::sync::Result<()> {
-    if stale.marks {
-        sync::marks(client, db).await?;
-    }
-    if stale.news {
-        sync::news(client, db).await?;
-    }
+    // One part that a server refuses does not keep the others from being read.
+    let marks = if stale.marks { sync::marks(client, db).await } else { Ok(()) };
+    let requests = if stale.news { sync::news(client, db).await } else { Ok(()) };
     if stale.catalog && !all {
         sync::latest(client, db).await?;
     }
@@ -383,7 +383,7 @@ async fn refresh(
         sync::catalog(client, db, || show(db, news)).await?;
         db.set_note(LISTED, &SystemTime::now())?;
     }
-    Ok(())
+    marks.and(requests)
 }
 
 /// Reads the pages of the titles one after the other, for the filter by director and for the offline mode.

@@ -48,6 +48,8 @@ pub struct Screen {
     hello: Hello,
     /// The server does not answer.
     offline: bool,
+    /// Everything there is was read, once at least.
+    whole: bool,
     /// Something the user asked for did not work. Goes away by itself.
     trouble: Option<String>,
     /// The page of the current title, and the work that reads it.
@@ -132,6 +134,8 @@ impl Screen {
                     this.changed(cx);
                 }
             }),
+            // What had the keyboard is gone, a button for one: the arrows still have to work.
+            cx.on_focus_lost(window, |this: &mut Self, window, cx| window.focus(&this.focus, cx)),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
         ];
         let idle = cx.spawn(async move |this, cx| {
@@ -156,6 +160,7 @@ impl Screen {
             backend,
             hello: Hello::new(cx),
             offline: false,
+            whole: true,
             trouble: None,
             page: title::Open::default(),
             reading: Task::ready(()),
@@ -202,11 +207,17 @@ impl Screen {
 
     /// The library was read again. What is on screen stays where it is: only its numbers change.
     fn show(&mut self, content: Content, cx: &mut Context<Self>) {
+        self.whole = content.whole;
         let before = std::mem::replace(&mut self.library, content.library);
         self.home = Home::new(&self.library, &content.requests, &content.calendar);
         let to = |old: usize| self.library.find(&before.titles.get(old)?.id);
+        // At rest on the first poster, it stays on the first: what was watched last comes there.
+        let first = self.state.focus == 0 && self.state.view != View::Title && self.state.page != Page::Person;
         let empty = self.state.row.is_empty();
         self.state.renumber(to, self.home.row());
+        if first {
+            self.state.focus(0);
+        }
         self.motion.renumber(to);
         self.picture.renumber(to);
         if self.state.view == View::Title && !self.page.sheet.id.is_empty() {
@@ -610,6 +621,7 @@ impl Screen {
         match (view, stroke.key.as_str()) {
             (View::Hello, "enter") => self.hello_enter(window, cx),
             (View::Hello, "escape") => self.hello_back(window, cx),
+            (View::Hello, "up" | "down") => self.hello_walk(stroke.key == "down", cx),
             (View::Hello, "tab") => self.hello_tab(window, cx),
             (View::Title, "escape" | "up") => self.back_up(cx),
             (View::Title, "right" | "left") => self.walk_cards(stroke.key == "right", cx),

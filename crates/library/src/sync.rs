@@ -22,7 +22,8 @@ pub const REQUESTS: &str = "requests";
 pub const CALENDAR: &str = "calendar";
 const ROUND: &str = "round";
 /// How far ahead the calendar looks.
-const AHEAD_DAYS: i64 = 60;
+/// The server refuses a longer range.
+const AHEAD_DAYS: i64 = 30;
 
 /// Lists all the titles. `shown` is called each time there is something new to show.
 pub async fn catalog(client: &Client, db: &Db, shown: impl Fn()) -> Result<()> {

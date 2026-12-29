@@ -1,6 +1,6 @@
 //! Live updates. Events only say what to read again: a missed one is caught up at the next connection.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -33,6 +33,9 @@ const LAST_WAIT: Duration = Duration::from_secs(30);
 /// The server pings well within this.
 const SILENCE: Duration = Duration::from_secs(90);
 
+/// Without live updates, everything is read again this often.
+const DEAF: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Deserialize)]
 struct Frame {
     r#type: String,
@@ -52,6 +55,7 @@ enum End {
 pub async fn listen(client: Client, mut tell: impl FnMut(Change) -> bool) -> Error {
     let mut wait = FIRST_WAIT;
     let mut up = true;
+    let mut read: Option<Instant> = None;
     loop {
         let mut greeted = false;
         let end = connection(&client, &mut |change| {
@@ -71,12 +75,17 @@ pub async fn listen(client: Client, mut tell: impl FnMut(Change) -> bool) -> Err
             Err(error @ (Error::SignedOut | Error::Locked)) => return error,
             Err(error) => {
                 log::debug!("live updates: {error}");
-                // The socket alone can be refused, by a proxy for one: the server is lost when it does not answer.
-                if up && error.is_offline() {
-                    up = false;
-                    if !tell(Change::Lost) {
-                        return error;
-                    }
+                let change = if error.is_offline() {
+                    std::mem::take(&mut up).then_some(Change::Lost)
+                } else if !greeted && (!up || read.is_none_or(|at| at.elapsed() >= DEAF)) {
+                    // The server answers but the socket is refused, by a proxy for one: it is asked now and then.
+                    (up, read) = (true, Some(Instant::now()));
+                    Some(Change::Connected)
+                } else {
+                    None
+                };
+                if change.is_some_and(|change| !tell(change)) {
+                    return error;
                 }
             }
         }
@@ -93,12 +102,10 @@ async fn connection(client: &Client, tell: &mut impl FnMut(Change) -> bool) -> R
     let offered = format!("{}, silo.ticket.{}", ticket.protocol, ticket.ticket);
     let offered = HeaderValue::from_str(&offered).map_err(|error| Error::Unexpected(error.to_string()))?;
     request.headers_mut().insert("Sec-WebSocket-Protocol", offered);
-    let (mut socket, _) = connect_async(request).await.map_err(|error| match error {
-        SocketError::Io(_) => Error::Offline,
-        error => Error::Unexpected(error.to_string()),
-    })?;
+    // From here on nothing says that the server is lost: it just gave the ticket. The next one will tell.
+    let (mut socket, _) = connect_async(request).await.map_err(unexpected)?;
     loop {
-        let Ok(message) = tokio::time::timeout(SILENCE, socket.next()).await else { return Err(Error::Offline) };
+        let Ok(message) = tokio::time::timeout(SILENCE, socket.next()).await else { return Ok(End::Later) };
         let text = match message {
             Some(Ok(Message::Text(text))) => text,
             Some(Ok(Message::Close(frame))) => {
@@ -110,7 +117,7 @@ async fn connection(client: &Client, tell: &mut impl FnMut(Change) -> bool) -> R
                 };
             }
             Some(Ok(_)) => continue,
-            Some(Err(_)) | None => return Err(Error::Offline),
+            Some(Err(_)) | None => return Ok(End::Later),
         };
         let Ok(frame) = serde_json::from_str::<Frame>(&text) else { continue };
         let change = match (frame.r#type.as_str(), frame.channel.as_str()) {
