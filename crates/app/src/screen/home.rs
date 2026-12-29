@@ -130,6 +130,7 @@ impl Screen {
                 let films = c.titles.iter().all(|&title| !self.library.titles[title].is_series());
                 let card = div()
                     .id(("collection-card", i))
+                    .debug_selector(|| format!("collection-card-{i}"))
                     .role(gpui::accesskit::Role::Button)
                     .aria_label(c.name.clone())
                     .cursor_pointer()
@@ -181,6 +182,7 @@ impl Screen {
         let (dx, dy) = (width * (grow - 1.) / 2., height * (grow - 1.) / 2.);
         div()
             .id((group, title))
+            .debug_selector(|| format!("{group}-{title}"))
             .role(gpui::accesskit::Role::Button)
             .aria_label(film.title.clone())
             .w(px(width))

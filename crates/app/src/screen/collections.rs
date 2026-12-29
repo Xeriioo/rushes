@@ -78,6 +78,7 @@ impl Screen {
             let e = if reduced { 1. } else { self.page_in.at(k.min(12) + 2, 18, 620) };
             let name = div()
                 .id(("collection", k))
+                .debug_selector(|| format!("collection-{k}"))
                 .role(gpui::accesskit::Role::Tab)
                 .aria_label(c.name.clone())
                 .absolute()

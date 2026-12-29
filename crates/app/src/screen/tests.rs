@@ -1,0 +1,353 @@
+//! Walks through the controls of the pages against the fake server: each one has to do something.
+
+#![allow(clippy::unwrap_used)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{Entity, Modifiers, Point, TestAppContext, VisualTestContext, size};
+use mock_silo::{Mock, Options};
+use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
+use silo::{Client, Proof, Url};
+
+use super::*;
+use crate::backend::{Account, Session, Who};
+use crate::settings::Show;
+
+const PROFILE: &str = "pr-camille";
+
+struct Walk<'a> {
+    screen: Entity<Screen>,
+    cx: &'a mut VisualTestContext,
+    mock: Mock,
+    /// Same session as the app, to ask the server what it knows.
+    client: Client,
+    wait: tokio::runtime::Runtime,
+    root: PathBuf,
+}
+
+impl Drop for Walk<'_> {
+    fn drop(&mut self) {
+        _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl<'a> Walk<'a> {
+    /// The app, as a user who signed in before finds it.
+    fn start(cx: &'a mut TestAppContext) -> Self {
+        // The network has its own threads.
+        cx.executor().allow_parking();
+        let mock = Mock::start(Options::default()).unwrap();
+        // The port is this test's alone.
+        let port = mock.url().rsplit(':').next().unwrap().trim_matches('/').to_owned();
+        let root = std::env::temp_dir().join(format!("rushes-walk-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let wait = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let url = Url::parse(&mock.url()).unwrap();
+        let client = Client::new(url.clone(), None, None, || {}).unwrap();
+        wait.block_on(client.sign_in(mock_silo::USERNAME, mock_silo::PASSWORD)).unwrap();
+        let proof = Proof { id: PROFILE.into(), token: None };
+        let client = client.acting_as(Some(proof.clone()));
+        let session = Session { tokens: client.tokens().unwrap(), profile: Some(proof) };
+        std::fs::write(root.join("session.json"), serde_json::to_vec(&session).unwrap()).unwrap();
+        let who = Who { id: PROFILE.into(), name: "Camille".into() };
+        let account = Account { server: Some(url.into()), profile: Some(who) };
+        std::fs::write(root.join("data/account.json"), serde_json::to_vec(&account).unwrap()).unwrap();
+        let (tell, news) = flume::unbounded();
+        let backend = Backend::open_within(&root, tell).unwrap();
+        cx.update(|cx| ui::art::init(Arc::new(|_: &Art| Err(artwork::Error::Missing)), cx));
+        let settings = Settings { reduced: true, ..Default::default() };
+        let (screen, cx) = cx
+            .add_window_view(|window, cx| Screen::new(Library::default(), Some((backend, news)), settings, window, cx));
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        let mut walk = Self { screen, cx, mock, client, wait, root };
+        walk.until("the library is read", |s| s.whole && s.home.collections.len() > 6 && !s.home.requests.is_empty());
+        walk
+    }
+
+    fn get<T>(&mut self, read: impl FnOnce(&Screen) -> T) -> T {
+        self.screen.read_with(self.cx, |screen, _| read(screen))
+    }
+
+    /// Lets a little time pass, for the app and for the server.
+    fn pass(&mut self) {
+        self.cx.executor().advance_clock(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(4));
+        self.cx.update(|window, _| window.refresh());
+        self.cx.run_until_parked();
+    }
+
+    #[track_caller]
+    fn until(&mut self, what: &str, done: impl Fn(&Screen) -> bool) {
+        let started = Instant::now();
+        while !self.get(&done) {
+            assert!(started.elapsed() < Duration::from_secs(20), "never: {what}");
+            self.pass();
+        }
+        // What was just decided is drawn.
+        self.pass();
+        self.pass();
+    }
+
+    #[track_caller]
+    fn click(&mut self, selector: &str) {
+        let started = Instant::now();
+        let name: &'static str = selector.to_owned().leak();
+        let bounds = loop {
+            if let Some(bounds) = self.cx.debug_bounds(name) {
+                break bounds;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "`{selector}` is not on screen");
+            self.pass();
+        };
+        self.click_at(bounds.center());
+    }
+
+    fn click_at(&mut self, at: Point<Pixels>) {
+        // The window gets what the platform says, before the size of the interface.
+        let zoom = self.get(|s| s.settings.zoom());
+        let at = at.map(|side| side * zoom);
+        self.cx.simulate_mouse_move(at, None, Modifiers::none());
+        self.cx.simulate_click(at, Modifiers::none());
+        self.pass();
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.pass();
+    }
+
+    /// Clicks on the poster of a title.
+    fn click_poster(&mut self, title: usize) {
+        let b = self.get(|s| {
+            let motion = &s.motion;
+            motion.poster_box(&motion.posters[&title])
+        });
+        self.click_at(gpui::point(px(b.x + b.w / 2.), px(b.y + b.h / 2.)));
+    }
+
+    #[track_caller]
+    fn at(&mut self, view: View, open: bool, page: Page) {
+        assert_eq!(self.get(|s| (s.state.view, s.state.open, s.state.page)), (view, open, page));
+    }
+
+    /// Clicks on each choice, the current one last. `read` has to give another answer each time.
+    #[track_caller]
+    fn choices<T: PartialEq + std::fmt::Debug>(&mut self, id: &str, count: usize, read: fn(&Settings) -> T) {
+        let first = self.get(|s| read(&s.settings));
+        let mut seen = Vec::new();
+        for k in 0..count {
+            self.click(&format!("{id}-{k}"));
+            let now = self.get(|s| read(&s.settings));
+            assert!(!seen.contains(&now), "`{id}` {k} does nothing: {now:?}");
+            seen.push(now);
+        }
+        assert!(seen.contains(&first));
+    }
+
+    #[track_caller]
+    fn toggles(&mut self, name: &str, read: fn(&Settings) -> bool) {
+        let before = self.get(|s| read(&s.settings));
+        for expected in [!before, before] {
+            self.click(name);
+            assert_eq!(self.get(|s| read(&s.settings)), expected, "`{name}`");
+        }
+    }
+
+    fn known(&self, key: &str) -> serde_json::Value {
+        self.wait.block_on(self.client.settings(&[key])).unwrap().remove(0).value
+    }
+}
+
+#[gpui::test]
+fn the_rail_opens_every_page(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    for tab in 2..8 {
+        w.click(&format!("rail-{tab}"));
+        w.at(View::Home, true, Page::from_tab(tab));
+    }
+    w.click("rail-1");
+    w.at(View::Home, false, Page::Home);
+    w.click("rail-1");
+    w.at(View::Home, true, Page::Home);
+    w.click("rail-0");
+    w.at(View::Find, true, Page::Home);
+    w.keys("escape");
+    w.at(View::Home, true, Page::Home);
+}
+
+#[gpui::test]
+fn the_home_page_leads_to_its_titles(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.click("rail-1");
+    w.click("rail-1");
+    if !w.get(|s| s.state.open) {
+        w.click("rail-1");
+    }
+    let title = w.get(|s| s.home.resume[0]);
+    w.click(&format!("resume-{title}"));
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, title));
+    w.click("back");
+    w.at(View::Home, true, Page::Home);
+    let recent = w.get(|s| s.home.recent[0]);
+    w.click_poster(recent);
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, recent));
+    w.keys("escape");
+    w.screen.update(w.cx, |s, cx| s.scroll_by(5000., cx));
+    w.pass();
+    let short = w.get(|s| s.home.short[1]);
+    w.click(&format!("short-{short}"));
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, short));
+    w.keys("escape");
+    w.click("collection-card-2");
+    w.at(View::Home, true, Page::Collections);
+    assert_eq!(w.get(|s| s.state.collection), 2);
+}
+
+#[gpui::test]
+fn every_collection_shows_its_titles(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.click("rail-4");
+    let count = w.get(|s| s.home.collections.len());
+    for k in (0..count).rev() {
+        // The arrows bring the names that are further down.
+        w.screen.update(w.cx, |s, cx| {
+            s.state.aside = layout::names_follow(s.state.aside, k, count, s.motion.frame);
+            s.changed(cx);
+        });
+        w.pass();
+        w.click(&format!("collection-{k}"));
+        assert_eq!(w.get(|s| s.state.collection), k);
+        assert!(w.get(|s| s.state.list == s.home.collections[k].titles && !s.state.list.is_empty()));
+    }
+    w.keys("down");
+    assert_eq!(w.get(|s| s.state.collection), 1);
+    w.keys("right enter");
+    let list = w.get(|s| s.home.collections[1].titles.clone());
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, list[0]));
+    w.keys("escape");
+    w.at(View::Home, true, Page::Collections);
+    assert_eq!(w.get(|s| s.state.collection), 1);
+    let last = *list.last().unwrap();
+    if w.get(|s| s.motion.posters.contains_key(&last)) {
+        w.click_poster(last);
+        assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, last));
+    }
+}
+
+#[gpui::test]
+fn seasons_are_chosen_and_asked_for(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    let sent = |w: &Walk| w.mock.log().iter().filter(|l| l.method == "POST" && l.path.ends_with("/requests")).count();
+    w.click("rail-5");
+    w.until("the suggestions are there", |s| s.asks.count() > 3);
+    // The first one is a series of the library that lacks its last season.
+    w.click("ask-0");
+    w.click("season-2");
+    w.click("send-request");
+    assert_eq!(sent(&w), 0, "nothing is chosen");
+    w.click("season-2");
+    w.click("season-0");
+    w.click("send-request");
+    w.until("the request is on its way", |s| s.home.requests.iter().any(|r| r.name.ends_with("saison 3")));
+    assert_eq!(sent(&w), 1);
+    // Asked for once.
+    w.click("ask-0");
+    w.click("leave-request");
+    w.keys("s e n t i n e l l e");
+    w.until("the search answers", |s| s.asks.count() == 1);
+    w.click("ask-0");
+    w.until("the film is described", |s| s.asks.described());
+    w.click("send-request");
+    w.until("the film is on its way", |s| s.home.requests.iter().any(|r| r.name == "Sentinelle du marais"));
+    assert_eq!(sent(&w), 2);
+    w.keys("escape");
+    w.at(View::Home, true, Page::Requests);
+    w.keys("escape");
+    w.at(View::Home, false, Page::Home);
+}
+
+#[gpui::test]
+fn the_search_goes_everywhere(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.keys("ctrl-k");
+    w.at(View::Find, false, Page::Home);
+    w.keys("p e t i t e");
+    let title = w.get(|s| s.library.titles.iter().position(|t| t.title == "Petite Ourse").unwrap());
+    w.until("the picture follows", |s| s.state.current == title);
+    w.keys("enter");
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, title));
+    w.keys("escape");
+    w.at(View::Home, false, Page::Home);
+    // By typing, from anywhere.
+    w.keys("d e m a n d e s enter");
+    w.at(View::Home, true, Page::Requests);
+    w.keys("escape");
+    let light = w.get(|s| s.settings.light);
+    w.keys("c l a i r");
+    w.click("hit-0");
+    assert_eq!(w.get(|s| s.settings.light), !light);
+    w.keys("z z q q enter");
+    w.at(View::Home, true, Page::Requests);
+    w.until("the search is about it", |s| s.asks.count() == 0);
+    w.keys("escape escape");
+    w.at(View::Home, false, Page::Home);
+    w.keys("c h a n g e r enter");
+    assert_eq!(w.get(|s| s.state.view), View::Hello);
+}
+
+#[gpui::test]
+fn every_setting_does_something(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.click("rail-7");
+    w.click("section-0");
+    w.toggles("Reprendre là où je me suis arrêté", |s| s.resume);
+    w.toggles("Passer les génériques de début", |s| s.skip_intros);
+    w.choices("next", 3, |s| s.next);
+    w.toggles("Animer l’image sur l’accueil", |s| s.animate);
+    w.click("section-1");
+    w.choices("bars", 2, |s| s.fill);
+    w.click("section-2");
+    w.toggles("Envoyer le son tel quel à l’ampli", |s| s.passthrough);
+    w.toggles("Mode nuit", |s| s.night);
+    w.choices("language", 2, |s| s.audio.clone());
+    w.until("the server knows the language", |s| s.settings_page.settled());
+    assert_eq!(w.known(AUDIO_LANGUAGE), "fr");
+    w.click("section-3");
+    w.choices("sub-size", 3, |s| s.subtitle_size);
+    w.choices("sub-back", 2, |s| s.subtitle_box);
+    w.choices("sub-color", 2, |s| s.subtitle_yellow);
+    w.choices("show", 3, |s| s.subtitles);
+    w.until("the server knows the subtitles", |s| s.settings_page.settled());
+    assert_eq!(w.known(SUBTITLE_MODE), Show::ALL[2].mode());
+    w.click("section-5");
+    w.choices("theme", 2, |s| s.light);
+    // Last on the reduced ones, without which this test would wait for springs.
+    w.choices("motion", 2, |s| s.reduced);
+    w.choices("zoom", 3, |s| s.size);
+    let wide = w.get(|s| s.motion.frame.w);
+    assert!((wide - 1440. / 1.15).abs() < 1., "{wide}");
+    w.click("section-6");
+    // Written, and read again as they are.
+    let file = w.get(|s| s.backend.as_ref().unwrap().settings_file());
+    w.until("the settings are written", move |s| {
+        serde_json::to_value(Settings::load(&file)).unwrap() == serde_json::to_value(&s.settings).unwrap()
+    });
+}
+
+#[gpui::test]
+fn the_account_can_be_left(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.click("rail-7");
+    w.click("section-4");
+    w.click("change-profile");
+    assert_eq!(w.get(|s| s.state.view), View::Hello);
+    w.keys("escape");
+    w.at(View::Home, false, Page::Home);
+    w.click("rail-7");
+    w.click("section-4");
+    w.click("sign-out");
+    w.until("the account is forgotten", |s| s.backend.as_ref().unwrap().account.is_none());
+    assert!(!w.root.join("session.json").exists());
+    assert!(w.wait.block_on(w.client.profiles()).is_err(), "the session still works");
+}

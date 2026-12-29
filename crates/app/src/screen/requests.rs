@@ -109,6 +109,13 @@ fn reason(state: &RequestMediaState) -> &'static str {
     }
 }
 
+#[cfg(test)]
+impl Page {
+    pub fn described(&self) -> bool {
+        self.detail.is_some()
+    }
+}
+
 /// Sends a request. One title has one request at a time: a refusal for that reason may be about this very one, whose
 /// answer was lost.
 pub(super) async fn send(client: &Client, db: &Db, wanted: &MediaRequestCreate) -> silo::Result<()> {
@@ -439,6 +446,7 @@ impl Screen {
         let missing = image.is_none();
         div()
             .id(id("ask"))
+            .debug_selector(|| format!("ask-{k}"))
             .role(gpui::accesskit::Role::Button)
             .aria_label(one.title.clone())
             .absolute()
@@ -591,6 +599,7 @@ impl Screen {
         );
         div()
             .id(("season", i))
+            .debug_selector(|| format!("season-{i}"))
             .role(gpui::accesskit::Role::CheckBox)
             .aria_label(name.clone())
             .flex()

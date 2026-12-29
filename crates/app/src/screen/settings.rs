@@ -50,6 +50,13 @@ impl Default for Page {
     }
 }
 
+#[cfg(test)]
+impl Page {
+    pub fn settled(&self) -> bool {
+        self.sending == 0
+    }
+}
+
 struct Line {
     name: SharedString,
     note: Option<SharedString>,
@@ -193,6 +200,7 @@ impl Screen {
             .children(SECTIONS.iter().enumerate().map(|(i, &(fr, en))| {
                 div()
                     .id(("section", i))
+                    .debug_selector(|| format!("section-{i}"))
                     .role(gpui::accesskit::Role::Tab)
                     .aria_label(tr(fr, en).to_owned())
                     .tab_index(0)

@@ -11,6 +11,8 @@ mod posters;
 mod preview;
 mod requests;
 mod settings;
+#[cfg(test)]
+mod tests;
 mod title;
 
 use std::time::{Duration, Instant};

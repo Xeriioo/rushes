@@ -117,6 +117,11 @@ pub struct Backend {
 const GOODBYE: Duration = Duration::from_secs(1);
 
 impl Paths {
+    /// Everything in one directory, the session too: for development and tests.
+    fn within(root: &Path) -> Self {
+        Self { data: root.join("data"), cache: root.join("cache"), session: Some(root.join("session.json")) }
+    }
+
     fn find() -> Self {
         let xdg = |name: &str, default: &str| {
             let home = || std::env::home_dir().unwrap_or_default().join(default);
@@ -124,9 +129,7 @@ impl Paths {
         };
         let mock = || std::env::var_os("RUSHES_MOCK").map(|_| std::env::temp_dir().join("rushes-mock"));
         match std::env::var_os("RUSHES_DATA").map(PathBuf::from).or_else(mock) {
-            Some(root) => {
-                Self { data: root.join("data"), cache: root.join("cache"), session: Some(root.join("session.json")) }
-            }
+            Some(root) => Self::within(&root),
             None => Self {
                 data: xdg("XDG_DATA_HOME", ".local/share"),
                 cache: xdg("XDG_CACHE_HOME", ".cache"),
@@ -149,8 +152,16 @@ impl Paths {
 impl Backend {
     /// Reads who the user is, and starts reading what they have.
     pub fn open(news: flume::Sender<Told>) -> std::io::Result<Self> {
+        Self::open_with(Paths::find(), news)
+    }
+
+    #[cfg(test)]
+    pub fn open_within(root: &Path, news: flume::Sender<Told>) -> std::io::Result<Self> {
+        Self::open_with(Paths::within(root), news)
+    }
+
+    fn open_with(paths: Paths, news: flume::Sender<Told>) -> std::io::Result<Self> {
         let news = Teller { news, library: 0 };
-        let paths = Paths::find();
         std::fs::create_dir_all(&paths.data)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

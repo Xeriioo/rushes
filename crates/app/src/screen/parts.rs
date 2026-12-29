@@ -292,6 +292,7 @@ impl Screen {
                 let color = if i == here { t.fg } else { t.muted };
                 div()
                     .id(("rail", i))
+                    .debug_selector(|| format!("rail-{i}"))
                     .role(gpui::accesskit::Role::Button)
                     .aria_label(tr(fr, en).to_owned())
                     .group("rail")

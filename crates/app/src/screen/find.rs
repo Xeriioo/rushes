@@ -305,6 +305,7 @@ impl Screen {
             };
             let line = div()
                 .id(("hit", k))
+                .debug_selector(|| format!("hit-{k}"))
                 .role(gpui::accesskit::Role::ListBoxOption)
                 .aria_label(hit.name.clone())
                 .relative()

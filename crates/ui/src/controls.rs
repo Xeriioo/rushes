@@ -130,8 +130,10 @@ impl RenderOnce for Button {
         let height = if self.small { 34. } else { 44. };
         let name = self.name.clone().or(self.label.clone()).unwrap_or_default();
         let labelled = self.label.is_some();
+        let selector = self.id.to_string();
         div()
             .id(self.id)
+            .debug_selector(|| selector)
             .role(gpui::accesskit::Role::Button)
             .aria_label(name)
             .tab_index(0)
@@ -242,6 +244,7 @@ impl RenderOnce for Segments {
                 let color = if i == selected { t.fg } else { t.muted };
                 div()
                     .id(("segment", i))
+                    .debug_selector(|| format!("{}-{i}", self.id))
                     .role(gpui::accesskit::Role::RadioButton)
                     .aria_label(label.clone())
                     .tab_index(0)
@@ -295,7 +298,8 @@ impl RenderOnce for Toggle {
         let shade = at.clamp(0., 1.);
         let (on, on_change) = (self.on, self.on_change);
         div()
-            .id(self.id)
+            .id(self.id.clone())
+            .debug_selector(|| self.id.to_string())
             .role(gpui::accesskit::Role::Switch)
             .aria_label(self.name)
             .tab_index(0)
