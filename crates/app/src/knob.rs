@@ -92,7 +92,8 @@ pub enum Edge {
 const EDGES: [Edge; 4] = [Edge::Outline, Edge::Shadow, Edge::Box, Edge::Nothing];
 
 /// Ways of bringing a wide range of light back to the screen, as mpv names them.
-pub const TONES: [&str; 4] = ["auto", "bt.2390", "hable", "clip"];
+/// Only those that can be told apart: `bt.2390` gives what `auto` does.
+pub const TONES: [&str; 3] = ["auto", "hable", "clip"];
 pub const DEINTERLACE: [&str; 3] = ["auto", "yes", "no"];
 
 /// Around the middle, in steps of 5.
@@ -237,7 +238,7 @@ impl Knob {
                 n if n > 0 => format!("+{n}"),
                 n => format!("−{}", -n),
             },
-            Self::Tone => word(&["Auto", tr("Douce", "Soft"), tr("Contrastée", "Punchy"), tr("Brute", "Raw")]),
+            Self::Tone => word(&["Auto", tr("Douce", "Soft"), tr("Vive", "Vivid")]),
             Self::Deinterlace => word(&["Auto", tr("Toujours", "Always"), tr("Jamais", "Never")]),
         }
     }
