@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::routing::{delete, get, post};
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +26,42 @@ pub(super) fn routes() -> Routes {
         .route("/progress/{id}/position", delete(clear_position))
         .route("/sync/progress", post(sync))
         .route("/calendar", get(calendar))
+        .route("/history", get(history))
+}
+
+/// What the profile watched, last first. An episode is shown as its series, each title only at its newest play, and
+/// the pages are cut over the plays before the others are dropped: a page can be short, or empty.
+async fn history(State(app): Shared, viewer: Viewer, params: Params) -> Result<Json<Value>, Problem> {
+    let sizes = Sizes::from_params(&params)?;
+    let data = app.store().profile(&viewer.profile).clone();
+    let mut plays: Vec<_> = data.history.iter().enumerate().collect();
+    // Within a second, the play that went to the end comes first.
+    plays.sort_by_key(|(place, p)| std::cmp::Reverse((p.at.as_second(), p.completed, p.at, *place)));
+    let mut seen = std::collections::HashSet::new();
+    let mut shown = Vec::new();
+    for (_, play) in plays {
+        let title = app.catalog.find(&play.item).map(Node::title).filter(|t| visible(t, viewer.child));
+        shown.push((title.filter(|t| seen.insert(t.id.clone())), play));
+    }
+    let filter = params.filter_key(&format!("history:{}", viewer.profile));
+    let window = paginate(shown, &params, &LIMITS, &filter)?;
+    let page = window.info();
+    let items: Vec<Value> = window
+        .items
+        .into_iter()
+        .filter_map(|(title, play)| {
+            let mut card = card::item(&app, &data, Node::Title(title?), sizes);
+            card["watch"] = json!({
+                "media_item_id": play.item,
+                "watched_at": stamp(play.at),
+                "duration_seconds": play.duration,
+                "completed": play.completed,
+                "source": play.source,
+            });
+            Some(card)
+        })
+        .collect();
+    Ok(Json(json!({ "items": items, "page": page })))
 }
 
 pub(super) struct Section<'a> {
@@ -266,8 +303,11 @@ async fn calendar(State(app): Shared, viewer: Viewer, params: Params) -> Result<
     if end < start || end > last {
         return Err(Problem::validation("query.end", "out_of_range", "end is at most 30 days after start."));
     }
+    // The days are those of the viewer, and of UTC when they do not say where they are.
+    let zone = TimeZone::get(params.get("timezone").unwrap_or("UTC"))
+        .map_err(|_| Problem::validation("query.timezone", "invalid", "timezone must be an IANA name."))?;
     let data = app.store().profile(&viewer.profile).clone();
-    let today = Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let today = Timestamp::now().to_zoned(zone.clone()).date();
     let shifted = |days: i64| today.saturating_add(Span::new().days(days));
     let filter = params.get("filter").unwrap_or("all");
     let mut events: Vec<(Date, Value)> = Vec::new();
@@ -278,7 +318,13 @@ async fn calendar(State(app): Shared, viewer: Viewer, params: Params) -> Result<
         {
             continue;
         }
-        let mut event = |date: Date, node: Node<'_>, extra: Value| {
+        let mut event = |aired: Date, node: Node<'_>, mut extra: Value| {
+            let mut date = aired;
+            // An evening in New York is the night after in Paris.
+            if let Some(at) = extra["air_timezone"].as_str().and_then(|from| aired.at(21, 0, 0, 0).in_tz(from).ok()) {
+                date = at.with_time_zone(zone.clone()).date();
+                extra["air_at"] = json!(stamp(at.timestamp()));
+            }
             if date < start || date > end {
                 return;
             }
@@ -287,7 +333,7 @@ async fn calendar(State(app): Shared, viewer: Viewer, params: Params) -> Result<
                 "content_id": node.id(),
                 "type": node.kind(),
                 "title": title.title,
-                "air_date": date.to_string(),
+                "air_date": aired.to_string(),
                 "local_air_date": date.to_string(),
                 "badges": [],
                 "watched": watched,
@@ -303,6 +349,7 @@ async fn calendar(State(app): Shared, viewer: Viewer, params: Params) -> Result<
             // One episode a week, on a weekday of its own.
             let offset = (art::hash(&title.id) % 7) as i64;
             if let Some(season) = title.server_seasons().last() {
+                let american = title.id == "station-halley";
                 for (week, number) in (-2_i64..).zip(1..=season.episodes.len() as u32) {
                     event(
                         shifted(week * 7 + offset),
@@ -312,7 +359,8 @@ async fn calendar(State(app): Shared, viewer: Viewer, params: Params) -> Result<
                             "season_number": season.number,
                             "episode_number": number,
                             "episode_title": season.episodes[number as usize - 1],
-                            "air_time": "20:45",
+                            "air_time": if american { "21:00" } else { "20:45" },
+                            "air_timezone": american.then_some("America/New_York"),
                         }),
                     );
                 }

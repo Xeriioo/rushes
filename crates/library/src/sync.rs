@@ -132,7 +132,7 @@ pub async fn requests(client: &Client, db: &Db) -> Result<()> {
 pub async fn calendar(client: &Client, db: &Db) -> Result<()> {
     let today = jiff::Zoned::now().date();
     let end = today.saturating_add(jiff::Span::new().days(AHEAD_DAYS));
-    let events: Vec<CalendarEvent> = client.calendar(&today.to_string(), &end.to_string()).await?;
+    let events: Vec<CalendarEvent> = client.calendar(&today.to_string(), &end.to_string(), None).await?;
     db.set_note(CALENDAR, &events)?;
     Ok(())
 }

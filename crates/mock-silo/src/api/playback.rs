@@ -700,6 +700,7 @@ async fn stop(
             store.profile(&viewer.profile).record(&content_id, started_at, duration, jiff::Timestamp::now());
         }
         if reported || kept_start {
+            store.profile(&viewer.profile).watched(&content_id, "playback");
             app.user_changed(&viewer.profile, &content_id, "progress", json!({ "playback_stopped": true }));
         }
     }

@@ -840,5 +840,6 @@ async fn everything_else_the_app_reads_is_readable() {
     // Requests are off until an administrator sets them up: a refusal of its own, not an empty list.
     let requests = client.my_requests().await.unwrap_err();
     assert_eq!(requests.kind(), "capability_disabled", "{requests}");
-    client.calendar("2026-01-01", "2026-01-28").await.unwrap();
+    client.calendar("2026-01-01", "2026-01-28", Some("Europe/Paris")).await.unwrap();
+    client.history(None).await.unwrap();
 }
