@@ -45,9 +45,16 @@ impl Client {
         Ok(self.get::<List<CatalogItem>>("/catalog", &query).await?.items)
     }
 
-    /// The images for seeking. None when the server has not made any.
+    /// The images for seeking in a film or an episode. None when the server has not made any. It keeps them by file
+    /// and refuses to be asked by title only: these are of the first version that has some.
     pub async fn trickplay(&self, id: &str) -> Result<Option<WatchTrickplay>> {
-        match self.get(&format!("/watch/{id}/trickplay"), &[]).await {
+        let versions = match self.watch(id).await {
+            Ok(watch) => watch.versions,
+            Err(Error::Refused { status: 404, .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(version) = versions.into_iter().find(|v| v.trickplay_available) else { return Ok(None) };
+        match self.get(&format!("/watch/{id}/trickplay"), &[("file_id", &version.file_id)]).await {
             Ok(tiles) => Ok(Some(tiles)),
             Err(Error::Refused { status: 404, .. }) => Ok(None),
             Err(error) => Err(error),
