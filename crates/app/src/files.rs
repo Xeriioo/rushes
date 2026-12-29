@@ -299,7 +299,7 @@ impl Files {
                 Err(error) => log::warn!("{error}"),
             }
         }
-        let Some(opened) = opened else { return };
+        let Some(opened) = opened else { return self.tell(News::Unopened) };
         self.publish();
         self.tell(News::Opened(opened));
         self.identify();

@@ -60,6 +60,8 @@ pub enum News {
     /// The video files of this PC.
     Files(Vec<pc::Video>),
     Scanning(bool),
+    /// None of the files opened from elsewhere can be read.
+    Unopened,
     /// A file that was opened from elsewhere is in the library now.
     Opened(PathBuf),
 }
@@ -434,10 +436,18 @@ impl Backend {
         self.open_database();
     }
 
+    /// The files of this PC for the time of a film: nobody chose yet, and nothing is written down.
+    pub fn pass_through(&mut self) {
+        self.account = Some(Account::default());
+        self.open_database();
+    }
+
     /// Only the files of this PC from now on.
     pub fn leave_server(&mut self) {
         self.stop();
         self.set_client(None);
+        // It may only have been for a film until now.
+        self.account = None;
         self.enter(Account::default(), None);
     }
 

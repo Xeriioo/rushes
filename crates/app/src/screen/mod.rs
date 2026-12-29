@@ -350,6 +350,12 @@ impl Screen {
                 cx.notify();
             }
             News::Opened(file) => self.play_file(&file, window, cx),
+            News::Unopened => {
+                if let Some(step) = self.hello.ended.filter(|_| self.playing.is_none()) {
+                    self.greet(step, window, cx);
+                }
+                self.complain(tr("Cette vidéo ne se lit pas.", "This video cannot be read."), cx);
+            }
             News::Unreadable => self.complain(
                 tr("La bibliothèque de ce PC ne s’ouvre pas.", "The library on this PC cannot be opened."),
                 cx,

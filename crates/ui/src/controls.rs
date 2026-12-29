@@ -49,6 +49,7 @@ pub struct Button {
     wide: bool,
     on: bool,
     disabled: bool,
+    shy: Option<SharedString>,
     tip: Option<Tip>,
     on_click: Option<OnClick>,
 }
@@ -65,6 +66,7 @@ impl Button {
             wide: false,
             on: false,
             disabled: false,
+            shy: None,
             tip: None,
             on_click: None,
         }
@@ -94,6 +96,12 @@ impl Button {
 
     pub fn small(mut self) -> Self {
         self.small = true;
+        self
+    }
+
+    /// Only shows while the pointer is on its group, or while it has the keyboard.
+    pub fn shy(mut self, group: impl Into<SharedString>) -> Self {
+        self.shy = Some(group.into());
         self
     }
 
@@ -166,11 +174,12 @@ impl RenderOnce for Button {
             .whitespace_nowrap()
             // The ring takes its place from the margins: the button keeps its width.
             .focus_visible(|s| {
-                let s = s.border_2().border_color(t.muted);
+                let s = s.border_2().border_color(t.muted).opacity(1.);
                 if labelled { s.px(px(if self.small { 11. } else { 16. })) } else { s }
             })
             .children(self.icon.map(|name| icon(name, 18., fg)))
             .children(self.label)
+            .when_some(self.shy, |d, group| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
             .when(self.disabled, |d| d.opacity(0.4))
             .when(!self.disabled, |d| {
                 d.cursor(CursorStyle::PointingHand).hover(|s| s.bg(hover)).active(|s| s.bg(hover).opacity(0.85))

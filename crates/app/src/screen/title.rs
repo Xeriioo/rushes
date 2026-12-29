@@ -599,6 +599,9 @@ impl Screen {
                     .relative()
                     .w(px(layout::MEMBER_W))
                     .h(px(FACE_H))
+                    .rounded(px(12.))
+                    .tab_index(0)
+                    .focus_visible(|s| s.bg(t.raised))
                     .cursor_pointer()
                     .child(face(member, 0., 0., 1., window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -640,6 +643,11 @@ impl Screen {
                     .items_baseline()
                     .gap(px(10.))
                     .cursor_pointer()
+                    .tab_index(0)
+                    .role(gpui::accesskit::Role::Button)
+                    .aria_label(c.name.clone())
+                    .rounded(px(8.))
+                    .focus_visible(|s| s.bg(t.raised))
                     .group("within")
                     .child(
                         div()

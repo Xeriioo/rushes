@@ -493,6 +493,12 @@ fn the_account_can_be_left(cx: &mut TestAppContext) {
     assert!(w.get(|s| s.left.is_none()), "the next viewer would start where this one stopped");
     assert!(!w.root.join("session.json").exists());
     assert!(w.wait.block_on(w.client.profiles()).is_err(), "the session still works");
+    // A video opened from elsewhere does not wait for a server, and does not choose to do without.
+    let nowhere = w.root.join("nowhere.mkv");
+    w.screen.update_in(w.cx, |s, window, cx| s.open_paths(&[nowhere], window, cx));
+    w.at(View::Home, false, Page::Home);
+    w.until("the question comes back", |s| s.state.view == View::Hello);
+    assert!(!w.root.join("data/account.json").exists() && !w.root.join("account.json").exists());
 }
 
 #[gpui::test]

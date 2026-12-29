@@ -453,7 +453,7 @@ impl Screen {
         (self.calendar, self.history) = Default::default();
     }
 
-    fn arrive(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn arrive(&mut self, cx: &mut Context<Self>) {
         self.change_viewer();
         (self.hello.ended, self.offline) = (None, false);
         self.state.view = View::Home;
