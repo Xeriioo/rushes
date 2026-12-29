@@ -3,14 +3,15 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, Window, div, px};
 use library::Art;
-use ui::art;
 use ui::theme::{Type, theme};
+use ui::{Button, Look, art};
 
 use super::Screen;
-use super::shelves::{Line, Size};
+use super::shelves::{All, Line, Size};
 use crate::data::{Home, Request, Soon};
 use crate::i18n::{count, tr};
 use crate::layout::{Frame, LEFT};
+use crate::state::Page;
 
 /// Top of each section, in the page. An empty one is not shown and takes no room.
 #[derive(Default)]
@@ -76,7 +77,8 @@ impl Screen {
         let mut out = Vec::new();
         if let Some(y) = s.resume {
             let name = tr("Reprendre", "Continue").to_owned();
-            let line = Line { id: "resume", name, titles: &self.home.resume, size: Size::Scene(WIDE.1), all: None };
+            let (titles, size) = (&self.home.resume, Size::Scene(WIDE.1));
+            let line = Line { id: "resume", name, titles, size, all: Some(All::History) };
             out.push(block(0., y - 6., self.line(line, window, cx)));
         }
         if let Some(y) = s.recent {
@@ -96,7 +98,14 @@ impl Screen {
                 out.push(block(0., y + 32., div().w(px(half)).children(rows).into_any_element()));
             }
             if !self.home.soon.is_empty() {
-                out.push(block(right, y, heading(tr("Bientôt", "Coming soon"))));
+                let all = Button::new("soon-all", Look::Bare)
+                    .small()
+                    .label(tr("Tout voir", "See all"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_dated(Page::Calendar, window, cx)));
+                let name = heading(tr("Bientôt", "Coming soon"));
+                // The button is taller than the name: its middle is the one of the name.
+                let head = div().h(px(25.)).flex().items_center().gap(px(4.)).child(name).child(all);
+                out.push(block(right, y, head.into_any_element()));
                 let last = self.home.soon.len().min(LISTED) - 1;
                 let rows = self.home.soon.iter().take(LISTED).enumerate();
                 let rows = rows

@@ -1,11 +1,14 @@
 //! The window: turns what the user does into changes of the state, and draws what the springs say.
 
 mod browse;
+mod calendar;
 mod collections;
 mod controls;
+mod days;
 mod film;
 mod find;
 mod hello;
+mod history;
 mod home;
 mod knobs;
 mod local;
@@ -94,6 +97,8 @@ pub struct Screen {
     /// How far each line of pictures was scrolled.
     lines: HashMap<&'static str, f32>,
     browse: browse::Browse,
+    calendar: calendar::Calendar,
+    history: history::History,
     focus: FocusHandle,
     drag: Option<Drag>,
     /// Before the backend: it is told where the film was left.
@@ -255,6 +260,8 @@ impl Screen {
             keeps: false,
             lines: HashMap::new(),
             browse: browse::Browse::default(),
+            calendar: calendar::Calendar::default(),
+            history: history::History::default(),
             focus,
             drag: None,
             playing: None,
@@ -373,6 +380,8 @@ impl Screen {
         self.motion.renumber(to);
         self.picture.renumber(to);
         self.find_again(cx);
+        self.refresh_weeks();
+        self.refresh_history(cx);
         if matches!(self.state.view, View::Title | View::Play | View::End) && !self.page.sheet.id.is_empty() {
             self.read_again(cx);
         }
@@ -396,6 +405,7 @@ impl Screen {
         self.state.refresh(&self.library, &self.home.recent);
         self.refresh_groups();
         self.refresh_cards();
+        self.arrange_days();
         self.motion.aim(&self.state, frame, self.aspect());
         let page = self.state.open.then_some(self.state.page);
         if page != self.last_page {
@@ -409,6 +419,7 @@ impl Screen {
             None => self.picture.show(usize::MAX, Some(Art::Welcome), 0.),
         }
         self.aim_preview(cx);
+        self.follow_history(cx);
         cx.notify();
     }
 
@@ -469,6 +480,7 @@ impl Screen {
             self.title_in = Entrance::now();
         }
         self.state.open_title(title);
+        self.page.aim = None;
         self.read_sheet(cx);
         window.focus(&self.focus, cx);
         self.changed(cx);
@@ -476,7 +488,11 @@ impl Screen {
 
     fn back_up(&mut self, cx: &mut Context<Self>) {
         let before = self.state.current;
+        let dated = self.state.view == View::Home && self.state.page.is_dated();
         self.state.back();
+        if dated {
+            self.motion.sy.jump(self.state.sy);
+        }
         match (self.state.view, self.state.page) {
             (View::Title, _) => self.read_sheet(cx),
             (View::Home, Page::Person) => self.read_person(cx),
@@ -516,6 +532,7 @@ impl Screen {
             Page::Home => (home::sections(&self.home, f).height - (f.h - 160.)).max(0.),
             Page::Settings => layout::drawer_max(Page::Settings, self.settings_height(), f),
             Page::ThisPc => layout::drawer_max(Page::ThisPc, self.local_height(), f),
+            Page::Calendar | Page::History => self.days(self.state.page).max(f),
         }
     }
 
@@ -946,7 +963,7 @@ impl Screen {
             }
             self.last_wheel = Instant::now();
             self.state.sy = (self.state.sy + dy).clamp(0., self.page_max());
-            self.state.hot = None;
+            (self.state.hot, self.state.at) = (None, None);
             self.changed(cx);
         } else if dx.abs() > dy.abs() {
             let max = layout::row_max(self.state.row.len(), self.motion.frame);
@@ -1032,7 +1049,9 @@ impl Screen {
                     return;
                 }
             }
-            (View::Home, "escape") if open && self.state.page == Page::Person => self.back_up(cx),
+            (View::Home, "escape") if open && (self.state.page == Page::Person || self.state.page.is_dated()) => {
+                self.back_up(cx);
+            }
             (View::Home, "escape") if open && self.state.page == Page::Requests && self.leave_request(window, cx) => {}
             (View::Home, "escape") if open && self.leave_wall(window, cx) => {}
             (View::Home, "escape") if open && self.local.matching.is_some() => self.leave_match(window, cx),
@@ -1059,6 +1078,11 @@ impl Screen {
             }
             (View::Home, "right" | "left" | "down" | "up" | "enter") if self.state.page == Page::Requests => {
                 self.requests_key(&stroke.key, window, cx);
+            }
+            (View::Home, "right" | "left" | "down" | "up" | "enter" | "pageup" | "pagedown")
+                if open && self.state.page.is_dated() =>
+            {
+                self.days_key(&stroke.key, window, cx);
             }
             (View::Home, "down") if !open => self.open(cx),
             (View::Home, "down") if self.state.page == Page::Settings => self.open_section(self.state.section + 1, cx),
@@ -1173,7 +1197,9 @@ impl Render for Screen {
         let still = self.title_in.done(600)
             && self.page_in.done(1300)
             && shown.iter().all(|e| e.done(1000))
-            && !self.browse.entering();
+            && !self.browse.entering()
+            && !self.calendar.days.entering()
+            && !self.history.days.entering();
         let entering = !reduced && !still;
         if moving || entering {
             window.request_animation_frame();

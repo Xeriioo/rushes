@@ -26,6 +26,10 @@ pub enum Page {
     ThisPc,
     Settings,
     Person,
+    /// What comes out.
+    Calendar,
+    /// What was watched.
+    History,
 }
 
 impl Page {
@@ -33,10 +37,15 @@ impl Page {
         matches!(self, Self::Films | Self::Series)
     }
 
+    /// Its pictures are arranged by day.
+    pub fn is_dated(self) -> bool {
+        matches!(self, Self::Calendar | Self::History)
+    }
+
     /// Position in the rail, where 0 is the search.
     pub fn tab(self) -> usize {
         match self {
-            Self::Home | Self::Person => 1,
+            Self::Home | Self::Person | Self::Calendar | Self::History => 1,
             Self::Films => 2,
             Self::Series => 3,
             Self::Collections => 4,
@@ -73,6 +82,7 @@ pub struct Place {
     pub ly: f32,
     pub only: Option<Only>,
     pub person: Option<String>,
+    pub at: Option<usize>,
 }
 
 /// What the cards of a title are.
@@ -121,6 +131,8 @@ pub struct State {
     pub idle: bool,
     /// Title under the pointer in an open page.
     pub hot: Option<usize>,
+    /// Number of the picture that stands out in a page by day.
+    pub at: Option<usize>,
     pub rail_open: bool,
     /// The way back, the last place on top.
     pub trail: Vec<Place>,
@@ -224,6 +236,7 @@ impl State {
             ly: self.ly,
             only: self.only.clone(),
             person: self.person.clone(),
+            at: self.at,
         }
     }
 
@@ -242,13 +255,18 @@ impl State {
 
     /// Opens the page of somebody, from a title.
     pub fn open_person(&mut self, person: String) {
-        self.trail.push(self.here());
+        self.open_over(Page::Person);
         self.person = Some(person);
+    }
+
+    /// Opens a page that is not in the rail, over where the user is.
+    pub fn open_over(&mut self, page: Page) {
+        self.trail.push(self.here());
         self.view = View::Home;
         self.open = true;
-        self.page = Page::Person;
+        self.page = page;
         self.sy = 0.;
-        (self.hot, self.hot_card) = (None, None);
+        (self.hot, self.hot_card, self.at) = (None, None, None);
     }
 
     /// Back to where this title or this person was opened from.
@@ -261,7 +279,7 @@ impl State {
         };
         (self.view, self.open, self.page, self.sy) = (place.view, place.open, place.page, place.sy);
         (self.season, self.tx, self.ly, self.person) = (place.season, place.tx, place.ly, place.person);
-        self.only = place.only;
+        (self.only, self.at) = (place.only, place.at);
         if self.view == View::Title || self.page == Page::Person {
             self.current = place.current;
         } else if !self.open {
@@ -339,6 +357,20 @@ mod tests {
         assert_eq!((s.view, s.open, s.page, s.sy), (View::Home, true, Page::Films, 500.));
         s.close_drawer();
         assert_eq!(s.current, 4, "the picture is the one of the row again");
+    }
+
+    #[test]
+    fn a_page_by_day_is_found_again_as_it_was() {
+        let mut s = home();
+        s.go(Page::Home);
+        s.sy = 300.;
+        s.open_over(Page::History);
+        (s.sy, s.at) = (900., Some(12));
+        s.open_title(9);
+        s.back();
+        assert_eq!((s.page, s.open, s.sy, s.at), (Page::History, true, 900., Some(12)));
+        s.back();
+        assert_eq!((s.page, s.open, s.sy), (Page::Home, true, 300.));
     }
 
     #[test]
