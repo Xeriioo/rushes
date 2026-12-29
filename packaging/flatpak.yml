@@ -50,6 +50,22 @@ modules:
         tag: v7.387.0
         commit: 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
 
+  # GBM, which the frames go through, comes with the DRM output of mpv, which wants these two.
+  - name: hwdata
+    buildsystem: autotools
+    sources:
+      - type: archive
+        archive-type: tar
+        url: https://api.github.com/repos/vcrhonek/hwdata/tarball/v0.414
+        sha256: 9e0f07fdc6c10582664eed4f924ad534b3ac7bdf172a70307b8a50b006e0bc74
+
+  - name: libdisplay-info
+    buildsystem: meson
+    sources:
+      - type: archive
+        url: https://gitlab.freedesktop.org/emersion/libdisplay-info/-/releases/0.4.0/downloads/libdisplay-info-0.4.0.tar.xz
+        sha256: 43b180baa143e2035654759d84e2b2f5ee77d5fe817c423838c7fe59c0d68459
+
   # Only the library, without the player nor what the app does not use.
   - name: mpv
     buildsystem: meson
@@ -60,6 +76,7 @@ modules:
       - -Dlua=disabled
       - -Djavascript=disabled
       - -Dx11=disabled
+      - -Ddrm=enabled
       - -Degl=enabled
       - -Dgbm=enabled
       - -Dvaapi=enabled
