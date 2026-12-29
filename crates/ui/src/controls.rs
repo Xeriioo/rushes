@@ -33,6 +33,8 @@ pub enum Look {
     Clear,
     /// A panel with a border, over the picture.
     Panel,
+    /// In a page, next to a heading: nothing but its text until the pointer comes.
+    Bare,
 }
 
 #[derive(IntoElement)]
@@ -119,6 +121,7 @@ impl Button {
             Look::Clear if self.on => (over::hover(), over::hover(), over::text()),
             Look::Clear => (clear, over::hover(), over::text()),
             Look::Panel => (t.panel, mix(t.panel, t.fg, 0.09), t.fg),
+            Look::Bare => (Rgba { a: 0., ..t.tile }, t.tile, t.muted),
         }
     }
 }

@@ -1,6 +1,8 @@
 //! A picture that moves: a poster, a scene. Painted where it is exactly, with its bar and its caption, all in one go, so
 //! that nothing in it shakes against the rest.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
@@ -72,6 +74,29 @@ impl Tile {
             },
         );
         div().absolute().inset_0().opacity(opacity).child(paint.size_full())
+    }
+
+    /// Takes the place its parent gives it instead of its own, grown around its centre. Captions do not grow.
+    /// `seen` learns where the picture is in the window.
+    pub fn draw_within(mut self, grown: f32, seen: Rc<Cell<[f32; 4]>>, theme: &Theme) -> impl IntoElement + use<> {
+        let blank = theme.tile;
+        let [_, _, w, h] = self.place;
+        let opacity = self.opacity;
+        let paint = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let (dx, dy) = (w * (grown - 1.) / 2., h * (grown - 1.) / 2.);
+                self.place = [x - dx, y - dy, w + 2. * dx, h + 2. * dy];
+                seen.set(self.place);
+                window.with_exact_paint(|window| self.paint(blank, window));
+                for caption in self.captions {
+                    let origin = point(px(x + caption.at.0), px(y + caption.at.1));
+                    line::paint(caption.text, caption.size, caption.width, caption.color, origin, window, cx);
+                }
+            },
+        );
+        paint.w(px(w)).h(px(h)).opacity(opacity)
     }
 
     fn paint(&self, blank: Rgba, window: &mut Window) {

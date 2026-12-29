@@ -14,8 +14,8 @@ macro_rules! icons {
 }
 
 icons!(
-    "back", "book", "cc", "check", "down", "film", "folder", "fwd", "gear", "grid", "heart", "home", "inbox", "info",
-    "left", "max", "mute", "pause", "play", "search", "stack", "tv", "vol",
+    "back", "book", "cc", "check", "down", "film", "fold", "folder", "fwd", "gear", "grid", "heart", "home", "inbox",
+    "info", "left", "max", "mute", "pause", "play", "right", "search", "stack", "star", "tv", "up", "vol",
 );
 
 /// The icons, built into the program.
