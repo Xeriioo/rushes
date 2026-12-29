@@ -190,6 +190,7 @@ async fn clear_position(
         progress.position = 0.0;
         progress.updated_at = Timestamp::now();
     }
+    app.user_changed(&viewer.profile, &id, "progress", json!({}));
     Ok(NO_CONTENT)
 }
 
@@ -241,6 +242,7 @@ async fn sync(State(app): Shared, viewer: Viewer, Payload(input): Payload<SyncIn
                 item.duration_ms as f64 / 1000.0,
                 at,
             );
+            app.user_changed(&viewer.profile, &item.media_item_id, "progress", json!({}));
             out["status"] = json!("success");
             out
         })

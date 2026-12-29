@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Routes, Shared};
-use crate::auth::{MaybeViewer, profile_token};
+use crate::auth::{Account, profile_token};
 use crate::data::{self, Profile};
 use crate::page::Payload;
 use crate::problem::Problem;
@@ -53,7 +53,8 @@ fn profile(p: &Profile) -> Value {
     })
 }
 
-async fn list(State(app): Shared, _viewer: MaybeViewer) -> Json<Value> {
+/// Account operations: a client still pointing at a locked profile must be able to get out.
+async fn list(State(app): Shared, _account: Account) -> Json<Value> {
     let items: Vec<Value> = app.catalog.profiles.iter().map(profile).collect();
     Json(json!({
         "items": items,
@@ -75,7 +76,7 @@ struct PinCheck {
 
 async fn verify_pin(
     State(app): Shared,
-    viewer: MaybeViewer,
+    account: Account,
     Path(id): Path<String>,
     Payload(input): Payload<PinCheck>,
 ) -> Result<Json<Value>, Problem> {
@@ -101,7 +102,7 @@ async fn verify_pin(
         }
         store.pins.remove(&id);
     }
-    let (token, expires) = profile_token(&viewer.session, &profile.id);
+    let (token, expires) = profile_token(&account.session, &profile.id);
     Ok(Json(json!({
         "valid": true,
         "profile_token": token,

@@ -21,6 +21,8 @@ pub(super) fn routes() -> Routes {
         .route("/mock/approve", post(approve))
         .route("/mock/expire-tokens", post(expire_tokens))
         .route("/mock/playback", post(playback))
+        .route("/mock/events/close", post(close_events))
+        .route("/mock/library/changed", post(library_changed))
         .route("/mock/log", get(log))
         .route("/mock/state", get(state))
 }
@@ -74,6 +76,21 @@ async fn playback(State(app): Shared, params: Params) -> Result<StatusCode, Prob
     };
     app.switches().playback = mode;
     Ok(NO_CONTENT)
+}
+
+async fn close_events(State(app): Shared, params: Params) -> Result<StatusCode, Problem> {
+    let code = params.number("code")?.unwrap_or(4003);
+    let code = u16::try_from(code)
+        .ok()
+        .filter(|c| (4001..=4004).contains(c))
+        .ok_or_else(|| Problem::validation("query.code", "out_of_range", "code is 4001 to 4004."))?;
+    app.close_events(code);
+    Ok(NO_CONTENT)
+}
+
+async fn library_changed(State(app): Shared, params: Params) -> Result<StatusCode, Problem> {
+    let id = params.get("content_id").unwrap_or_default();
+    if app.item_changed(id) { Ok(NO_CONTENT) } else { Err(Problem::not_found("No such title.")) }
 }
 
 async fn log(State(app): Shared) -> Json<Value> {

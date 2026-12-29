@@ -6,6 +6,7 @@ mod browse;
 mod collections;
 mod control;
 mod downloads;
+mod events;
 mod home;
 mod marks;
 mod playback;
@@ -26,6 +27,8 @@ use axum::response::{IntoResponse, Response};
 
 use crate::problem::Problem;
 use crate::state::App;
+
+pub(crate) use events::watch_requests;
 
 pub(crate) type Shared = State<Arc<App>>;
 pub(crate) type Routes = Router<Arc<App>>;
@@ -49,6 +52,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .merge(subtitles::routes())
         .merge(collections::routes())
         .merge(downloads::routes())
+        .merge(events::routes())
         .fallback(unknown)
         .method_not_allowed_fallback(wrong_method)
         .layer(middleware::from_fn_with_state(Arc::clone(&app), observe));

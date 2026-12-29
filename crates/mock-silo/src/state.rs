@@ -1,15 +1,16 @@
 //! What the server knows: the immutable catalog, and everything a client can change.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 use crate::art::Art;
+use crate::auth::Account;
 use crate::data::{Catalog, Node};
 use crate::media::Media;
 use crate::{Error, Options};
@@ -195,8 +196,32 @@ pub(crate) struct Download {
     pub completed_at: Option<Timestamp>,
 }
 
+/// What the events sockets are told.
+#[derive(Debug, Clone)]
+pub(crate) enum Signal {
+    Event {
+        channel: &'static str,
+        name: &'static str,
+        /// Set when only one profile may hear it.
+        profile: Option<String>,
+        data: Value,
+    },
+    /// Ends every socket with this close code.
+    Close(u16),
+}
+
+/// A pass for one events socket.
+pub(crate) struct Ticket {
+    pub account: Account,
+    pub profile: Option<String>,
+    pub expires: Timestamp,
+}
+
 #[derive(Default)]
 pub(crate) struct Store {
+    pub tickets: HashMap<String, Ticket>,
+    /// The request changes already announced: request id and notification type.
+    pub announced: HashSet<(String, &'static str)>,
     pub downloads: Vec<Download>,
     pub playback: HashMap<String, PlaySession>,
     pub subtitles: Vec<Downloaded>,
@@ -236,6 +261,8 @@ pub(crate) struct App {
     store: Mutex<Store>,
     switches: Mutex<Switches>,
     pub offline: watch::Sender<bool>,
+    pub events: broadcast::Sender<Signal>,
+    pub started: Timestamp,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -257,7 +284,45 @@ impl App {
             store: Mutex::new(store),
             switches: Mutex::new(Switches::default()),
             offline: watch::Sender::new(false),
+            events: broadcast::Sender::new(64),
+            started: Timestamp::now(),
         })
+    }
+
+    pub fn publish(&self, channel: &'static str, name: &'static str, profile: Option<&str>, data: Value) {
+        // No socket open is not a failure.
+        let _ = self.events.send(Signal::Event { channel, name, profile: profile.map(str::to_owned), data });
+    }
+
+    /// Tells the profile's sockets that its history or lists moved. `extra` holds the new flag.
+    pub fn user_changed(&self, profile: &str, content_id: &str, change: &str, extra: Value) {
+        let series = self.catalog.find(content_id).map(|n| n.title().id.clone()).filter(|id| id != content_id);
+        let mut data = json!({ "profile_id": profile, "content_id": content_id, "change": change });
+        if let Some(series) = series {
+            data["series_id"] = json!(series);
+        }
+        if let (Some(all), Value::Object(more)) = (data.as_object_mut(), extra) {
+            all.extend(more);
+        }
+        self.publish("user_state", "user_state.changed", Some(profile), data);
+    }
+
+    /// Tells every socket that a title of the library changed.
+    pub fn item_changed(&self, content_id: &str) -> bool {
+        let Some(node) = self.catalog.find(content_id) else {
+            return false;
+        };
+        let data = json!({
+            "library_id": node.title().library_id(),
+            "content_id": content_id,
+            "change": "metadata_updated",
+        });
+        self.publish("catalog", "catalog.item.changed", None, data);
+        true
+    }
+
+    pub fn close_events(&self, code: u16) {
+        let _ = self.events.send(Signal::Close(code));
     }
 
     pub fn store(&self) -> MutexGuard<'_, Store> {

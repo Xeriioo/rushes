@@ -133,6 +133,17 @@ impl Mock {
         self.app.switches().playback = mode;
     }
 
+    /// Ends every events socket with a close code: 4001 access changed, 4002 credential
+    /// invalid, 4003 lifetime ended, 4004 authority unavailable.
+    pub fn close_events(&self, code: u16) {
+        self.app.close_events(code);
+    }
+
+    /// Tells the events sockets that a title of the library changed. False for an unknown id.
+    pub fn item_changed(&self, content_id: &str) -> bool {
+        self.app.item_changed(content_id)
+    }
+
     /// The requests received so far: method, path and status, never a token.
     pub fn log(&self) -> Vec<LogEntry> {
         self.app.store().log.iter().cloned().collect()

@@ -80,6 +80,9 @@ fn header<'a>(parts: &'a Parts, name: &str) -> Option<&'a str> {
 /// A valid access token, without a household profile.
 pub(crate) struct Account {
     pub session: String,
+    /// When the token was issued and when it lapses, in microseconds.
+    pub issued: i64,
+    pub expires: i64,
 }
 
 impl Account {
@@ -109,7 +112,7 @@ impl Account {
         if known.revoked {
             return Err(Problem::session_expired());
         }
-        Ok(Self { session: session.to_owned() })
+        Ok(Self { session: session.to_owned(), issued, expires })
     }
 }
 
@@ -129,7 +132,6 @@ pub(crate) struct Viewer {
 
 /// An operation where the profile is optional but checked when given.
 pub(crate) struct MaybeViewer {
-    pub session: String,
     pub profile: Option<String>,
     pub child: bool,
 }
@@ -151,11 +153,7 @@ impl FromRequestParts<Arc<App>> for MaybeViewer {
             Some(id) => Some(check_profile(parts, app, &account.session, id)?),
             None => None,
         };
-        Ok(Self {
-            session: account.session,
-            profile: profile.map(|p| p.id.clone()),
-            child: profile.is_some_and(|p| p.child),
-        })
+        Ok(Self { profile: profile.map(|p| p.id.clone()), child: profile.is_some_and(|p| p.child) })
     }
 }
 

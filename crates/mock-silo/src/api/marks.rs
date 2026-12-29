@@ -57,7 +57,7 @@ pub(super) fn routes() -> Routes {
                     add(&app.0, list, &viewer, &id)
                 })
                 .delete(move |app: Shared, viewer: Viewer, Path(id): Path<String>| async move {
-                    list.of(app.store().profile(&viewer.profile)).remove(&id);
+                    remove(&app.0, list, &viewer, &id);
                     NO_CONTENT
                 }),
             )
@@ -95,7 +95,22 @@ fn entry(app: &App, list: List, viewer: &Viewer, id: &str) -> Result<Value, Prob
 fn add(app: &App, list: List, viewer: &Viewer, id: &str) -> Result<StatusCode, Problem> {
     find(app, viewer, id)?;
     list.of(app.store().profile(&viewer.profile)).entry(id.to_owned()).or_insert_with(Timestamp::now);
+    announce(app, list, viewer, id, true);
     Ok(NO_CONTENT)
+}
+
+fn remove(app: &App, list: List, viewer: &Viewer, id: &str) {
+    if list.of(app.store().profile(&viewer.profile)).remove(id).is_some() {
+        announce(app, list, viewer, id, false);
+    }
+}
+
+fn announce(app: &App, list: List, viewer: &Viewer, id: &str, member: bool) {
+    let (change, flag) = match list {
+        List::Watchlist => ("watchlist", "in_watchlist"),
+        List::Favorites => ("favorite", "is_favorite"),
+    };
+    app.user_changed(&viewer.profile, id, change, json!({ flag: member }));
 }
 
 #[derive(Deserialize)]
@@ -111,10 +126,8 @@ fn batch(app: &App, list: List, viewer: &Viewer, input: Batch) -> Result<StatusC
     for id in &input.add {
         add(app, list, viewer, id)?;
     }
-    let mut store = app.store();
-    let map = list.of(store.profile(&viewer.profile));
     for id in &input.remove {
-        map.remove(id);
+        remove(app, list, viewer, id);
     }
     Ok(NO_CONTENT)
 }
@@ -138,7 +151,7 @@ fn mark(app: &App, viewer: &Viewer, id: &str, completed: bool) -> Result<(), Pro
     let now = Timestamp::now();
     let mut store = app.store();
     let data = store.profile(&viewer.profile);
-    for target in targets {
+    for &target in &targets {
         if completed {
             data.progress.insert(
                 target.id(),
@@ -151,6 +164,10 @@ fn mark(app: &App, viewer: &Viewer, id: &str, completed: bool) -> Result<(), Pro
         } else {
             data.progress.remove(&target.id());
         }
+    }
+    drop(store);
+    for target in targets {
+        app.user_changed(&viewer.profile, &target.id(), "watched", json!({ "played": completed }));
     }
     Ok(())
 }

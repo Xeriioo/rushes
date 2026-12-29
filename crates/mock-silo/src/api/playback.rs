@@ -505,6 +505,7 @@ fn apply(app: &App, id: &str, profile: &str, sample: Sample) -> Result<&'static 
         if let Some(node) = app.catalog.find(&content_id) {
             let duration = app.duration_of(node);
             store.profile(profile).record(&content_id, sample.position, duration, jiff::Timestamp::now());
+            app.user_changed(profile, &content_id, "progress", json!({}));
         }
     }
     Ok("applied")
@@ -586,6 +587,9 @@ async fn stop(
         "history_id": session.sample.map(|_| format!("history-{history}")),
     }));
     session.stopped = Some(receipt.clone());
+    if session.persist && session.sample.is_some() {
+        app.user_changed(&viewer.profile, &session.content_id, "progress", json!({ "playback_stopped": true }));
+    }
     Ok(Json(receipt))
 }
 
