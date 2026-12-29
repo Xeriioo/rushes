@@ -148,6 +148,11 @@ impl Player {
         Ok(self.core.set_property("speed", speed)?)
     }
 
+    /// One image further or back. The film pauses.
+    pub fn step_frame(&self, forward: bool) -> Result<()> {
+        Ok(self.core.command(if forward { "frame-step" } else { "frame-back-step" }, &[])?)
+    }
+
     // ---- options -------------------------------------------------------------------------
 
     /// Set an allowlisted mpv option (values are clamped, see [`options::ALLOWED`]). Returns the value mpv received.
@@ -263,6 +268,11 @@ impl Player {
         }
         self.core.command("sub-add", &args)?;
         Ok(())
+    }
+
+    /// What the subtitles say now, without their style.
+    pub fn subtitle_text(&self) -> Option<String> {
+        self.property("sub-text").filter(|text| !text.trim().is_empty())
     }
 
     /// Moves external subtitles by `seconds`: their times are those of the film, the stream may start later.
