@@ -237,7 +237,7 @@ fn a_film_goes_on_in_the_corner(cx: &mut TestAppContext) {
     assert_eq!(f.see(|p| p.position()), 300.);
     // Back leads to its page, then to where it was looked for.
     f.w.keys("escape");
-    f.w.at(View::Title, false, Page::Home);
+    f.w.at(View::Title, false, Page::Films);
     f.w.keys("escape");
     f.w.at(View::Home, true, Page::Films);
 }
