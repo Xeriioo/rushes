@@ -28,6 +28,8 @@ pub enum PlaybackMode {
     Transcode,
     /// A plan whose stream fails until the client replans.
     FailThenRepair,
+    /// The file as it is, and a refusal for any other quality.
+    RefuseQuality,
 }
 
 /// One received request.
@@ -157,6 +159,8 @@ pub(crate) struct PlaySession {
     pub stopped: Option<Value>,
     /// The stream answers an error until the client replans.
     pub broken: bool,
+    /// Lines of the picture that is sent, when they are not those of the file.
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
