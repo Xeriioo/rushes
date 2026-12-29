@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::NAME;
 use library::db::Mark;
+use library::offline::{self, Kept, Wanted};
 use library::sync;
 use library::{Art, Db, Library, Remote};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,9 @@ use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
 use silo::types::{CalendarEvent, EffectiveSettingValue, MediaRequest};
 use silo::{Change, Client, Proof, Tokens, Url};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+
+use crate::files::{Ask, Service};
 
 /// The whole catalog is listed again after this long: events do not tell what was removed.
 const LISTING: Duration = Duration::from_secs(2 * 3600);
@@ -28,6 +31,10 @@ const BETWEEN_POSTERS: Duration = Duration::from_millis(30);
 /// A shot of Tears of Steel, (CC) Blender Foundation.
 pub const WELCOME: &[u8] = include_bytes!("../assets/welcome.jpg");
 const LISTED: &str = "listed";
+/// Whether the server lets this profile keep copies.
+const KEEPS: &str = "keeps";
+/// Before asking again whether it does.
+const KEEPS_AGAIN: Duration = Duration::from_secs(60);
 /// Images kept on disk.
 const PICTURES: u64 = 1 << 30;
 
@@ -48,17 +55,24 @@ pub enum News {
     Unreadable,
     /// What the server knows of how the profile listens and reads.
     Habits(Instant, Vec<EffectiveSettingValue>),
+    /// The copies on their way.
+    Kept(Vec<Kept>),
+    /// The video files of this PC.
+    Files(Vec<pc::Video>),
+    Scanning(bool),
+    /// A file that was opened from elsewhere is in the library now.
+    Opened(PathBuf),
 }
 
 /// Where the work for one library tells its news.
 #[derive(Clone)]
-struct Teller {
+pub struct Teller {
     news: flume::Sender<Told>,
     library: u32,
 }
 
 impl Teller {
-    fn send(&self, news: News) {
+    pub fn send(&self, news: News) {
         _ = self.news.send((self.library, news));
     }
 }
@@ -71,6 +85,8 @@ pub struct Content {
     pub collections: Vec<sync::Collection>,
     /// The server gave its whole catalog, once at least: an empty library is really empty.
     pub whole: bool,
+    /// Films can be kept on this PC.
+    pub keeps: bool,
 }
 
 /// Who the app belongs to. No secret here.
@@ -117,6 +133,9 @@ pub struct Backend {
     film: Option<tokio::task::JoinHandle<()>>,
     /// The streams behind the pages, until the server has closed them.
     previews: Vec<tokio::task::JoinHandle<()>>,
+    pc: Option<Service>,
+    /// There are copies to bring, or to give back.
+    wake: Arc<Notify>,
 }
 
 /// How long closing the app waits for the server to be told where the film was left.
@@ -152,12 +171,20 @@ impl Paths {
 
     /// One database per profile of a server.
     fn database(&self, account: &Account) -> PathBuf {
+        self.data.join(format!("{}.db", Self::name(account)))
+    }
+
+    /// The copies of the films of a server, next to it.
+    fn copies(&self, account: &Account) -> PathBuf {
+        self.data.join("offline").join(Self::name(account))
+    }
+
+    fn name(account: &Account) -> String {
         let name = match (&account.server, &account.profile) {
             (Some(server), Some(profile)) => format!("{server}-{}", profile.id),
             _ => "pc".to_owned(),
         };
-        let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        self.data.join(format!("{name}.db"))
+        name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
     }
 }
 
@@ -188,6 +215,8 @@ impl Backend {
             client: Mutex::default(),
         });
         let device = Device { id: device(&paths.data)?, name: machine_name() };
+        let pc = Service::start(paths.data.join("files.json"), runtime.handle().clone());
+        let pc = pc.map_err(|error| log::error!("no thread for the files of this PC: {error}")).ok();
         let mut backend = Self {
             runtime: Some(runtime),
             paths,
@@ -200,6 +229,8 @@ impl Backend {
             service: None,
             film: None,
             previews: Vec::new(),
+            pc,
+            wake: Arc::default(),
         };
         backend.open_database();
         let dir = backend.images.dir.clone();
@@ -211,11 +242,13 @@ impl Backend {
         // Nothing of the last library may reach the next one, even if that one cannot be opened.
         self.db = None;
         self.news.library += 1;
+        self.ask_pc(Ask::Library(None));
         let Some(account) = self.account.as_ref().filter(|a| a.server.is_none() || a.profile.is_some()) else { return };
         match Db::open(&self.paths.database(account)) {
             Ok(db) => {
                 self.db = Some(db.clone());
                 let news = self.news.clone();
+                self.ask_pc(Ask::Library(Some((db.clone(), news.clone()))));
                 self.spawn_blocking(move || show(&db, &news));
             }
             Err(error) => {
@@ -233,6 +266,46 @@ impl Backend {
             Art::Silo(address) | Art::Part(address, _) => images.get(address),
             Art::Welcome => Ok(WELCOME.to_vec()),
         }
+    }
+
+    pub fn ask_pc(&self, ask: Ask) {
+        if let Some(pc) = &self.pc {
+            pc.ask(ask);
+        }
+    }
+
+    /// Keeps copies of films or episodes on this PC.
+    pub fn keep(&self, wanted: Vec<Wanted>) {
+        let Some(account) = &self.account else { return };
+        let dir = self.paths.copies(account);
+        self.change_kept(move |db| db.keep(&dir, &wanted));
+    }
+
+    /// Deletes copies.
+    pub fn unkeep(&self, ids: Vec<String>) {
+        self.change_kept(move |db| db.unkeep(&ids));
+    }
+
+    /// Writes something small that only this PC has to know.
+    pub fn change(&self, change: impl FnOnce(&Db) -> library::db::Result<()> + Send + 'static) {
+        let Some(db) = self.db.clone() else { return };
+        self.spawn_blocking(move || {
+            if let Err(error) = change(&db) {
+                log::error!("{error}");
+            }
+        });
+    }
+
+    fn change_kept(&self, change: impl FnOnce(&Db) -> library::db::Result<()> + Send + 'static) {
+        let Some(db) = self.db.clone() else { return };
+        let (news, wake) = (self.news.clone(), self.wake.clone());
+        self.spawn_blocking(move || {
+            if let Err(error) = change(&db) {
+                log::error!("{error}");
+            }
+            show(&db, &news);
+            wake.notify_one();
+        });
     }
 
     fn spawn_blocking(&self, work: impl FnOnce() + Send + 'static) {
@@ -342,6 +415,7 @@ impl Backend {
     }
 
     fn set_client(&mut self, client: Option<Client>) {
+        self.ask_pc(Ask::Client(client.clone()));
         *self.images.client.lock().unwrap_or_else(PoisonError::into_inner) = client.clone();
         self.client = client;
     }
@@ -388,6 +462,8 @@ impl Backend {
             db.clone(),
             self.news.clone(),
             self.images.clone(),
+            self.wake.clone(),
+            self.pc.as_ref().map(Service::asker),
         )));
     }
 
@@ -431,7 +507,7 @@ fn device(data: &Path) -> std::io::Result<String> {
 }
 
 /// Reads the database and shows it.
-fn show(db: &Db, news: &Teller) {
+pub fn show(db: &Db, news: &Teller) {
     let started = Instant::now();
     let read = || -> library::db::Result<Content> {
         Ok(Content {
@@ -440,6 +516,7 @@ fn show(db: &Db, news: &Teller) {
             calendar: db.note(sync::CALENDAR)?.unwrap_or_default(),
             collections: db.note(sync::COLLECTIONS)?.unwrap_or_default(),
             whole: db.note::<Option<SystemTime>>(LISTED)?.is_some(),
+            keeps: db.note(KEEPS)?.unwrap_or(false),
         })
     };
     match read() {
@@ -464,11 +541,21 @@ struct Stale {
 }
 
 /// Follows the server until the session ends.
-async fn serve(client: Client, device: Device, db: Db, news: Teller, images: Arc<Images>) {
+async fn serve(
+    client: Client,
+    device: Device,
+    db: Db,
+    news: Teller,
+    images: Arc<Images>,
+    wake: Arc<Notify>,
+    pc: Option<std::sync::mpsc::Sender<Ask>>,
+) {
     let (tell, mut changes) = mpsc::unbounded_channel();
     let listening = tokio::spawn(silo::listen(client.clone(), move |change| tell.send(change).is_ok()));
     // Stops with this task.
     let _listening = AbortOnDrop(listening);
+    let _copies =
+        AbortOnDrop(tokio::spawn(copies(client.clone(), device.clone(), db.clone(), news.clone(), wake.clone())));
     let mut ahead: Option<AbortOnDrop<()>> = None;
     let mut relist = false;
     // The connection is renewed every few minutes: that is no reason to read every collection again.
@@ -531,6 +618,8 @@ async fn serve(client: Client, device: Device, db: Db, news: Teller, images: Arc
             Ok(()) => {
                 relist = false;
                 if stale.catalog || all {
+                    // A file of this PC may be one of the new titles.
+                    _ = pc.as_ref().map(|pc| pc.send(Ask::Again));
                     ahead = Some(AbortOnDrop(tokio::spawn(read_ahead(
                         client.clone(),
                         db.clone(),
@@ -559,6 +648,47 @@ async fn serve(client: Client, device: Device, db: Db, news: Teller, images: Arc
         }
         _ = &ahead;
     }
+}
+
+/// Brings the films that the user wants to keep, when the server allows it.
+async fn copies(client: Client, device: Device, db: Db, news: Teller, wake: Arc<Notify>) {
+    loop {
+        let wait = match client.may_download().await {
+            Ok(can) => {
+                if db.note::<bool>(KEEPS).ok().flatten() != Some(can) {
+                    if let Err(error) = db.set_note(KEEPS, &can) {
+                        log::error!("{error}");
+                    }
+                    show(&db, &news);
+                }
+                if can {
+                    break;
+                }
+                LISTING
+            }
+            Err(error) => {
+                log::debug!("copies: {error}");
+                KEEPS_AGAIN
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+    let count = |kept: &[Kept]| kept.iter().filter(|k| k.path.is_some()).count();
+    let whole = std::sync::atomic::AtomicUsize::new(db.kept().map_or(0, |kept| count(&kept)));
+    let shown = db.clone();
+    let changed = move || match shown.kept() {
+        Ok(kept) => {
+            let now = count(&kept);
+            // Whole, a film plays without the server: that changes more than its line.
+            if whole.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+                show(&shown, &news);
+            } else {
+                news.send(News::Kept(kept));
+            }
+        }
+        Err(error) => log::error!("{error}"),
+    };
+    offline::run(client, db, device, wake, changed).await;
 }
 
 /// Time since the last full listing, kept across launches.

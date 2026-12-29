@@ -495,6 +495,16 @@ pub fn names_follow(at: f32, k: usize, count: usize, f: Frame) -> f32 {
     to.clamp(0., names_max(count, f))
 }
 
+/// This PC: lines of files or of copies. What is under the head scrolls.
+pub const PC_HEAD: f32 = 78.;
+pub const PC_TOP: f32 = 91.;
+pub const PC_ROW: f32 = 68.;
+/// Share of the width that the names have, before those of the files.
+pub const PC_NAME: f32 = 0.323;
+pub const PC_FOLDER: f32 = 40.;
+/// A title proposed for a file.
+pub const PC_HIT: f32 = 40.;
+
 /// Requests: posters on the left, a column on the right for what is asked for.
 pub const ASK_W: f32 = 150.;
 pub const ASK_H: f32 = 225.;

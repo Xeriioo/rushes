@@ -66,6 +66,7 @@ pub fn load(root: &Path) -> io::Result<Library> {
         backdrop: file(format!("img/f-{}.jpg", t.id)),
         logo: (t.logo_width > 0).then(|| Art::File(root.join(format!("img/l-{}.png", t.id)))),
         scenes: t.scenes.into_iter().map(|s| Scene { image: Art::File(root.join(s.image)), at: s.at }).collect(),
+        here: t.clip.is_some(),
         file: t.clip.map(|c| root.join(c)),
         silo: None,
         next: None,

@@ -5351,6 +5351,7 @@ dependencies = [
  "log",
  "mock-silo",
  "mpris-server",
+ "pc",
  "player",
  "serde",
  "serde_json",

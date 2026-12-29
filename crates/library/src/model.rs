@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use silo::types::WatchTrickplay;
 
+use crate::offline::Kept;
 use crate::sheet::{Person, Sheet};
 use crate::text::fold;
 
@@ -10,6 +11,8 @@ use crate::text::fold;
 pub enum Kind {
     Film,
     Series,
+    /// A file of this PC that nobody knows: a video of a holiday, or a name that says nothing. In no wall.
+    Video,
 }
 
 /// Where an image is.
@@ -75,6 +78,8 @@ pub struct Title {
     pub scenes: Vec<Scene>,
     /// A video file on this PC.
     pub file: Option<PathBuf>,
+    /// Something of it plays without the server: the film, or an episode at least.
+    pub here: bool,
     /// Its identifier on the Silo server.
     pub silo: Option<String>,
     /// The episode to go on with, for a series.
@@ -130,6 +135,12 @@ pub struct Library {
     pub tiles: HashMap<String, WatchTrickplay>,
     /// Started and not finished, last watched first.
     pub resume: Vec<usize>,
+    /// The copies kept on this PC, whole or on their way.
+    pub kept: Vec<Kept>,
+    /// The files of the films and episodes that are on this PC, by the identifier they are played under.
+    pub files: HashMap<String, PathBuf>,
+    /// The title of each video file of this PC, by key.
+    pub paths: HashMap<PathBuf, String>,
     index: HashMap<String, usize>,
     copies: HashMap<String, usize>,
 }

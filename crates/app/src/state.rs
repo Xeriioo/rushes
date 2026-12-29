@@ -134,6 +134,8 @@ pub struct State {
     /// Scroll of the page of a title, once open.
     pub ly: f32,
     pub hot_card: Option<usize>,
+    /// The page of this PC shows the copies kept offline, rather than the files.
+    pub copies: bool,
     /// Section of the settings.
     pub section: usize,
     /// The film covers the window, without black bars.

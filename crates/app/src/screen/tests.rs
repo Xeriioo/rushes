@@ -36,9 +36,13 @@ impl Drop for Walk<'_> {
 impl<'a> Walk<'a> {
     /// The app, as a user who signed in before finds it.
     fn start(cx: &'a mut TestAppContext) -> Self {
+        Self::start_with(Options::default(), cx)
+    }
+
+    fn start_with(options: Options, cx: &'a mut TestAppContext) -> Self {
         // The network has its own threads.
         cx.executor().allow_parking();
-        let mock = Mock::start(Options::default()).unwrap();
+        let mock = Mock::start(options).unwrap();
         // The port is this test's alone.
         let port = mock.url().rsplit(':').next().unwrap().trim_matches('/').to_owned();
         let root = std::env::temp_dir().join(format!("rushes-walk-{}-{port}", std::process::id()));
@@ -418,4 +422,77 @@ fn the_account_can_be_left(cx: &mut TestAppContext) {
     assert!(w.get(|s| s.left.is_none()), "the next viewer would start where this one stopped");
     assert!(!w.root.join("session.json").exists());
     assert!(w.wait.block_on(w.client.profiles()).is_err(), "the session still works");
+}
+
+#[gpui::test]
+fn a_film_is_kept_and_plays_without_the_server(cx: &mut TestAppContext) {
+    let media = std::env::temp_dir().join(format!("rushes-walk-media-{}", std::process::id()));
+    std::fs::create_dir_all(&media).unwrap();
+    for name in ["h264-4k24.mkv", "hevc10-4k24.mkv"] {
+        std::fs::write(media.join(name), vec![7; 300_000]).unwrap();
+    }
+    let mut w = Walk::start_with(Options { media_dir: media.clone(), ..Default::default() }, cx);
+    w.until("copies are allowed", |s| s.keeps);
+    let title = w.get(|s| s.library.titles.iter().position(|t| !t.is_series() && !t.here && t.silo.is_some()).unwrap());
+    let id = w.get(|s| s.library.titles[title].silo.clone().unwrap());
+    w.screen.update_in(w.cx, |s, window, cx| s.open_title(title, window, cx));
+    w.until("the page is read", |s| s.page.sheet.id == s.library.titles[title].id);
+    w.click("keep");
+    let copy = |s: &Screen| s.library.kept.iter().find(|k| k.id == id).and_then(|k| k.path.clone());
+    w.until("the copy is whole", |s| copy(s).is_some() && s.library.titles[title].here);
+    let file = w.get(copy).unwrap();
+    assert!(file.starts_with(&w.root));
+    // Without the server the film is still there to play, from its copy.
+    w.screen.update(w.cx, |s, _| s.offline = true);
+    assert!(w.get(|s| s.playable(&s.library.titles[title])));
+    assert_eq!(w.get(|s| s.what(title).unwrap().file), Some(file.clone()));
+    w.screen.update(w.cx, |s, _| s.offline = false);
+    w.click("rail-6");
+    w.click("pc-tabs-1");
+    w.click("copy-0");
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, title));
+    w.click("keep");
+    w.until("the copy is gone", |s| !s.library.kept.iter().any(|k| k.id == id) && !s.library.titles[title].here);
+    assert!(!file.exists());
+    _ = std::fs::remove_dir_all(media);
+}
+
+#[gpui::test]
+fn the_files_of_this_pc_join_the_library(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    let known = w.get(|s| {
+        let film = |t: &&library::Title| !t.is_series() && t.silo.is_some() && t.year > 0 && !t.here;
+        s.library.titles.iter().find(film).map(|t| (t.id.clone(), t.title.clone(), t.year)).unwrap()
+    });
+    let folder = w.root.join("videos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let film = folder.join(format!("{} ({}).mkv", known.1, known.2));
+    let odd = folder.join("VID_20261224_193012.mp4");
+    for path in [&film, &odd] {
+        std::fs::write(path, b"not a video").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+    }
+    w.screen.update_in(w.cx, |s, window, cx| s.open_paths(std::slice::from_ref(&folder), window, cx));
+    w.until("the files are listed", |s| s.local.names().len() == 2 && !s.local.scanning);
+    w.click("rail-6");
+    // The film of the server is the one of this PC.
+    let title = w.get(|s| s.library.find(&known.0).unwrap());
+    assert_eq!(w.get(|s| s.library.titles[title].file.clone()), Some(film.clone()));
+    w.click("file-0");
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, title));
+    w.keys("escape");
+    // The other one is matched by hand, with a title that nobody else knows.
+    assert_eq!(w.get(|s| s.local.names()[1].clone()), None);
+    w.click("match-1");
+    w.cx.simulate_input("Noel chez Mamie");
+    w.pass();
+    w.click("match-hit-0");
+    w.until("the match is kept", |s| s.local.names().contains(&Some("Noel chez Mamie".into())));
+    assert!(w.get(|s| s.library.titles.iter().any(|t| t.title == "Noel chez Mamie" && t.here)));
+    // Forgetting the folder leaves the files where they are.
+    w.screen.update_in(w.cx, |s, window, cx| s.set(|s| s.folders.clear(), window, cx));
+    w.get(|s| s.backend.as_ref().unwrap().ask_pc(Ask::Folders(Vec::new())));
+    w.until("the list is empty", |s| s.local.names().is_empty());
+    assert!(film.exists() && odd.exists());
 }

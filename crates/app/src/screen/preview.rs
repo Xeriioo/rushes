@@ -133,7 +133,10 @@ impl Screen {
         let source = match &title.file {
             Some(file) => Source::File(file.clone()),
             None if !self.playable(title) => return None,
-            None => Source::Silo(self.what(self.state.current)?.id),
+            None => match self.what(self.state.current)? {
+                film::What { file: Some(file), .. } => Source::File(file),
+                what => Source::Silo(what.id),
+            },
         };
         if matches!(&source, Source::Silo(id) if self.preview.converted.contains(id)) {
             return None;

@@ -1,6 +1,7 @@
 //! What there is to watch. No GPUI, no mpv.
 
 pub mod db;
+pub mod local;
 pub mod model;
 pub mod offline;
 pub mod sample;

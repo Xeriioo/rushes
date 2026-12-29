@@ -372,7 +372,7 @@ impl Screen {
         if let Some(next) = &t.next {
             return Some(What {
                 id: next.id.clone(),
-                file: None,
+                file: self.library.files.get(&next.id).cloned(),
                 title: t.title.clone(),
                 episode: Some((next.season, next.number)),
                 minutes: t.minutes,
@@ -381,12 +381,25 @@ impl Screen {
         let sheet = Some(&self.page.sheet).filter(|s| s.id == t.id)?;
         let regular = || sheet.episodes.iter().filter(|e| e.season > 0);
         let episode = regular().find(|e| !e.seen).or_else(|| regular().next()).or(sheet.episodes.first())?;
-        Some(episode_of(t, episode))
+        Some(self.episode_of(t, episode))
+    }
+
+    pub(super) fn episode_of(&self, title: &Title, e: &Episode) -> What {
+        What {
+            id: e.id.clone(),
+            file: self.library.files.get(&e.id).cloned(),
+            title: title.title.clone(),
+            episode: Some((e.season, e.number)),
+            minutes: if e.minutes > 0. { e.minutes } else { title.minutes },
+        }
     }
 
     /// Whether there is a video to play for this title.
     pub(super) fn playable(&self, title: &Title) -> bool {
-        let local = title.file.is_some();
+        let local = title.file.is_some()
+            || title.next.as_ref().is_some_and(|next| self.library.files.contains_key(&next.id))
+            // Which episode comes first is known once its page is read.
+            || title.is_series() && title.here && title.next.is_none();
         local || !self.offline && self.backend.as_ref().is_some_and(|b| b.client.is_some()) && title.silo.is_some()
     }
 
@@ -1204,7 +1217,7 @@ impl Screen {
             let sheet = Some(&self.page.sheet).filter(|s| s.id == title.id)?;
             let at = sheet.episodes.iter().position(|e| e.id == playing.what.id)?;
             let next = sheet.episodes.get(at + 1).filter(|e| e.season > 0 || sheet.episodes[at].season == 0)?;
-            let what = episode_of(title, next);
+            let what = self.episode_of(title, next);
             return Some(Next {
                 title: current,
                 name: next.name.clone(),
@@ -1316,16 +1329,6 @@ impl Screen {
         p.last = stepping.then_some(now);
         let fading = p.shown.is_some_and(|since| since.elapsed() < FADE);
         moving | stepping | p.line.step(now, reduced) | fading | p.launched.is_some() | !p.born.done(1900)
-    }
-}
-
-pub(super) fn episode_of(title: &Title, e: &Episode) -> What {
-    What {
-        id: e.id.clone(),
-        file: None,
-        title: title.title.clone(),
-        episode: Some((e.season, e.number)),
-        minutes: if e.minutes > 0. { e.minutes } else { title.minutes },
     }
 }
 

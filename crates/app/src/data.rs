@@ -2,7 +2,7 @@
 
 use library::model::Sort;
 use library::sheet::{Facts, Job};
-use library::{Art, Library, Remote, Title, sync};
+use library::{Art, Kind, Library, Remote, Title, sync};
 use silo::types::{CalendarEvent, MediaRequest};
 
 use crate::i18n::{length, tr};
@@ -57,7 +57,7 @@ impl Home {
         requests: &[MediaRequest],
         calendar: &[CalendarEvent],
     ) -> Self {
-        let all = || library.titles.iter().enumerate();
+        let all = || library.titles.iter().enumerate().filter(|(_, t)| t.kind != Kind::Video);
         let started = |t: &Title| t.progress > 0. && t.progress < 0.95;
         let pick = |test: &dyn Fn(&Title) -> bool, n: usize| {
             all().filter(|(_, t)| test(t)).map(|(i, _)| i).take(n).collect::<Vec<_>>()
@@ -95,7 +95,7 @@ fn collections(library: &Library, shelves: &[sync::Collection]) -> Vec<Collectio
         name: name.to_owned(),
         titles: library.titles.iter().enumerate().filter(|(_, t)| test(t)).map(|(i, _)| i).collect(),
     };
-    let short = |t: &Title| !t.is_series() && t.minutes > 40. && t.minutes <= SHORT;
+    let short = |t: &Title| t.kind == Kind::Film && t.minutes > 40. && t.minutes <= SHORT;
     all.push(pick("short", tr("Moins de 1 h 45", "Under 1h 45m"), &short));
     all.push(pick("wanted", tr("À voir", "Watchlist"), &|t| t.wanted));
     all.retain(|c| !c.titles.is_empty());

@@ -195,7 +195,7 @@ impl Screen {
         let grown = use_spring((group, title * 2 + 1), goal, Tune::PANEL, window, cx);
         let seen = window.use_keyed_state((group, title), cx, |_, _| Rc::new(Cell::new([0.; 4])));
         let seen = seen.read(cx).clone();
-        let away = self.offline && film.file.is_none();
+        let away = self.offline && !film.here;
         let mut tile = Tile::new([0., 0., w, h], if wide { 13. } else { 11. }, image);
         tile.progress = film.progress;
         tile.bar = (10., 4.);

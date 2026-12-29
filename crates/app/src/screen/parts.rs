@@ -106,7 +106,7 @@ impl Screen {
                             .label(tr("Bande-annonce", "Trailer"))
                             .on_click(move |_, _, cx| cx.open_url(&address))
                     }))
-                    .child(Button::new("keep", Look::Dark).icon("down").name(tr("Garder hors ligne", "Keep offline")))
+                    .children(self.keep_button(film, cx))
             });
         div()
             .absolute()
@@ -214,6 +214,7 @@ impl Screen {
             Page::Home if page > 0.02 => Some(self.home_page(page, window, cx).into_any_element()),
             Page::Settings if page > 0.02 => Some(self.settings(page, window, cx)),
             Page::Collections if page > 0.02 => Some(self.collections_page(page, window, cx)),
+            Page::ThisPc if page > 0.02 => Some(self.pc_page(page, window, cx)),
             Page::Requests if page > 0.02 => Some(self.requests_page(page, window, cx)),
             Page::Films | Page::Series if page > 0.02 => Some(self.browse_page(page, window, cx)),
             Page::Person if page > 0.02 => Some(self.person_page(page, window, cx)),
@@ -221,7 +222,7 @@ impl Screen {
         };
         let low = self.title_low(cx);
         let below = self.low_page(window, cx);
-        let nothing = (self.library.titles.is_empty() && self.state.view == View::Home).then(|| {
+        let nothing = (self.library.titles.is_empty() && self.state.view == View::Home && self.shown != Page::ThisPc).then(|| {
             let text = match self.whole {
                 true => tr("Ta bibliothèque est vide", "Your library is empty"),
                 false if self.offline => "",
@@ -390,7 +391,7 @@ impl Screen {
         if opacity < 0.02 {
             return None;
         }
-        let here = self.library.titles.iter().filter(|t| t.file.is_some()).count();
+        let here = self.library.titles.iter().filter(|t| t.here).count();
         let text = match here {
             0 => tr("Silo ne répond pas.", "Silo does not answer.").to_owned(),
             1 => tr("Silo ne répond pas. Un titre est sur ce PC.", "Silo does not answer. One title is on this PC.")

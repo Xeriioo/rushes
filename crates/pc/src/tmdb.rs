@@ -89,6 +89,33 @@ impl Lookup {
     pub(crate) fn key(&self) -> &str {
         &self.key
     }
+
+    pub fn kind(&self) -> Kind {
+        match &self.query {
+            Query::Id(kind, _) | Query::Imdb(kind, _) | Query::Title(kind, ..) => *kind,
+        }
+    }
+
+    /// The identifier on TMDB, when it is known.
+    pub fn id(&self) -> Option<u64> {
+        match &self.query {
+            Query::Id(_, id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The title and the year to look for, when there is no identifier.
+    pub fn title(&self) -> Option<(&str, u16)> {
+        match &self.query {
+            Query::Title(_, title, year) => Some((title, *year)),
+            _ => None,
+        }
+    }
+
+    /// What somebody else than [`Tmdb`] found: a server that asks TMDB itself.
+    pub fn answer(&self, language: &str, work: Option<Work>) -> Answer {
+        Answer { key: self.key.clone(), language: language.to_owned(), work }
+    }
 }
 
 fn path_of(kind: Kind) -> &'static str {

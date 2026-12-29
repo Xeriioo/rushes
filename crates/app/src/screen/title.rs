@@ -16,7 +16,6 @@ use silo::types::MediaRequestCreate;
 use ui::theme::{Type, theme};
 use ui::{Button, Caption, Look, Segments, Tile, art};
 
-use super::film::episode_of;
 use super::shelves::{Line, Size};
 use super::{Screen, requests};
 use crate::data;
@@ -160,7 +159,7 @@ impl Screen {
     }
 
     /// The season on screen: the one chosen, the one to go on with, or the first there is.
-    fn season(&self) -> Option<&library::sheet::Season> {
+    pub(super) fn season(&self) -> Option<&library::sheet::Season> {
         let seasons = &self.page.sheet.seasons;
         let named = |number: u32| seasons.iter().find(|s| s.number == number);
         let next = self.film().and_then(|f| f.next.as_ref()).map(|n| n.season);
@@ -243,7 +242,7 @@ impl Screen {
         let Some(film) = self.film() else { return };
         let playable = self.playable(film);
         if film.is_series() {
-            let Some(what) = self.episodes().nth(k).filter(|_| playable).map(|e| episode_of(film, e)) else { return };
+            let Some(what) = self.episodes().nth(k).filter(|_| playable).map(|e| self.episode_of(film, e)) else { return };
             if self.playing.as_ref().is_some_and(|p| p.what == what) {
                 return self.show_scenes(false, cx);
             }
@@ -334,9 +333,11 @@ impl Screen {
         }
         cx.notify();
         let Some(backend) = &self.backend else { return };
-        let (Some(client), Some(db), Some(id)) = (backend.client.clone(), backend.db(), before.silo.clone()) else {
-            return;
+        let Some(id) = before.silo.clone() else {
+            // Only this PC has it: nobody else is told.
+            return backend.change(move |db| db.mark(&before.id, mark, on));
         };
+        let (Some(client), Some(db)) = (backend.client.clone(), backend.db()) else { return };
         // A request is on its way: the next one leaves after it, if it is still needed.
         if self.page.marking.insert((id.clone(), mark), on).is_none() {
             self.send_mark(client, db, id, before, mark, on, cx);
@@ -479,7 +480,8 @@ impl Screen {
         let (key, silo) = (title.id.clone(), title.silo.clone());
         cx.notify();
         let Some(backend) = &self.backend else { return };
-        let (Some(client), Some(db), Some(id)) = (backend.client.clone(), backend.db(), silo) else { return };
+        let Some(id) = silo else { return backend.change(move |db| db.rate(&key, rated)) };
+        let (Some(client), Some(db)) = (backend.client.clone(), backend.db()) else { return };
         self.page.rating += 1;
         let (turn, viewer) = (self.page.rating, self.viewer);
         let last = self.page.rated.clone();

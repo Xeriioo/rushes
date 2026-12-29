@@ -7,6 +7,7 @@ mod film;
 mod find;
 mod hello;
 mod home;
+mod local;
 mod parts;
 mod posters;
 mod preview;
@@ -35,6 +36,7 @@ use crate::backend::{Backend, Content, News, Told};
 use crate::data::Home;
 use crate::desktop::Desktop;
 use crate::engine;
+use crate::files::Ask;
 use crate::i18n::tr;
 use crate::layout::{self, Frame, resist};
 use crate::meter;
@@ -82,6 +84,9 @@ pub struct Screen {
     filter: Entity<TextField>,
     asks: requests::Page,
     find: find::Find,
+    local: local::Page,
+    /// The server lets films be kept on this PC.
+    keeps: bool,
     /// How far each line of pictures was scrolled.
     lines: HashMap<&'static str, f32>,
     browse: browse::Browse,
@@ -170,10 +175,12 @@ impl Screen {
         let motion = Motion::new(&state, frame, ASPECT);
         let filter = cx.new(|cx| TextField::new(tr("Titre ou réalisateur", "Title or director"), cx));
         let (asks, find) = (requests::Page::new(cx), find::Find::new(cx));
+        let local = local::Page::new(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let subscriptions = vec![
             cx.subscribe(&asks.field, |this: &mut Self, _, _: &Changed, cx| this.asks_typed(cx)),
+            cx.subscribe(&local.field, |this: &mut Self, _, _: &Changed, cx| this.match_typed(cx)),
             cx.subscribe(&find.field, |this: &mut Self, _, _: &Changed, cx| this.find_typed(cx)),
             cx.subscribe(&filter, |this: &mut Self, filter, _: &Changed, cx| {
                 let query = filter.read(cx).text().to_string();
@@ -238,6 +245,8 @@ impl Screen {
             filter,
             asks,
             find,
+            local,
+            keeps: false,
             lines: HashMap::new(),
             browse: browse::Browse::default(),
             focus,
@@ -266,6 +275,9 @@ impl Screen {
             _idle: idle,
             _news: news,
         };
+        if let Some(backend) = &screen.backend {
+            backend.ask_pc(Ask::Folders(screen.settings.folders.clone()));
+        }
         screen.dress(window, cx);
         screen.changed(cx);
         screen.resume_session(window, cx);
@@ -305,6 +317,16 @@ impl Screen {
             News::SignedOut => self.session_ended(Step::Browser, window, cx),
             News::Locked => self.session_ended(Step::Pin, window, cx),
             News::Habits(asked, habits) => self.hear_habits(asked, &habits, cx),
+            News::Kept(kept) => {
+                self.library.kept = kept;
+                cx.notify();
+            }
+            News::Files(files) => self.hear_files(files, cx),
+            News::Scanning(on) => {
+                self.local.scanning = on;
+                cx.notify();
+            }
+            News::Opened(file) => self.play_file(&file, window, cx),
             News::Unreadable => self.complain(
                 tr("La bibliothèque de ce PC ne s’ouvre pas.", "The library on this PC cannot be opened."),
                 cx,
@@ -326,6 +348,7 @@ impl Screen {
         // Without a server there is no listing to wait for.
         let alone = self.backend.as_ref().is_some_and(|b| b.account.as_ref().is_some_and(|a| a.server.is_none()));
         self.whole = content.whole || alone;
+        self.keeps = content.keeps;
         let before = std::mem::replace(&mut self.library, content.library);
         self.browse.read(&self.library);
         let chosen = self.home.collections.get(self.state.collection).map(|c| c.key.clone());
@@ -422,6 +445,7 @@ impl Screen {
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.local.matching = None;
         for field in [&self.filter, &self.asks.field] {
             field.update(cx, |field, cx| {
                 if !field.text().is_empty() {
@@ -484,7 +508,7 @@ impl Screen {
             Page::Requests => layout::asks_max(self.asks.count(), f),
             Page::Home => (home::sections(&self.home, f).height - (f.h - 160.)).max(0.),
             Page::Settings => layout::drawer_max(Page::Settings, self.settings_height(), f),
-            _ => 0.,
+            Page::ThisPc => layout::drawer_max(Page::ThisPc, self.local_height(), f),
         }
     }
 
@@ -953,7 +977,7 @@ impl Screen {
             return;
         }
         let typing =
-            [&self.filter, &self.asks.field].into_iter().any(|field| field.focus_handle(cx).is_focused(window));
+            [&self.filter, &self.asks.field, &self.local.field].into_iter().any(|field| field.focus_handle(cx).is_focused(window));
         let (view, open) = (self.state.view, self.state.open);
         match (view, stroke.key.as_str()) {
             (View::Hello, "enter") => self.hello_enter(window, cx),
@@ -987,6 +1011,8 @@ impl Screen {
             (View::Home, "escape") if open && self.state.page == Page::Person => self.back_up(cx),
             (View::Home, "escape") if open && self.state.page == Page::Requests && self.leave_request(window, cx) => {}
             (View::Home, "escape") if open && self.leave_wall(window, cx) => {}
+            (View::Home, "escape") if open && self.local.matching.is_some() => self.leave_match(window, cx),
+            (View::Home, "enter") if typing && self.local.matching.is_some() => self.take_match(0, window, cx),
             (View::Home, "escape") => self.close(window, cx),
             (View::Home, "enter" | "down") if typing && self.state.page == Page::Requests => {
                 window.focus(&self.focus, cx);
@@ -1150,6 +1176,9 @@ impl Render for Screen {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
+            .on_drop(cx.listener(|this, files: &gpui::ExternalPaths, window, cx| {
+                this.open_paths(files.paths(), window, cx);
+            }))
             .children((black > 0.01).then(|| div().absolute().inset_0().bg(gpui::black()).opacity(black)))
             .child(self.picture.render(self.motion.picture(), films, reduced, window, cx))
             .child(picture::shade(self.motion.shade.alpha()))

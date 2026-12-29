@@ -13,7 +13,8 @@ use crate::model::{Art, Kind, Library, Next, Remote, Title};
 use crate::text::fold;
 
 /// Each step brings the schema from its index to the next version. Never edit one that was released.
-const STEPS: [&str; 3] = [include_str!("schema.sql"), include_str!("kept.sql"), include_str!("facts.sql")];
+const STEPS: [&str; 4] =
+    [include_str!("schema.sql"), include_str!("kept.sql"), include_str!("facts.sql"), include_str!("local.sql")];
 pub(crate) const SILO: &str = "silo";
 /// Past this share a title is finished: only the credits are left.
 const FINISHED: f64 = 0.95;
@@ -299,7 +300,7 @@ impl Db {
             Mark::Seen => "seen",
         };
         self.write(|tx| {
-            tx.execute(&format!("UPDATE copy SET {column} = ?3 WHERE source = ?1 AND id = ?2"), params![SILO, id, on])?;
+            tx.execute(&format!("UPDATE copy SET {column} = ?2 WHERE id = ?1"), params![id, on])?;
             if mark == Mark::Seen {
                 // Seen or not, it is no longer in progress.
                 tx.execute("DELETE FROM progress WHERE id = ?1", [id])?;
@@ -311,7 +312,7 @@ impl Db {
 
     /// What the user thinks of a title, from 1 to 10. 0 takes it back.
     pub fn rate(&self, id: &str, rated: u8) -> Result<()> {
-        self.sql().execute("UPDATE copy SET rated = ?3 WHERE source = ?1 AND id = ?2", params![SILO, id, rated])?;
+        self.sql().execute("UPDATE copy SET rated = ?2 WHERE id = ?1", params![id, rated])?;
         Ok(())
     }
 
@@ -404,7 +405,7 @@ impl Db {
             if known == 0 {
                 // Watched last: first of the row.
                 tx.execute(
-                    "INSERT INTO resume SELECT coalesce(min(place), 1) - 1, ?1, ?2, ?3, ?4, ?5, ?6 FROM resume",
+                    "INSERT INTO resume SELECT coalesce(min(place), 0) - 1, ?1, ?2, ?3, ?4, ?5, ?6 FROM resume",
                     params![title, episode, season, number, position, duration],
                 )?;
             }
@@ -461,7 +462,8 @@ impl Db {
     /// What to go on with, in the order of the server.
     pub fn put_resume(&self, cards: &[CatalogItem]) -> Result<()> {
         self.write(|tx| {
-            tx.execute("DELETE FROM resume", [])?;
+            // The server knows nothing of what only this PC has.
+            tx.execute("DELETE FROM resume WHERE title NOT IN (SELECT id FROM copy WHERE source = 'pc')", [])?;
             let mut put = tx.prepare_cached("INSERT INTO resume VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
             for (place, card) in cards.iter().enumerate() {
                 let title = card.series_id.as_ref().unwrap_or(&card.content_id);
@@ -484,6 +486,7 @@ impl Db {
 
     /// Everything the walls and the home page show.
     pub fn read(&self) -> Result<Library> {
+        let kept = self.kept()?;
         let sql = self.sql();
         let left = lefts(&sql)?;
         let mut titles: Vec<Title> = Vec::new();
@@ -524,6 +527,37 @@ impl Db {
                 library.resume.push(place);
             }
         }
+        let mut local = sql.prepare("SELECT path, title FROM local")?;
+        for row in local.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
+            let (path, title) = row?;
+            library.paths.insert(path.into(), title);
+        }
+        // An episode plays as the one of the server when there is one: the place where it is left is the same.
+        let mut local = sql.prepare(
+            "SELECT e.series, e.path, coalesce(s.id, e.id) FROM episode e
+             LEFT JOIN copy c ON c.source = 'silo' AND c.key = e.series
+             LEFT JOIN episode s ON s.source = 'silo' AND s.series = c.id AND s.season = e.season AND s.number = e.number
+             WHERE e.source = 'pc' AND e.path IS NOT NULL",
+        )?;
+        let mut rows = local.query([])?;
+        while let Some(row) = rows.next()? {
+            library.files.insert(row.get(2)?, row.get::<_, String>(1)?.into());
+            if let Some(place) = library.find(&row.get::<_, String>(0)?) {
+                library.titles[place].here = true;
+            }
+        }
+        for copy in &kept {
+            let Some(path) = copy.path.as_ref().filter(|path| path.exists()) else { continue };
+            library.files.insert(copy.id.clone(), path.clone());
+            if let Some(&place) = by_copy.get(&copy.title) {
+                let title = &mut library.titles[place];
+                title.here = true;
+                if !title.is_series() {
+                    title.file.get_or_insert_with(|| path.clone());
+                }
+            }
+        }
+        library.kept = kept;
         Ok(library)
     }
 }
@@ -567,7 +601,11 @@ fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
     let on_silo = row.get::<_, String>(1)? == SILO;
     Ok(Title {
         id: key,
-        kind: if row.get::<_, u8>(3)? == 1 { Kind::Series } else { Kind::Film },
+        kind: match row.get::<_, u8>(3)? {
+            1 => Kind::Series,
+            2 => Kind::Video,
+            _ => Kind::Film,
+        },
         folded: Title::fold(&name, &by),
         title: name,
         by,
@@ -580,6 +618,7 @@ fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
         logo: art(row, 11)?,
         scenes: Vec::new(),
         file: row.get::<_, Option<String>>(12)?.map(Into::into),
+        here: row.get::<_, Option<String>>(12)?.is_some(),
         silo: if on_silo { Some(row.get(2)?) } else { None },
         next: None,
         wanted: row.get(13)?,
@@ -597,6 +636,7 @@ fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
 fn merge(title: &mut Title, row: &Row) -> rusqlite::Result<()> {
     let other = self::title(String::new(), row)?;
     title.file = title.file.take().or(other.file);
+    title.here |= other.here;
     title.silo = title.silo.take().or(other.silo);
     title.poster = title.poster.take().or(other.poster);
     title.backdrop = title.backdrop.take().or(other.backdrop);

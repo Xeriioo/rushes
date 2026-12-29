@@ -17,6 +17,7 @@ jiff.workspace = true
 library.workspace = true
 log.workspace = true
 mpris-server.workspace = true
+pc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 player.workspace = true

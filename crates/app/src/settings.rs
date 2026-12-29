@@ -1,6 +1,6 @@
 //! What the user chose in the settings, kept in a file next to the databases.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use player::{Player, Track, TrackKind};
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,8 @@ pub struct Settings {
     pub subtitle_size: usize,
     pub subtitle_box: bool,
     pub subtitle_yellow: bool,
+    /// The folders of this PC that hold films.
+    pub folders: Vec<PathBuf>,
     pub light: bool,
     pub reduced: bool,
     /// Size of the interface, one of [`ZOOMS`].
@@ -80,6 +82,7 @@ impl Default for Settings {
             subtitle_size: 1,
             subtitle_box: false,
             subtitle_yellow: false,
+            folders: Vec::new(),
             light: false,
             reduced: false,
             size: 1,

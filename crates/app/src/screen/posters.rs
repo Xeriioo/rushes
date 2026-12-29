@@ -57,7 +57,7 @@ impl Screen {
             _ if walled => self.motion.wall.width(),
             _ => layout::POSTER_W,
         };
-        let away = self.offline && film.file.is_none();
+        let away = self.offline && !film.here;
         let mut tile = Tile::new([b.x, b.y, b.w, b.h], b.r, image);
         tile.progress = film.progress;
         tile.bar = (8. * s, 4. * s);
