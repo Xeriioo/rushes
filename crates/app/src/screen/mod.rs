@@ -1,12 +1,15 @@
 //! The window: turns what the user does into changes of the state, and draws what the springs say.
 
+mod collections;
 mod controls;
 mod film;
+mod find;
 mod hello;
 mod home;
 mod parts;
 mod posters;
 mod preview;
+mod requests;
 mod settings;
 mod title;
 
@@ -72,6 +75,8 @@ pub struct Screen {
     motion: Motion,
     picture: Picture,
     filter: Entity<TextField>,
+    asks: requests::Page,
+    find: find::Find,
     focus: FocusHandle,
     drag: Option<Drag>,
     /// Before the backend: it is told where the film was left.
@@ -135,7 +140,7 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let home = Home::new(&library, &[], &[]);
+        let home = Home::new(&library, &[], &[], &[]);
         let (backend, news) = backend.unzip();
         let news = cx.spawn_in(window, async move |this, cx| {
             let Some(news) = news else { return };
@@ -152,9 +157,12 @@ impl Screen {
         let frame = Frame { w: size.width.into(), h: size.height.into() };
         let motion = Motion::new(&state, frame, ASPECT);
         let filter = cx.new(|cx| TextField::new(tr("Titre ou réalisateur", "Title or director"), cx));
+        let (asks, find) = (requests::Page::new(cx), find::Find::new(cx));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let subscriptions = vec![
+            cx.subscribe(&asks.field, |this: &mut Self, _, _: &Changed, cx| this.asks_typed(cx)),
+            cx.subscribe(&find.field, |this: &mut Self, _, _: &Changed, cx| this.find_typed(cx)),
             cx.subscribe(&filter, |this: &mut Self, filter, _: &Changed, cx| {
                 let query = filter.read(cx).text().to_string();
                 if query != this.state.query {
@@ -216,6 +224,8 @@ impl Screen {
             motion,
             picture: Picture::default(),
             filter,
+            asks,
+            find,
             focus,
             drag: None,
             playing: None,
@@ -270,7 +280,10 @@ impl Screen {
                 if on {
                     ui::art::retry(cx);
                 }
-                self.offline = !on;
+                let back = std::mem::replace(&mut self.offline, !on) && on;
+                if back && self.state.open && self.state.page == Page::Requests {
+                    self.look_for_requests(Duration::ZERO, cx);
+                }
                 cx.notify();
             }
             News::Session => self.keep_session(cx),
@@ -299,7 +312,10 @@ impl Screen {
         let alone = self.backend.as_ref().is_some_and(|b| b.account.as_ref().is_some_and(|a| a.server.is_none()));
         self.whole = content.whole || alone;
         let before = std::mem::replace(&mut self.library, content.library);
-        self.home = Home::new(&self.library, &content.requests, &content.calendar);
+        let chosen = self.home.collections.get(self.state.collection).map(|c| c.key.clone());
+        self.home = Home::new(&self.library, &content.collections, &content.requests, &content.calendar);
+        let chosen = chosen.and_then(|key| self.home.collections.iter().position(|c| c.key == key));
+        self.state.collection = chosen.unwrap_or(0);
         let to = |old: usize| self.library.find(&before.titles.get(old)?.id);
         // At rest on the first poster, it stays on the first: what was watched last comes there.
         let first = self.state.focus == 0 && self.state.view == View::Home && self.state.page != Page::Person;
@@ -310,6 +326,7 @@ impl Screen {
         }
         self.motion.renumber(to);
         self.picture.renumber(to);
+        self.find_again(cx);
         if matches!(self.state.view, View::Title | View::Play | View::End) && !self.page.sheet.id.is_empty() {
             self.read_again(cx);
         }
@@ -329,6 +346,7 @@ impl Screen {
         let frame = self.motion.frame;
         self.state.recent_top = home::sections(&self.home, frame).recent_top;
         self.refresh_person();
+        self.refresh_shelf();
         self.state.refresh(&self.library, &self.home.recent);
         self.refresh_cards();
         self.motion.aim(&self.state, frame, self.aspect());
@@ -362,10 +380,12 @@ impl Screen {
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.state.go(page);
         self.state.rail_open = false;
-        if page == Page::Settings {
-            self.open_section(self.state.section, cx);
-        }
         self.clear_filter(window, cx);
+        match page {
+            Page::Settings => self.open_section(self.state.section, cx),
+            Page::Requests => self.open_requests(cx),
+            _ => {}
+        }
         self.changed(cx);
     }
 
@@ -384,11 +404,13 @@ impl Screen {
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.filter.update(cx, |filter, cx| {
-            if !filter.text().is_empty() {
-                filter.set_text("", cx);
-            }
-        });
+        for field in [&self.filter, &self.asks.field] {
+            field.update(cx, |field, cx| {
+                if !field.text().is_empty() {
+                    field.set_text("", cx);
+                }
+            });
+        }
         window.focus(&self.focus, cx);
     }
 
@@ -438,11 +460,34 @@ impl Screen {
         let f = self.motion.frame;
         match self.state.page {
             Page::Films | Page::Series => layout::wall_max(self.state.list.len(), f),
-            Page::Person => layout::person_max(self.state.starring.len(), f),
+            Page::Person => layout::shelf_max(Page::Person, self.state.starring.len(), f),
+            Page::Collections => layout::shelf_max(Page::Collections, self.state.shelf.len(), f),
+            Page::Requests => layout::asks_max(self.asks.count(), f),
             Page::Home => (home::sections(&self.home, f).height - (f.h - 160.)).max(0.),
             Page::Settings => layout::drawer_max(Page::Settings, self.settings_height(), f),
             _ => 0.,
         }
+    }
+
+    /// How far the column next to the posters scrolls, when the pointer is over it.
+    fn aside_max(&self) -> Option<f32> {
+        let f = self.motion.frame;
+        let x = f32::from(self.pointer.x);
+        let max = match self.state.page {
+            Page::Collections if x < layout::LEFT + layout::NAMES_W => {
+                layout::names_max(self.home.collections.len(), f)
+            }
+            Page::Requests if x > f.w - layout::RIGHT - layout::ASIDE_W - 16. => {
+                self.asks.aside_max(f.h - f.drawer_top(Page::Requests))
+            }
+            _ => return None,
+        };
+        Some(max).filter(|max| *max > 0.)
+    }
+
+    /// Whether what ends is a drag: what is under it was not clicked.
+    fn dragged(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.axis.is_some())
     }
 
     /// Whether a click here would do something.
@@ -454,7 +499,7 @@ impl Screen {
                 let line = self.playing.as_ref().is_some_and(|p| p.line.busy());
                 line || self.state.scenes && self.motion.card_at(x, y).is_some()
             }
-            View::End => false,
+            View::End | View::Find | View::Hello => false,
             _ => self.motion.poster_at(x, y).is_some(),
         }
     }
@@ -481,6 +526,9 @@ impl Screen {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.wake(cx) {
             return;
+        }
+        if self.state.view == View::Find {
+            return self.close_find(window, cx);
         }
         window.focus(&self.focus, cx);
         self.hover = None;
@@ -802,6 +850,15 @@ impl Screen {
             return self.scroll_cards(if dx.abs() > dy.abs() { dx } else { dy }, cx);
         }
         let rested = self.last_wheel.elapsed();
+        if let Some(max) = self.aside_max().filter(|_| self.state.open) {
+            let to = (self.state.aside + dy).clamp(0., max);
+            // At its top, the wheel closes the drawer as it does elsewhere.
+            if to != self.state.aside || dy > 0. {
+                self.state.aside = to;
+                self.last_wheel = Instant::now();
+                return self.changed(cx);
+            }
+        }
         if self.state.open {
             if self.state.sy <= 0. && dy < 0. {
                 // Only a new gesture closes it, not the end of the one that reached the top.
@@ -834,16 +891,29 @@ impl Screen {
             return;
         }
         let stroke = &event.keystroke;
+        if stroke.modifiers.control && stroke.key == "k" {
+            match self.state.view {
+                View::Find => self.close_find(window, cx),
+                _ => self.open_find("", window, cx),
+            }
+            return cx.stop_propagation();
+        }
         if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
             return;
         }
-        let typing = self.filter.focus_handle(cx).is_focused(window);
+        let typing =
+            [&self.filter, &self.asks.field].into_iter().any(|field| field.focus_handle(cx).is_focused(window));
         let (view, open) = (self.state.view, self.state.open);
         match (view, stroke.key.as_str()) {
             (View::Hello, "enter") => self.hello_enter(window, cx),
             (View::Hello, "escape") => self.hello_back(window, cx),
             (View::Hello, "up" | "down") => self.hello_walk(stroke.key == "down", cx),
             (View::Hello, "tab") => self.hello_tab(window, cx),
+            (View::Find, key) => {
+                if !self.find_key(key, window, cx) {
+                    return;
+                }
+            }
             (View::Title, "escape" | "up") => self.back_up(cx),
             (View::Title, "right" | "left") => self.walk_cards(stroke.key == "right", cx),
             // A button that has the keyboard answers by itself.
@@ -859,7 +929,12 @@ impl Screen {
                 }
             }
             (View::Home, "escape") if open && self.state.page == Page::Person => self.back_up(cx),
+            (View::Home, "escape") if open && self.state.page == Page::Requests && self.leave_request(window, cx) => {}
             (View::Home, "escape") => self.close(window, cx),
+            (View::Home, "enter" | "down") if typing && self.state.page == Page::Requests => {
+                window.focus(&self.focus, cx);
+                self.requests_key("down", window, cx);
+            }
             (View::Home, "enter") if typing => {
                 if let Some(&title) = self.state.list.first() {
                     self.open_title(title, window, cx);
@@ -871,6 +946,12 @@ impl Screen {
             (View::Home, "right" | "left" | "down" | "up" | "enter") if open && self.state.page.is_wall() => {
                 self.walk(&stroke.key, window, cx);
             }
+            (View::Home, "right" | "left" | "down" | "up" | "enter") if self.state.page == Page::Collections => {
+                self.collections_key(&stroke.key, window, cx);
+            }
+            (View::Home, "right" | "left" | "down" | "up" | "enter") if self.state.page == Page::Requests => {
+                self.requests_key(&stroke.key, window, cx);
+            }
             (View::Home, "down") if !open => self.open(cx),
             (View::Home, "down") if self.state.page == Page::Settings => self.open_section(self.state.section + 1, cx),
             (View::Home, "up") if open && self.state.page == Page::Settings => {
@@ -880,11 +961,24 @@ impl Screen {
             (View::Home, "up") if open && self.state.sy > 0. => self.scroll_by(-200., cx),
             (View::Home, "up") if open => self.close(window, cx),
             (View::Home, "enter") if !self.state.row.is_empty() => self.open_title(self.state.current, window, cx),
-            (View::Home, _) if self.state.page.is_wall() && open => {
-                let letter = stroke.key_char.as_ref().filter(|c| c.chars().all(char::is_alphanumeric));
-                let Some(letter) = letter else { return };
-                self.filter.update(cx, |filter, cx| filter.set_text(letter.clone(), cx));
-                window.focus(&self.filter.focus_handle(cx), cx);
+            (View::Home | View::Title, _) => {
+                let letter = stroke.key_char.as_ref();
+                let Some(letter) = letter.filter(|c| !c.is_empty() && c.chars().all(char::is_alphanumeric)) else {
+                    return;
+                };
+                let field = match self.state.page {
+                    _ if view == View::Title || !open => None,
+                    Page::Films | Page::Series => Some(&self.filter),
+                    Page::Requests => Some(&self.asks.field),
+                    _ => None,
+                };
+                match field.cloned() {
+                    Some(field) => {
+                        field.update(cx, |field, cx| field.set_text(letter.clone(), cx));
+                        window.focus(&field.focus_handle(cx), cx);
+                    }
+                    None => self.open_find(letter, window, cx),
+                }
             }
             _ => return,
         }
@@ -956,7 +1050,9 @@ impl Render for Screen {
         }
         let moving = self.motion.step(&self.state, reduced) | self.picture.step(reduced);
         let moving = moving | self.step_film(reduced, cx) | self.preview.fading();
-        let entering = !reduced && !(self.title_in.done(600) && self.page_in.done(1300));
+        let shown = [self.asks.entered, self.find.entered, self.settings_page.entered];
+        let still = self.title_in.done(600) && self.page_in.done(1300) && shown.iter().all(|e| e.done(1000));
+        let entering = !reduced && !still;
         if moving || entering {
             window.request_animation_frame();
         }
@@ -996,6 +1092,7 @@ impl Render for Screen {
             .children(self.player_controls(window, cx))
             .child(self.rail(cx))
             .children(self.back(cx))
+            .children(self.find_panel(window, cx))
             .children(self.notice(window, cx))
             .children(self.hello_panel(window, cx))
             .children(meter::probe(started));

@@ -41,7 +41,7 @@ pub(super) struct Page {
     outputs: Vec<AudioDevice>,
     /// Changes on their way to the server. What it says meanwhile is older.
     sending: usize,
-    entered: Entrance,
+    pub entered: Entrance,
 }
 
 impl Default for Page {

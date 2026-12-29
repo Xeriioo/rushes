@@ -65,6 +65,7 @@ pub struct Content {
     pub library: Library,
     pub requests: Vec<MediaRequest>,
     pub calendar: Vec<CalendarEvent>,
+    pub collections: Vec<sync::Collection>,
     /// The server gave its whole catalog, once at least: an empty library is really empty.
     pub whole: bool,
 }
@@ -372,6 +373,7 @@ fn show(db: &Db, news: &Teller) {
             library: db.read()?,
             requests: db.note(sync::REQUESTS)?.unwrap_or_default(),
             calendar: db.note(sync::CALENDAR)?.unwrap_or_default(),
+            collections: db.note(sync::COLLECTIONS)?.unwrap_or_default(),
             whole: db.note::<Option<SystemTime>>(LISTED)?.is_some(),
         })
     };
@@ -518,6 +520,10 @@ async fn refresh(client: &Client, db: &Db, news: &Teller, stale: &Stale, all: bo
     if all {
         sync::catalog(client, db, || show(db, news)).await?;
         db.set_note(LISTED, &Some(SystemTime::now()))?;
+    }
+    // After the catalog, which has their titles.
+    if stale.lists || all {
+        warn("collections", sync::collections(client, db).await);
     }
     Ok(())
 }

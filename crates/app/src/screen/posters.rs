@@ -51,7 +51,8 @@ impl Screen {
         let image = film.poster.as_ref().and_then(|a| art::get(a, DECODED.0, DECODED.1, window, cx));
         let missing = image.is_none() && poster.caption.alpha() < 0.5;
         let caption = poster.caption.alpha();
-        let wide = if self.shown == Page::Person { layout::SHELF_W } else { layout::POSTER_W };
+        let wide =
+            if matches!(self.shown, Page::Person | Page::Collections) { layout::SHELF_W } else { layout::POSTER_W };
         let bar = (film.progress > 0.).then(|| {
             let (inset, height) = (8. * s, 4. * s);
             div()

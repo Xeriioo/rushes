@@ -15,7 +15,7 @@ use crate::i18n::tr;
 use crate::layout::{LEFT, RIGHT};
 use crate::state::{Page, View};
 
-const RAIL: [(&str, &str, &str); 8] = [
+pub(super) const RAIL: [(&str, &str, &str); 8] = [
     ("search", "Rechercher", "Search"),
     ("home", "Accueil", "Home"),
     ("film", "Films", "Movies"),
@@ -139,6 +139,8 @@ impl Screen {
         let content = match self.shown {
             Page::Home if page > 0.02 => Some(self.home_page(page, window, cx).into_any_element()),
             Page::Settings if page > 0.02 => Some(self.settings(page, window, cx)),
+            Page::Collections if page > 0.02 => Some(self.collections_page(page, window, cx)),
+            Page::Requests if page > 0.02 => Some(self.requests_page(page, window, cx)),
             Page::Person if page > 0.02 => Some(self.person_page(page, window, cx)),
             _ => None,
         };
@@ -317,8 +319,15 @@ impl Screen {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if i > 0 {
-                            this.go(Page::from_tab(i), window, cx);
+                        if this.state.view == View::Find {
+                            this.close_find(window, cx);
+                            if i == 0 {
+                                return;
+                            }
+                        }
+                        match i {
+                            0 => this.open_find("", window, cx),
+                            _ => this.go(Page::from_tab(i), window, cx),
                         }
                     }))
             }))
