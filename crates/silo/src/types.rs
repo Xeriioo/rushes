@@ -555,7 +555,7 @@ pub struct WatchTogetherRoomSnapshot {
     pub selected_content_id: Option<String>,
     #[serde(deserialize_with = "text_or_number")]
     pub selected_file_id: Option<String>,
-    /// Where the host had left the title that is chosen.
+    /// Where this party had left the title that is chosen.
     pub resume_position_seconds: Option<f64>,
     pub anchor_position_seconds: f64,
     pub anchor_updated_at: String,
@@ -795,7 +795,11 @@ pub struct PlaybackMutation {
 #[derive(Clone, Debug, Deserialize)]
 pub struct WatchDetail {
     pub content_id: String,
+    pub title: Option<String>,
     pub series_id: Option<String>,
+    pub series_title: Option<String>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
     pub versions: Vec<WatchFileVersion>,
     /// BCP 47, empty for none.
     pub effective_subtitle_language: Option<String>,

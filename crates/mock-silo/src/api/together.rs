@@ -198,21 +198,20 @@ struct SelectionInput {
     library_id: Option<String>,
 }
 
-fn chosen(app: &App, node: Node<'_>, file: Option<String>, host: &str) -> Chosen {
-    let content = node.id();
-    let progress = app.store().profile(host).progress.get(&content).copied();
-    let resume = progress.filter(|p| !p.completed).map_or(0., |p| p.position);
-    Chosen { content, file: file.or_else(|| node.file_id()), duration: app.duration_of(node), resume }
+/// The place Silo would remember is the one of this party, not of its host: a new room has none.
+fn chosen(app: &App, node: Node<'_>, file: Option<String>) -> Chosen {
+    let file = file.or_else(|| node.file_id());
+    Chosen { content: node.id(), file, duration: app.duration_of(node), resume: 0. }
 }
 
-fn choice(app: &App, viewer: &Viewer, input: SelectionInput) -> Result<Chosen, Problem> {
+fn choice(app: &App, input: SelectionInput) -> Result<Chosen, Problem> {
     let node = app.catalog.find(&input.content_id).filter(|node| node.file_id().is_some());
     let node = node.ok_or_else(|| Problem::not_found("No such film or episode."))?;
     let file = input.file_id;
     if file.as_ref().is_some_and(|f| app.catalog.find_file(f).is_none_or(|n| n.id() != input.content_id)) {
         return Err(Problem::validation("body.file_id", "invalid", "This file is not one of the title."));
     }
-    Ok(chosen(app, node, file, &viewer.profile))
+    Ok(chosen(app, node, file))
 }
 
 async fn stage(
@@ -221,7 +220,7 @@ async fn stage(
     Path(id): Path<String>,
     Payload(input): Payload<SelectionInput>,
 ) -> Result<Json<Value>, Problem> {
-    let (chosen, now) = (choice(&app, &viewer, input)?, app.room_time());
+    let (chosen, now) = (choice(&app, input)?, app.room_time());
     hosting(&app, &viewer, &id, |room| room.stage(chosen, now))
 }
 
@@ -231,7 +230,7 @@ async fn select(
     Path(id): Path<String>,
     Payload(input): Payload<SelectionInput>,
 ) -> Result<Json<Value>, Problem> {
-    let (chosen, now) = (choice(&app, &viewer, input)?, app.room_time());
+    let (chosen, now) = (choice(&app, input)?, app.room_time());
     hosting(&app, &viewer, &id, |room| {
         room.select(chosen, now);
         Ok(())
@@ -298,7 +297,7 @@ async fn source_fallback(
     }
     let node = app.catalog.find_file(&input.failed_file_id).ok_or_else(|| Problem::not_found("No such file."))?;
     let other = [node.file_id(), node.small_file_id()].into_iter().flatten().find(|f| *f != input.failed_file_id);
-    let other = other.map(|file| chosen(&app, node, Some(file), &viewer.profile));
+    let other = other.map(|file| chosen(&app, node, Some(file)));
     let now = app.room_time();
     inside(&app, &headers, &viewer, &id, |room| {
         if room.revision() != input.selection_revision {
@@ -530,18 +529,18 @@ pub(crate) async fn watch_rooms(app: Arc<App>) {
     loop {
         tick.tick().await;
         let now = app.room_time();
-        let finished: Vec<(String, String, String)> = {
+        let finished: Vec<(String, String)> = {
             let mut store = app.store();
             store.rooms.retain(|_, room| room.tick(now));
             let over = store.rooms.values().filter(|room| room.finished(now));
-            over.filter_map(|r| Some((r.id.clone(), r.host.clone(), r.chosen.as_ref()?.content.clone()))).collect()
+            over.filter_map(|r| Some((r.id.clone(), r.chosen.as_ref()?.content.clone()))).collect()
         };
-        for (id, host, content) in finished {
+        for (id, content) in finished {
             // The next episode is put forward, and waits for the host.
             let next = app.catalog.find(&content).and_then(|node| match node {
                 Node::Episode(title, season, number) => {
                     let after = Node::Episode(title, season, number + 1);
-                    app.catalog.find(&after.id()).map(|node| chosen(&app, node, None, &host))
+                    app.catalog.find(&after.id()).map(|node| chosen(&app, node, None))
                 }
                 _ => None,
             });

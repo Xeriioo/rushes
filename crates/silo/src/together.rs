@@ -92,6 +92,18 @@ pub enum Action {
     Seek,
 }
 
+/// What the others are told of a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Deed {
+    Joined,
+    Left,
+    Play,
+    Pause,
+    #[serde(alias = "skip_intro", alias = "skip_recap")]
+    Seek,
+}
+
 /// What a member says to the room.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -170,6 +182,11 @@ pub enum Heard {
     Room(Box<WatchTogetherRoomSnapshot>),
     Command(Command),
     Clock(ServerClock),
+    /// Somebody else did this to the film.
+    Did {
+        who: String,
+        what: Deed,
+    },
     /// The room refused what was asked.
     Refused,
 }
@@ -467,6 +484,10 @@ fn read(text: &str, clock: &mut Clock) -> Option<Frame> {
             reason: Option<String>,
         },
         ConnectionReplaced,
+        RoomActivity {
+            actor_name: String,
+            action: Deed,
+        },
         Error {},
         #[serde(other)]
         Other,
@@ -500,6 +521,7 @@ fn read(text: &str, clock: &mut Clock) -> Option<Frame> {
         Raw::RoomClosed { reason } if reason.as_deref() == Some("host_left") => Frame::Over(Over::HostLeft),
         Raw::RoomClosed { .. } => Frame::Over(Over::Ended),
         Raw::ConnectionReplaced => Frame::Over(Over::Replaced),
+        Raw::RoomActivity { actor_name, action } => Frame::Heard(Heard::Did { who: actor_name, what: action }),
         Raw::Error {} => Frame::Heard(Heard::Refused),
         Raw::Other => return None,
     })
@@ -695,8 +717,9 @@ mod tests {
         seat.until(|h| matches!(h, Heard::Lost).then_some(())).await;
         seat.connected().await;
         seat.says.send(Say::AttachSession { session_id: session.clone() }).unwrap();
-        // It is told again what it may have missed.
-        assert_eq!(seat.order(|_| true).await.position, 600.);
+        // It is told again what it may have missed: the room may have gone on without it.
+        let missed = seat.order(|_| true).await.position;
+        assert!((600. ..602.).contains(&missed), "{missed}");
 
         room.close().await.unwrap();
         assert_eq!(seat.over.await.unwrap(), Over::Ended);
