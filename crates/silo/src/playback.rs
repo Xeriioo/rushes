@@ -471,7 +471,11 @@ mod tests {
     use crate::{Proof, Url};
 
     async fn ready() -> (Mock, Client, String) {
-        let mock = Mock::start(Options::default()).unwrap();
+        ready_with(Options::default()).await
+    }
+
+    async fn ready_with(options: Options) -> (Mock, Client, String) {
+        let mock = Mock::start(options).unwrap();
         let client = Client::new(Url::parse(&mock.url()).unwrap(), None, None, || {}).unwrap();
         client.sign_in(mock_silo::USERNAME, mock_silo::PASSWORD).await.unwrap();
         let client = client.acting_as(Some(Proof { id: "pr-camille".into(), token: None }));
@@ -496,7 +500,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_film_is_played_and_its_place_is_kept() {
-        let (_mock, client, file) = ready().await;
+        // The films are not on every machine that runs this.
+        let films = std::env::temp_dir().join(format!("rushes-films-{}", uuid().unwrap()));
+        std::fs::create_dir_all(&films).unwrap();
+        for name in ["h264-4k24.mkv", "hevc10-4k24.mkv"] {
+            std::fs::write(films.join(name), [7; 4096]).unwrap();
+        }
+        let (_mock, client, file) = ready_with(Options { media_dir: films.clone(), ..Options::default() }).await;
         let mut attempt = playing(start(&client, &file, 42.).await);
         assert!(attempt.is_original() && attempt.reaches(3.));
         assert_eq!(attempt.plan.timeline.player_start_seconds, 42.);
@@ -504,6 +514,7 @@ mod tests {
         assert!(url.starts_with(client.base().as_str()));
         // No session with it: the address is enough.
         assert!(reqwest::get(&url).await.unwrap().status().is_success());
+        std::fs::remove_dir_all(&films).unwrap();
         attempt.report(50., false).await.unwrap();
         attempt.report(61.5, false).await.unwrap();
         assert_eq!(left_at(&client).await, Some(61.5));
