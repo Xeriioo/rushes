@@ -319,10 +319,11 @@ fn second_shown(input: &str, at: f64) -> u32 {
 }
 
 /// The second written on the first frame mpv shows when it opens `url` at `at`, which is how the app opens a stream.
-fn second_played(url: &str, at: f64) -> u32 {
+fn second_played(url: &str, at: f64, options: &[&str]) -> u32 {
     let out = std::env::temp_dir().join(format!("rushes-frame-{}", uuid().unwrap()));
     let mut command = Command::new("mpv");
     command.args(["--no-config", "--really-quiet", "--ao=null", "--hwdec=no", "--network-timeout=60"]);
+    command.args(options);
     command.args(["--vo=image", "--frames=1", &format!("--vo-image-outdir={}", text(&out))]);
     let done = command.args([&format!("--start={at}"), url]).output().unwrap();
     let said = unsigned(&String::from_utf8_lossy(&done.stdout));
@@ -331,6 +332,16 @@ fn second_played(url: &str, at: f64) -> u32 {
     let shown = second_shown(text(&frame), 0.);
     std::fs::remove_dir_all(out).unwrap();
     shown
+}
+
+/// Kind, time and flags of the first packets: where a stream says it begins.
+fn first_packets(input: &str) -> String {
+    let mut command = Command::new("ffprobe");
+    command.args(["-v", "error"]);
+    input_options(&mut command, input);
+    command.args(["-show_entries", "packet=codec_type,pts_time,flags", "-of", "csv=p=0"]);
+    let done = command.args(["-read_intervals", "%+#4", input]).output().unwrap();
+    String::from_utf8_lossy(&done.stdout).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Codec of the video and of the audio.
@@ -405,9 +416,21 @@ async fn delivers(label: &str, attempt: &Attempt, position: f64) {
     assert_eq!(probe(&url), ("h264".into(), "aac".into()), "{label}");
     let film_time = line.player_start_seconds + line.timeline_offset_seconds;
     assert!(near(film_time, position), "{label}: the timeline says {film_time}, asked {position}");
-    let shown = second_played(&url, line.player_start_seconds);
+    let shown = second_played(&url, line.player_start_seconds, &[]);
     let jumped = second_shown(&url, line.player_start_seconds);
     println!("{label}: asked {position}, mpv shows {shown}, ffmpeg jumping there shows {jumped}");
+    let base = Url::parse(&url).unwrap();
+    if base.path().ends_with(".m3u8") {
+        let earlier = second_played(&url, line.player_start_seconds, &["--hr-seek-demuxer-offset=2"]);
+        println!("{label}: mpv seeking 2 s earlier in the stream shows {earlier}");
+        println!("{label}: the stream begins {}", first_packets(&url));
+        // Segments are 2 s long: whether the one for this position holds it.
+        let number = (position / 2.) as u32;
+        let mut segment = base.join(&format!("segment/seg_{number:05}.ts")).unwrap();
+        segment.set_query(base.query());
+        let holds = second_shown(segment.as_str(), 0.);
+        println!("{label}: segment {number} shows {holds}, begins {}", first_packets(segment.as_str()));
+    }
     assert!(near(f64::from(shown), position), "{label}: asked {position}, mpv shows {shown}");
 }
 
@@ -469,7 +492,7 @@ async fn direct_play_is_the_file_itself_without_a_session_header() {
     let answer = reqwest::Client::new().get(&url).header(RANGE, "bytes=1000-4999").send().await.unwrap();
     assert_eq!(answer.status().as_u16(), 206);
     assert_eq!(answer.bytes().await.unwrap(), &std::fs::read(&film.path).unwrap()[1000..5000]);
-    assert_eq!(second_played(&url, 42.5), 42);
+    assert_eq!(second_played(&url, 42.5, &[]), 42);
     attempt.stop(0.).await.unwrap();
 }
 
