@@ -65,6 +65,11 @@ impl Player {
         let mut opts: Vec<String> = Vec::new();
         if let Some(start) = req.start.filter(|s| *s > 0.0) {
             opts.push(format!("start={start}"));
+            // mpv may open HLS one segment of 2 s late. Nearer to the beginning, the same option makes it later still.
+            let path = req.url.split('?').next().unwrap_or_default();
+            if start >= 2.0 && path.ends_with(".m3u8") {
+                opts.push("hr-seek-demuxer-offset=2".into());
+            }
         }
         opts.push(format!("pause={}", yes_no(req.paused)));
         if let Some(audio) = req.audio {
