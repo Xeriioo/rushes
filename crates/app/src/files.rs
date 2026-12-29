@@ -287,6 +287,10 @@ impl Files {
         if self.library.is_none() {
             return self.waiting.extend(files);
         }
+        // The ones that waited for a library: often none.
+        if files.is_empty() {
+            return;
+        }
         let prober = Prober::default();
         let mut opened = None;
         for file in files {
