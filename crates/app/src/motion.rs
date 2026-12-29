@@ -94,6 +94,7 @@ pub struct Motion {
     pub hello: Spring,
     pub grip: Spring,
     pub page: Spring,
+    pub sample: Spring,
     pub sx: Spring,
     pub sy: Spring,
     /// How far the closed drawer is dragged: posters of the row ride on it.
@@ -145,6 +146,7 @@ impl Motion {
             hello: fade(g.hello),
             grip: fade(g.grip),
             page: fade(g.page),
+            sample: fade(g.sample),
             sx: Spring::px(state.sx, Tune::SCROLL),
             sy: Spring::px(state.sy, Tune::SCROLL),
             lift: Spring::px(0., Tune::DRAWER),
@@ -250,6 +252,7 @@ impl Motion {
             (&mut self.hello, g.hello),
             (&mut self.grip, g.grip),
             (&mut self.page, g.page),
+            (&mut self.sample, g.sample),
         ] {
             spring.goal = goal;
         }
@@ -366,6 +369,7 @@ impl Motion {
             &mut self.hello,
             &mut self.grip,
             &mut self.page,
+            &mut self.sample,
             &mut self.lift,
         ]) {
             moving |= spring.step(dt, reduced);

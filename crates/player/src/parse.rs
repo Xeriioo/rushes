@@ -3,7 +3,7 @@
 use serde::Deserialize;
 
 use crate::error::Result;
-use crate::types::{Chapter, Track, TrackKind};
+use crate::types::{AudioDevice, Chapter, Track, TrackKind};
 
 #[derive(Deserialize)]
 struct RawTrack {
@@ -72,6 +72,11 @@ pub fn parse_chapters(json: &str) -> Result<Vec<Chapter>> {
     Ok(raw.into_iter().map(|c| Chapter { title: c.title, time: c.time }).collect())
 }
 
+/// Parse `audio-device-list`.
+pub fn parse_devices(json: &str) -> Result<Vec<AudioDevice>> {
+    Ok(serde_json::from_str(json)?)
+}
+
 /// Dolby Vision profile of the selected video track, if any.
 pub fn dolby_vision_profile(tracks: &[Track]) -> Option<i64> {
     tracks.iter().find(|t| t.kind == TrackKind::Video && t.selected).and_then(|t| t.dolby_vision_profile)
@@ -104,6 +109,13 @@ mod tests {
         assert_eq!(c[0].title, "Intro");
         assert_eq!(c[1].title, "");
         assert!((c[1].time - 61.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn parses_outputs() {
+        let json = r#"[{"name":"auto","description":"Autoselect device"},{"name":"pulse/a.b","description":"Casque"}]"#;
+        let found = parse_devices(json).unwrap();
+        assert_eq!((found.len(), found[1].name.as_str(), found[1].description.as_str()), (2, "pulse/a.b", "Casque"));
     }
 
     #[test]

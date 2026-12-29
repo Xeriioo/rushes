@@ -10,7 +10,8 @@ use library::db::Mark;
 use library::sync;
 use library::{Art, Db, Library, Remote};
 use serde::{Deserialize, Serialize};
-use silo::types::{CalendarEvent, MediaRequest};
+use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
+use silo::types::{CalendarEvent, EffectiveSettingValue, MediaRequest};
 use silo::{Change, Client, Proof, Tokens, Url};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -42,6 +43,8 @@ pub enum News {
     Locked,
     /// The library of this PC cannot be opened.
     Unreadable,
+    /// What the server knows of how the profile listens and reads.
+    Habits(Vec<EffectiveSettingValue>),
 }
 
 /// Where the work for one library tells its news.
@@ -211,6 +214,10 @@ impl Backend {
         }
     }
 
+    pub fn settings_file(&self) -> PathBuf {
+        self.paths.data.join("settings.json")
+    }
+
     /// Whether `news` are about the library on screen.
     pub fn is_current(&self, library: u32) -> bool {
         library == self.news.library
@@ -307,6 +314,14 @@ impl Backend {
         self.set_client(self.client.as_ref().map(|client| client.acting_as(None)));
     }
 
+    /// The user signed out: nothing is known any more. What was read stays on the disk for the next time.
+    pub fn forget(&mut self) {
+        self.stop();
+        self.set_client(None);
+        self.set_account(None);
+        self.open_database();
+    }
+
     /// Only the files of this PC from now on.
     pub fn leave_server(&mut self) {
         self.stop();
@@ -332,7 +347,8 @@ impl Backend {
         self.service = Some(runtime.spawn(serve(client.clone(), db.clone(), self.news.clone())));
     }
 
-    fn stop(&mut self) {
+    /// Nothing is read from the server any more.
+    pub fn stop(&mut self) {
         if let Some(service) = self.service.take() {
             service.abort();
         }
@@ -487,6 +503,10 @@ async fn refresh(client: &Client, db: &Db, news: &Teller, stale: &Stale, all: bo
     }
     if stale.lists {
         warn("lists", sync::lists(client, db).await);
+        match client.settings(&[AUDIO_LANGUAGE, SUBTITLE_MODE]).await {
+            Ok(habits) => news.send(News::Habits(habits)),
+            Err(error) => log::warn!("habits not up to date: {error}"),
+        }
     }
     if stale.news {
         warn("requests", sync::requests(client, db).await);

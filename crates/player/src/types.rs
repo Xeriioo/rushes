@@ -2,6 +2,16 @@
 
 use crate::hdr::HdrKind;
 
+/// An output of the sound.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct AudioDevice {
+    /// As mpv names it: `pipewire/alsa_output.pci-0000_00_1f.3.analog-stereo`.
+    pub name: String,
+    /// As the user knows it.
+    #[serde(default)]
+    pub description: String,
+}
+
 /// Kind of a media track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {

@@ -250,7 +250,10 @@ fn languages(codes: &[String]) -> String {
             names.push(name);
         }
     }
-    let text = names.join(", ");
+    capital(&names.join(", "))
+}
+
+pub fn capital(text: &str) -> String {
     let mut letters = text.chars();
     letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
 }

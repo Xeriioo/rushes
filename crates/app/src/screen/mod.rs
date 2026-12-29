@@ -7,6 +7,7 @@ mod home;
 mod parts;
 mod posters;
 mod preview;
+mod settings;
 mod title;
 
 use std::time::{Duration, Instant};
@@ -31,8 +32,10 @@ use crate::layout::{self, Frame, resist};
 use crate::meter;
 use crate::motion::Motion;
 use crate::picture::{self, Picture};
+use crate::settings::Settings;
 use crate::state::{Page, State, View};
 use hello::{Hello, Step};
+pub(crate) use settings::SUBTITLES;
 
 /// The pointer rests this long on a poster before the picture follows.
 const HOVER: Duration = Duration::from_millis(110);
@@ -54,6 +57,8 @@ pub struct Screen {
     /// None with the sample content.
     backend: Option<Backend>,
     hello: Hello,
+    settings: Settings,
+    settings_page: settings::Page,
     /// The server does not answer.
     offline: bool,
     /// Everything there is was read, once at least.
@@ -126,6 +131,7 @@ impl Screen {
     pub fn new(
         library: Library,
         backend: Option<(Backend, flume::Receiver<Told>)>,
+        settings: Settings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -139,7 +145,7 @@ impl Screen {
                 }
             }
         });
-        let mut state = State { row: home.row(), ..Default::default() };
+        let mut state = State { row: home.row(), fill: settings.fill, ..Default::default() };
         state.focus(0);
         state.list = home.recent.clone();
         let size = window.viewport_size();
@@ -199,6 +205,8 @@ impl Screen {
             home,
             backend,
             hello: Hello::new(cx),
+            settings,
+            settings_page: settings::Page::default(),
             offline: false,
             whole: true,
             trouble: None,
@@ -233,6 +241,7 @@ impl Screen {
             _idle: idle,
             _news: news,
         };
+        screen.dress(window, cx);
         screen.changed(cx);
         screen.resume_session(window, cx);
         screen
@@ -267,6 +276,7 @@ impl Screen {
             News::Session => self.keep_session(cx),
             News::SignedOut => self.session_ended(Step::Browser, window, cx),
             News::Locked => self.session_ended(Step::Pin, window, cx),
+            News::Habits(habits) => self.hear_habits(&habits, cx),
             News::Unreadable => self.complain(
                 tr("La bibliothèque de ce PC ne s’ouvre pas.", "The library on this PC cannot be opened."),
                 cx,
@@ -352,6 +362,9 @@ impl Screen {
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.state.go(page);
         self.state.rail_open = false;
+        if page == Page::Settings {
+            self.open_section(self.state.section, cx);
+        }
         self.clear_filter(window, cx);
         self.changed(cx);
     }
@@ -427,6 +440,7 @@ impl Screen {
             Page::Films | Page::Series => layout::wall_max(self.state.list.len(), f),
             Page::Person => layout::person_max(self.state.starring.len(), f),
             Page::Home => (home::sections(&self.home, f).height - (f.h - 160.)).max(0.),
+            Page::Settings => layout::drawer_max(Page::Settings, self.settings_height(), f),
             _ => 0.,
         }
     }
@@ -858,6 +872,10 @@ impl Screen {
                 self.walk(&stroke.key, window, cx);
             }
             (View::Home, "down") if !open => self.open(cx),
+            (View::Home, "down") if self.state.page == Page::Settings => self.open_section(self.state.section + 1, cx),
+            (View::Home, "up") if open && self.state.page == Page::Settings => {
+                self.open_section(self.state.section.saturating_sub(1), cx);
+            }
             (View::Home, "down") => self.scroll_by(200., cx),
             (View::Home, "up") if open && self.state.sy > 0. => self.scroll_by(-200., cx),
             (View::Home, "up") if open => self.close(window, cx),
@@ -971,6 +989,7 @@ impl Render for Screen {
             .child(self.title_block(window, cx))
             .child(self.drawer(window, cx))
             .child(self.posters(window, cx))
+            .children(self.sample(window, cx))
             .children(self.cards(window, cx))
             .children(self.flying_card(window, cx))
             .children(self.next_block(cx))

@@ -108,11 +108,11 @@ impl Screen {
     fn to_preview(&self, cx: &Context<Self>) -> Option<(String, PathBuf, f64)> {
         let seen = matches!(self.state.view, View::Home | View::Title) && !self.state.open;
         let away = self.preview.away.is_some_and(|since| since.elapsed() > AWAY);
-        if !seen || away || self.preview.battery || cx.reduce_motion() {
+        if !seen || away || self.preview.battery || !self.settings.animate || cx.reduce_motion() {
             return None;
         }
         let title = self.library.titles.get(self.state.current)?;
-        let share = if title.progress > 0. { title.progress } else { INSIDE };
+        let share = if title.progress > 0. && self.settings.resume { title.progress } else { INSIDE };
         Some((title.id.clone(), title.file.clone()?, f64::from(share * title.minutes) * 60.))
     }
 

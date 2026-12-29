@@ -14,7 +14,7 @@ use ui::{Button, Look, TextField, art};
 
 use super::Screen;
 use crate::NAME;
-use crate::backend::{Account, Session, Who};
+use crate::backend::{Account, Content, Session, Who};
 use crate::i18n::tr;
 use crate::state::View;
 
@@ -22,6 +22,8 @@ const WIDTH: f32 = 500.;
 const PAD: f32 = 32.;
 const TOP: f32 = 28.;
 const GAP: f32 = 10.;
+/// How long the server has to answer that a session is over.
+const SIGN_OUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Step {
@@ -112,7 +114,7 @@ fn explain(error: &Error) -> String {
 }
 
 /// As the user sees it: `silo.example.org`, or with its port.
-fn host(server: &Url) -> String {
+pub(super) fn host(server: &Url) -> String {
     let name = server.host_str().unwrap_or_default();
     server.port().map_or_else(|| name.to_owned(), |port| format!("{name}:{port}"))
 }
@@ -121,7 +123,7 @@ impl Screen {
     /// Shows the sign-in from the step that makes sense.
     pub(super) fn greet(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
         self.state.view = View::Hello;
-        self.state.open = false;
+        self.state.close_drawer();
         if let Some(account) = self.backend.as_ref().and_then(|b| b.account.as_ref()) {
             self.hello.server = account.server.as_ref().and_then(|s| Url::parse(s).ok());
             self.hello.chosen = account.profile.clone();
@@ -337,6 +339,54 @@ impl Screen {
         });
     }
 
+    /// Lists the profiles while the one that watches stays: giving up leads back to its library.
+    pub(super) fn change_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else { return };
+        self.greet(Step::Profiles, window, cx);
+        self.hello.profiles.clear();
+        self.ask(async move { client.profiles().await }, window, cx, |this, profiles, _, _| {
+            this.hello.profiles = profiles;
+            this.hello.entered = Entrance::now();
+        });
+    }
+
+    /// Ends the session, on the server too when it answers, and forgets it here.
+    pub(super) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((client, backend)) = self.client().zip(self.backend.as_mut()) else { return };
+        backend.stop();
+        let left = backend.run(async move { tokio::time::timeout(SIGN_OUT, client.sign_out()).await.is_ok() });
+        self.show(Content::default(), cx);
+        self.state.close_drawer();
+        self.greet(Step::Server, window, cx);
+        self.hello.busy = true;
+        self.hello.task = Some(cx.spawn_in(window, async move |this, cx| {
+            if left.await != Some(true) {
+                log::warn!("the server does not know that the session is over");
+            }
+            // The keyring names its entry after the server: it is erased while the server is still known.
+            let erased = this.update(cx, |this, cx| {
+                let before = std::mem::replace(&mut this.hello.keeping, Task::ready(()));
+                (before, this.erase_session(cx))
+            });
+            if let Ok((before, erased)) = erased {
+                before.await;
+                if let Some(Err(error)) = erased.await {
+                    log::warn!("the session cannot be erased from the keyring: {error}");
+                }
+            }
+            _ = this.update_in(cx, |this, window, cx| {
+                if let Some(backend) = &mut this.backend {
+                    backend.forget();
+                }
+                (this.hello.server, this.hello.chosen, this.hello.ended) = (None, None, None);
+                this.offline = false;
+                // Something may have been on its way.
+                this.show(Content::default(), cx);
+                this.step(Step::Server, window, cx);
+            });
+        }));
+    }
+
     fn choose(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
         self.hello.chosen = Some(Who { id: profile.id.clone(), name: profile.name });
         if profile.has_pin {
@@ -454,6 +504,20 @@ impl Screen {
                 log::warn!("the session cannot be kept in the keyring: {error}");
             }
         });
+    }
+
+    /// Whatever the session became, nothing is left of it.
+    fn erase_session(&self, cx: &mut Context<Self>) -> Task<Option<gpui::Result<()>>> {
+        let Some(backend) = &self.backend else { return Task::ready(None) };
+        if let Some(file) = backend.session_file() {
+            if let Err(error) = std::fs::remove_file(file) {
+                log::debug!("session file: {error}");
+            }
+            return Task::ready(None);
+        }
+        let Some(client) = &backend.client else { return Task::ready(None) };
+        let erased = cx.delete_credentials(client.base().as_ref());
+        cx.background_executor().spawn(async move { Some(erased.await) })
     }
 
     fn write_session(&self, cx: &mut Context<Self>) -> Option<Task<gpui::Result<()>>> {

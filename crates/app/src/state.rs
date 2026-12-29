@@ -129,6 +129,10 @@ pub struct State {
     /// Scroll of the cards of the title page, and the one under the pointer.
     pub tx: f32,
     pub hot_card: Option<usize>,
+    /// Section of the settings.
+    pub section: usize,
+    /// The film covers the window, without black bars.
+    pub fill: bool,
     /// Whose page is open, and their titles.
     pub person: Option<String>,
     pub starring: Vec<usize>,

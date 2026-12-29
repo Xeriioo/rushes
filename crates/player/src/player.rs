@@ -11,8 +11,8 @@ use crate::error::{PlayerError, Result};
 use crate::hdr::HdrKind;
 use crate::header::{check_media_url, encode_header_fields};
 use crate::options;
-use crate::parse::{parse_chapters, parse_tracks};
-use crate::types::{Chapter, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, VideoParams};
+use crate::parse::{parse_chapters, parse_devices, parse_tracks};
+use crate::types::{AudioDevice, Chapter, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, VideoParams};
 
 /// Handle to one mpv core running on its own event thread.
 ///
@@ -163,6 +163,11 @@ impl Player {
         let af = options::audio_filter(normalize, centre_boost_percent);
         self.core.set_property("af", af.as_str())?;
         Ok(())
+    }
+
+    /// The outputs of the sound, to be asked from another thread than the one of the interface.
+    pub fn outputs(&self) -> Outputs {
+        Outputs(self.core.clone())
     }
 
     /// Deinterlacing: off, inverse telecine (film) or plain deinterlacing (video).
@@ -316,6 +321,32 @@ impl Player {
         Some(params)
     }
 }
+
+/// Where the sound goes. Each call waits for the sound server: never on the thread of the interface.
+#[derive(Clone)]
+pub struct Outputs(Arc<Mpv>);
+
+impl Outputs {
+    /// The first one is the choice of the desktop.
+    pub fn list(&self) -> Result<Vec<AudioDevice>> {
+        parse_devices(&self.0.get_property::<String>("audio-device-list")?)
+    }
+
+    /// Plays on the output mpv calls `name`, or on the one of the desktop when it is not there any more: mpv would play
+    /// without sound otherwise.
+    pub fn choose(&self, name: &str) -> Result<()> {
+        let there = name == DESKTOP || self.list()?.iter().any(|d| d.name == name);
+        let name = if there { name } else { DESKTOP };
+        // Setting it again would cut the sound for a moment.
+        if self.0.get_property::<String>("audio-device")? != name {
+            self.0.set_property("audio-device", name)?;
+        }
+        Ok(())
+    }
+}
+
+/// Name of the output the desktop chooses.
+const DESKTOP: &str = "auto";
 
 fn yes_no(b: bool) -> &'static str {
     if b { "yes" } else { "no" }

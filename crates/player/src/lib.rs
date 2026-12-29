@@ -24,5 +24,7 @@ pub use error::{PlayerError, Result};
 pub use hdr::HdrKind;
 pub use header::encode_header_fields;
 pub use parse::{parse_chapters, parse_tracks};
-pub use player::Player;
-pub use types::{Chapter, EndReason, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, TrackKind, VideoParams};
+pub use player::{Outputs, Player};
+pub use types::{
+    AudioDevice, Chapter, EndReason, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, TrackKind, VideoParams,
+};

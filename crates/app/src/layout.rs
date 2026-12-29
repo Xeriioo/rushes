@@ -1,6 +1,7 @@
 //! Where everything is. A pure function of the state and of the window: the motion follows, screens never decide.
 //! Numbers are those of the prototype at 1440 × 900 (design/DESIGN.md), anchored to the edge they belong to.
 
+use crate::screen::SUBTITLES;
 use crate::state::{Page, State, Strip, View};
 
 pub const LEFT: f32 = 100.;
@@ -17,6 +18,11 @@ const WALL_TOP: f32 = 232.;
 const PEEK: f32 = 232.;
 const OPEN_TOP: f32 = 148.;
 const SETTINGS_TOP: f32 = 300.;
+/// Settings: height of a section in the list, left edge of the lines, their width and their height.
+pub const SETTINGS_TAB: f32 = 40.;
+pub const SETTINGS_LEFT: f32 = 290.;
+pub const SETTINGS_W: f32 = 800.;
+pub const SETTINGS_ROW: f32 = 60.;
 /// Collections and people: larger posters, four per row.
 pub const SHELF_W: f32 = 190.;
 const SHELF_SCALE: f32 = SHELF_W / POSTER_W;
@@ -45,7 +51,8 @@ impl Frame {
     }
 
     pub fn drawer_top(self, page: Page) -> f32 {
-        if page == Page::Settings { SETTINGS_TOP } else { OPEN_TOP }
+        // In a small window the lines matter more than the picture.
+        if page == Page::Settings { SETTINGS_TOP.min(self.h - 600.).max(OPEN_TOP) } else { OPEN_TOP }
     }
 
     pub fn drawer_rest(self) -> f32 {
@@ -89,6 +96,8 @@ pub struct Goals {
     pub hello: f32,
     pub grip: f32,
     pub page: f32,
+    /// The line that shows what the settings of the subtitles do.
+    pub sample: f32,
 }
 
 /// `aspect` is width over height of the film.
@@ -109,7 +118,10 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
     };
     let picture = if play {
         let room = if s.scenes { f.h - 300. } else { f.h };
-        let h = (f.w / aspect).min(room - if s.scenes { 64. } else { 0. });
+        let h = match s.fill && !s.scenes {
+            true => (f.w / aspect).max(room),
+            false => (f.w / aspect).min(room - if s.scenes { 64. } else { 0. }),
+        };
         let w = h * aspect;
         Box2 { x: (f.w - w) / 2., y: (room - h) / 2., w, h, r: if s.scenes { 14. } else { 0. } }
     } else if end {
@@ -149,6 +161,7 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         hello: show(s.view == View::Hello),
         grip: show(!(title || s.scenes)),
         page: show(home && s.open),
+        sample: show(home && s.open && s.page == Page::Settings && s.section == SUBTITLES),
     }
 }
 
@@ -320,6 +333,11 @@ pub fn person_max(count: usize, f: Frame) -> f32 {
 
 fn person_columns(f: Frame) -> usize {
     (((f.content() - 310. + 16.) / SHELF_PITCH) as usize).max(1)
+}
+
+/// How far a page of this height scrolls in the open drawer.
+pub fn drawer_max(page: Page, height: f32, f: Frame) -> f32 {
+    (height - (f.h - f.drawer_top(page))).max(0.)
 }
 
 /// Past a limit, the finger moves more than the object.
