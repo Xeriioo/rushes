@@ -21,6 +21,7 @@ gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "f
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
 
 anyhow = "1"
+ashpd = { version = "0.13.13", default-features = false, features = ["inhibit", "async-io"] }
 env_logger = "0.11"
 flume = "0.12"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -31,6 +32,7 @@ libmpv2 = "7.0.1"
 libloading = "0.8"
 libmpv2-sys = "4.0.1"
 log = "0.4"
+mpris-server = { version = "0.11.0", default-features = false }
 url = "2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream", "gzip"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

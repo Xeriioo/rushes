@@ -1,0 +1,245 @@
+//! The film of the picture, silent, behind the home screen and the page of a title. It leaves no trace: nothing here
+//! writes where it is. For now only the files of this PC, see docs/silo.md.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Task};
+use player::{LoadRequest, PlayerEvent};
+
+use super::{Screen, film};
+use crate::engine::Engine;
+use crate::state::View;
+
+/// The picture rests this long on a title before its film starts.
+const WAIT: Duration = Duration::from_millis(900);
+/// The window can be left this long before the film behind it stops.
+const AWAY: Duration = Duration::from_secs(30);
+/// Unused, mpv and its buffers are given back after this long.
+const SPARE: Duration = Duration::from_secs(60);
+/// Where a film that was never started is shown from: its first minutes are logos on black.
+const INSIDE: f32 = 0.1;
+/// The page of a title shows a picture a little wider than the window.
+const MARGIN: f32 = 100.;
+
+pub(super) struct Preview {
+    engine: Option<Engine>,
+    /// The title it is for, whether its film started or not.
+    of: Option<String>,
+    aspect: Option<f32>,
+    size: (u32, u32),
+    /// The last frame that is not of this film, and when the first one of it came.
+    before: u64,
+    shown: Option<Instant>,
+    /// When the engine was last of use.
+    used: Instant,
+    /// When the window was left.
+    pub away: Option<Instant>,
+    battery: bool,
+    start: Task<()>,
+    _listen: Vec<Task<()>>,
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            engine: None,
+            of: None,
+            aspect: None,
+            size: (0, 0),
+            before: 0,
+            shown: None,
+            used: Instant::now(),
+            away: None,
+            battery: false,
+            start: Task::ready(()),
+            _listen: Vec::new(),
+        }
+    }
+}
+
+impl Preview {
+    pub fn picture(&self) -> Option<(stage::Picture, f32)> {
+        let shown = self.shown?;
+        let picture = self.engine.as_ref()?.film()?.picture()?;
+        Some((picture, (shown.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.)))
+    }
+
+    pub fn fading(&self) -> bool {
+        self.shown.is_some_and(|since| since.elapsed() < film::FADE)
+    }
+
+    /// Gives mpv to a film that is really watched.
+    pub fn take_engine(&mut self) -> Option<Engine> {
+        (self.of, self.shown, self.start) = (None, None, Task::ready(()));
+        self._listen.clear();
+        self.engine.take()
+    }
+
+    /// Takes it back: the next film starts sooner.
+    pub fn keep_engine(&mut self, engine: Option<Engine>) {
+        if let Some(engine) = engine {
+            engine.tell(|p| p.stop());
+            (self.engine, self.used, self.size) = (Some(engine), Instant::now(), (0, 0));
+        }
+    }
+
+    fn sequence(&self) -> u64 {
+        self.engine.as_ref().and_then(|e| e.film()).and_then(|f| f.picture()).map_or(0, |p| p.sequence())
+    }
+}
+
+impl Screen {
+    /// The title whose film can run behind the picture, its file, and the second to start at.
+    fn to_preview(&self, cx: &Context<Self>) -> Option<(String, PathBuf, f64)> {
+        let seen = matches!(self.state.view, View::Home | View::Title) && !self.state.open;
+        let away = self.preview.away.is_some_and(|since| since.elapsed() > AWAY);
+        if !seen || away || self.preview.battery || cx.reduce_motion() {
+            return None;
+        }
+        let title = self.library.titles.get(self.state.current)?;
+        let share = if title.progress > 0. { title.progress } else { INSIDE };
+        Some((title.id.clone(), title.file.clone()?, f64::from(share * title.minutes) * 60.))
+    }
+
+    /// Follows the title in the picture.
+    pub(super) fn aim_preview(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.to_preview(cx);
+        if self.preview.of.as_ref() == wanted.as_ref().map(|(id, ..)| id) {
+            return;
+        }
+        self.fade_preview();
+        if let Some(engine) = self.preview.engine.as_ref().filter(|_| self.preview.of.is_some()) {
+            engine.tell(|p| p.stop());
+            self.preview.used = Instant::now();
+        }
+        self.preview.of = wanted.as_ref().map(|(id, ..)| id.clone());
+        self.preview.start = match wanted {
+            None => Task::ready(()),
+            Some((_, file, from)) => cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(WAIT).await;
+                let Ok(missing) = this.update(cx, |this, _| this.preview.engine.is_none()) else { return };
+                if missing {
+                    match cx.background_executor().spawn(async { Engine::new() }).await {
+                        Ok(engine) => _ = this.update(cx, |this, _| this.preview.engine = Some(engine)),
+                        // Said when a film is asked for.
+                        Err(error) => return log::debug!("no film behind the picture: {error}"),
+                    }
+                }
+                _ = this.update(cx, |this, cx| this.start_preview(&file, from, cx));
+            }),
+        };
+    }
+
+    /// The still comes back under the last image.
+    pub(super) fn fade_preview(&mut self) {
+        if let Some((picture, _)) = self.preview.picture() {
+            self.leaving = Some((picture, Instant::now()));
+        }
+        self.preview.shown = None;
+    }
+
+    fn start_preview(&mut self, file: &Path, from: f64, cx: &mut Context<Self>) {
+        let preview = &mut self.preview;
+        let Some(engine) = &preview.engine else { return };
+        while engine.events.try_recv().is_ok() {}
+        let (frames, events) = (engine.frames.clone(), engine.events.clone());
+        engine.tell(|p| p.set_speed(1.));
+        let request = LoadRequest {
+            url: file.to_string_lossy().into_owned(),
+            start: Some(from),
+            silent: true,
+            without_subtitles: true,
+            ..LoadRequest::default()
+        };
+        engine.tell(|p| p.load(&request));
+        (preview.aspect, preview.shown) = (None, None);
+        preview._listen = vec![
+            cx.spawn(async move |this, cx| {
+                while frames.recv_async().await.is_ok() {
+                    if this.update(cx, |this, cx| this.preview_frame(cx)).is_err() {
+                        break;
+                    }
+                }
+            }),
+            cx.spawn(async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this.update(cx, |this, cx| this.preview_said(event, cx)).is_err() {
+                        break;
+                    }
+                }
+            }),
+        ];
+    }
+
+    fn preview_frame(&mut self, cx: &mut Context<Self>) {
+        let preview = &mut self.preview;
+        if preview.shown.is_none() {
+            let picture = preview.engine.as_ref().and_then(|e| e.film()).and_then(|f| f.picture());
+            // The first frames can still have the shape of the last film, with black around.
+            let right = |p: &stage::Picture| {
+                p.sequence() > preview.before && preview.aspect.is_some_and(|a| (p.aspect() / a - 1.).abs() < 0.02)
+            };
+            if !picture.as_ref().is_some_and(right) {
+                return;
+            }
+            preview.shown = Some(Instant::now());
+        }
+        cx.notify();
+    }
+
+    fn preview_said(&mut self, event: PlayerEvent, cx: &mut Context<Self>) {
+        match event {
+            PlayerEvent::VideoSize(w, h) if w > 0 && h > 0 => {
+                self.preview.aspect = Some(w as f32 / h as f32);
+                self.preview.before = self.preview.sequence();
+                self.size_preview();
+            }
+            // Over, or unreadable: the still says as much.
+            PlayerEvent::Ended(player::EndReason::Eof) | PlayerEvent::Failed(_) => {
+                self.fade_preview();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Frames that cover the window: mpv would put black around the film otherwise.
+    fn size_preview(&mut self) {
+        let (f, scale) = (self.motion.frame, self.scale);
+        let preview = &mut self.preview;
+        let Some(aspect) = preview.aspect else { return };
+        let w = (f.w + MARGIN).max(f.h * aspect);
+        let size = ((w * scale).round() as u32, (w / aspect * scale).round() as u32);
+        if size != preview.size
+            && let Some(film) = preview.engine.as_ref().and_then(|e| e.film())
+        {
+            preview.size = size;
+            film.set_size(size.0, size.1);
+        }
+    }
+
+    /// Once a second.
+    pub(super) fn watch_preview(&mut self, battery: bool, cx: &mut Context<Self>) {
+        self.preview.battery = battery;
+        self.aim_preview(cx);
+        if self.preview.shown.is_some() {
+            self.size_preview();
+        }
+        if self.preview.of.is_none() && self.preview.used.elapsed() > SPARE {
+            self.preview.engine = None;
+        }
+    }
+}
+
+/// Whether the PC runs on its battery. One that has none has no `Mains` that is off either.
+pub(super) fn on_battery() -> bool {
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let Ok(supplies) = std::fs::read_dir("/sys/class/power_supply") else { return false };
+    let mains: Vec<bool> = supplies
+        .flatten()
+        .filter(|s| read(s.path().join("type")).trim() == "Mains")
+        .map(|s| read(s.path().join("online")).trim() == "1")
+        .collect();
+    !mains.is_empty() && !mains.contains(&true)
+}

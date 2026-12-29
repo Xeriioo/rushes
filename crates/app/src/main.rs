@@ -2,6 +2,7 @@
 
 mod backend;
 mod data;
+mod desktop;
 mod engine;
 mod i18n;
 mod layout;

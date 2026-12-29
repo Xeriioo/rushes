@@ -1,6 +1,7 @@
 //! mpv and the frames it makes, built and closed away from the window: both take a tenth of a second or more.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use player::{Backend, Decoders, Player, PlayerConfig, PlayerEvent};
 use silo::playback::{Decoder, Machine};
@@ -52,9 +53,40 @@ impl Engine {
     }
 }
 
+/// Players that are being closed on their own thread.
+static CLOSING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+struct Closing;
+
+impl Closing {
+    fn new() -> Self {
+        *CLOSING.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Self
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        *CLOSING.0.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        CLOSING.1.notify_all();
+    }
+}
+
+/// Waits for the players that are being closed. The app cannot end under them: the graphics driver would go away while
+/// they still use it.
+pub fn wait_closed(most: Duration) {
+    let count = CLOSING.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let (count, _) = CLOSING.1.wait_timeout_while(count, most, |n| *n > 0).unwrap_or_else(PoisonError::into_inner);
+    if *count > 0 {
+        log::warn!("a player takes long to close");
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
-        let parts = self.parts.take();
+        let Some(parts) = self.parts.take() else { return };
+        // Last to go in the thread.
+        let parts = (parts, Closing::new());
         let closing = std::thread::Builder::new().name("closing-film".into()).spawn(move || drop(parts));
         if let Err(error) = closing {
             log::warn!("a film is closed by the window: {error}");
