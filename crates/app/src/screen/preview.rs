@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
+use library::Title;
 use player::{LoadRequest, PlayerEvent};
 
 use super::{Screen, film};
@@ -13,6 +14,8 @@ use crate::state::View;
 
 /// The picture rests this long on a title before its film starts.
 const WAIT: Duration = Duration::from_millis(900);
+/// A preview seen for less than this is the start of the film.
+const WATCHED: f64 = 60.;
 /// The window can be left this long before the film behind it stops.
 const AWAY: Duration = Duration::from_secs(30);
 /// Unused, mpv and its buffers are given back after this long.
@@ -31,6 +34,8 @@ pub(super) struct Preview {
     /// The last frame that is not of this film, and when the first one of it came.
     before: u64,
     shown: Option<Instant>,
+    /// Seconds it started at, and where it is.
+    ran: (f64, f64),
     /// When the engine was last of use.
     used: Instant,
     /// When the window was left.
@@ -49,6 +54,7 @@ impl Default for Preview {
             size: (0, 0),
             before: 0,
             shown: None,
+            ran: (0., 0.),
             used: Instant::now(),
             away: None,
             battery: false,
@@ -67,6 +73,14 @@ impl Preview {
 
     pub fn fading(&self) -> bool {
         self.shown.is_some_and(|since| since.elapsed() < film::FADE)
+    }
+
+    /// Where the film goes on from when it is watched for good: it does not jump back under the eyes. Left alone for
+    /// longer, it was not being watched.
+    pub fn going_on(&self, title: &Title) -> Option<f64> {
+        let (from, at) = self.ran;
+        let same = self.of.as_ref() == Some(&title.id) && self.shown.is_some() && title.progress > 0.;
+        (same && (from..from + WATCHED).contains(&at)).then_some(at)
     }
 
     /// Gives mpv to a film that is really watched.
@@ -153,7 +167,7 @@ impl Screen {
             ..LoadRequest::default()
         };
         engine.tell(|p| p.load(&request));
-        (preview.aspect, preview.shown) = (None, None);
+        (preview.aspect, preview.shown, preview.ran) = (None, None, (from, from));
         preview._listen = vec![
             cx.spawn(async move |this, cx| {
                 while frames.recv_async().await.is_ok() {
@@ -195,6 +209,7 @@ impl Screen {
                 self.preview.before = self.preview.sequence();
                 self.size_preview();
             }
+            PlayerEvent::Position(at) => self.preview.ran.1 = at,
             // Over, or unreadable: the still says as much.
             PlayerEvent::Ended(player::EndReason::Eof) | PlayerEvent::Failed(_) => {
                 self.fade_preview();

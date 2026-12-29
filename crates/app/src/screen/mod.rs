@@ -942,10 +942,13 @@ impl Render for Screen {
         }
         let t = theme(cx);
         let black = self.motion.black.alpha();
-        let film = self.playing.as_ref().and_then(|p| p.picture()).or_else(|| self.preview.picture()).or_else(|| {
-            let (picture, since) = self.leaving.as_ref()?;
-            Some((picture.clone(), 1. - (since.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.)))
+        let film = self.playing.as_ref().and_then(|p| p.picture()).or_else(|| self.preview.picture());
+        // Under a film that comes in, the last picture stays whole. Over a still, it goes.
+        let last = self.leaving.as_ref().map(|(picture, since)| {
+            let gone = (since.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.);
+            (picture.clone(), if film.is_some() { 1. } else { 1. - gone })
         });
+        let films: Vec<_> = last.into_iter().chain(film).collect();
         let pointing = self.drag.is_none() && self.pointed();
         let root = div()
             .id("root")
@@ -961,7 +964,7 @@ impl Render for Screen {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
             .children((black > 0.01).then(|| div().absolute().inset_0().bg(gpui::black()).opacity(black)))
-            .child(self.picture.render(self.motion.picture(), film, reduced, window, cx))
+            .child(self.picture.render(self.motion.picture(), films, reduced, window, cx))
             .child(picture::shade(self.motion.shade.alpha()))
             .child(self.title_block(window, cx))
             .child(self.drawer(window, cx))

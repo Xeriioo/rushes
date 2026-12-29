@@ -141,7 +141,7 @@ type Awake = Request<()>;
 async fn stay_awake() -> Option<Awake> {
     let asked = async {
         let options = InhibitOptions::default().set_reason(tr("Un film est en cours", "A film is playing"));
-        InhibitProxy::new().await?.inhibit(None, InhibitFlags::Idle.into(), options).await
+        InhibitProxy::new().await?.inhibit(None, InhibitFlags::IDLE, options).await
     };
     asked.await.inspect_err(|error| log::info!("the screen can turn off during the film: {error}")).ok()
 }

@@ -387,7 +387,8 @@ impl Screen {
             let title = self.library.titles.get(self.state.current).filter(|_| self.backend.is_none())?;
             Some(f64::from(title.progress * title.minutes) * 60.)
         };
-        let from = from.or(known).or_else(sample);
+        let shown = || self.preview.going_on(self.library.titles.get(self.state.current)?);
+        let from = from.or_else(shown).or(known).or_else(sample);
         // The same mpv goes from one film to the next.
         let (engine, full, mute) = match self.playing.take() {
             Some(mut last) => (last.engine.take(), last.full, last.mute),
@@ -1224,10 +1225,15 @@ impl Screen {
                 self.flight = None;
             }
         }
-        if self.leaving.as_ref().is_some_and(|(_, since)| since.elapsed() > FADE) {
-            self.leaving = None;
+        if let Some((_, since)) = &mut self.leaving {
+            // The film that starts takes the place of its preview: nothing shows between the two.
+            if !ready {
+                *since = Instant::now();
+            } else if since.elapsed() > FADE {
+                self.leaving = None;
+            }
         }
-        moving |= self.leaving.is_some();
+        moving |= self.leaving.is_some() && ready;
         let (idle, view, scenes) = (self.last_input.elapsed() > CALM, self.state.view, self.state.scenes);
         let Some(p) = &mut self.playing else { return moving };
         if p.launched.is_some_and(|since| since.elapsed() > LAUNCH) {
