@@ -242,7 +242,9 @@ impl Screen {
         let Some(film) = self.film() else { return };
         let playable = self.playable(film);
         if film.is_series() {
-            let Some(what) = self.episodes().nth(k).filter(|_| playable).map(|e| self.episode_of(film, e)) else { return };
+            let Some(what) = self.episodes().nth(k).filter(|_| playable).map(|e| self.episode_of(film, e)) else {
+                return;
+            };
             if self.playing.as_ref().is_some_and(|p| p.what == what) {
                 return self.show_scenes(false, cx);
             }

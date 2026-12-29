@@ -112,7 +112,9 @@ impl Shelf<'_> {
 fn why(trouble: Trouble) -> &'static str {
     match trouble {
         Trouble::Space => tr("Pas assez de place sur le disque", "Not enough room on the disk"),
-        Trouble::Limit => tr("Limite de Silo atteinte, la suite viendra", "Silo’s limit is reached, the rest will come"),
+        Trouble::Limit => {
+            tr("Limite de Silo atteinte, la suite viendra", "Silo’s limit is reached, the rest will come")
+        }
         Trouble::Preparing => tr("Silo prépare le fichier", "Silo is preparing the file"),
         Trouble::Refused => tr("Silo refuse ce téléchargement", "Silo refuses this download"),
     }
@@ -561,7 +563,8 @@ impl Screen {
         let t = theme(cx);
         let title = self.library.paths.get(&row.path).and_then(|key| self.library.find(key));
         let title = title.map(|k| &self.library.titles[k]).filter(|t| t.kind != Kind::Video);
-        let image = title.and_then(|t| t.backdrop.as_ref()).and_then(|a| art::get(a, 160., 90., window, cx));
+        let image = title.and_then(|t| t.backdrop.as_ref().or(t.poster.as_ref()));
+        let image = image.and_then(|a| art::get(a, 160., 90., window, cx));
         let thumb = div().flex_none().w(px(78.)).h(px(44.)).rounded(px(6.));
         let thumb = match image {
             Some(image) => thumb.child(art::cover(Some(image), 6., &t)),
@@ -676,13 +679,7 @@ impl Screen {
             .overflow_hidden()
             .pt(px(14.))
             .child(
-                div()
-                    .mb(px(4.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(field)
-                    .when(row.by_hand, |d| d.child(forget)),
+                div().mb(px(4.)).flex().items_center().gap(px(12.)).child(field).when(row.by_hand, |d| d.child(forget)),
             )
             .children(hits)
             .into_any_element()
@@ -744,12 +741,15 @@ impl Screen {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().w(px(240.)).h(px(4.)).rounded(px(2.)).bg(t.tile).child(
-                        div().w(gpui::relative(shown)).h_full().rounded(px(2.)).bg(t.fg),
-                    ))
                     .child(
-                        div().w(px(60.)).flex().justify_end().mono(13.).text_color(t.muted).child(percent(done)),
+                        div()
+                            .w(px(240.))
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(t.tile)
+                            .child(div().w(gpui::relative(shown)).h_full().rounded(px(2.)).bg(t.fg)),
                     )
+                    .child(div().w(px(60.)).flex().justify_end().mono(13.).text_color(t.muted).child(percent(done)))
                     .into_any_element()
             }
         };

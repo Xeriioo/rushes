@@ -976,8 +976,9 @@ impl Screen {
         if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
             return;
         }
-        let typing =
-            [&self.filter, &self.asks.field, &self.local.field].into_iter().any(|field| field.focus_handle(cx).is_focused(window));
+        let typing = [&self.filter, &self.asks.field, &self.local.field]
+            .into_iter()
+            .any(|field| field.focus_handle(cx).is_focused(window));
         let (view, open) = (self.state.view, self.state.open);
         match (view, stroke.key.as_str()) {
             (View::Hello, "enter") => self.hello_enter(window, cx),

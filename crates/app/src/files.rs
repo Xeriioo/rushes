@@ -216,7 +216,8 @@ impl Files {
 
     fn videos(&self) -> Vec<Video> {
         let mut videos = self.index.videos();
-        let more: Vec<Video> = self.extra.iter().filter(|e| !videos.iter().any(|v| v.path == e.path)).cloned().collect();
+        let more: Vec<Video> =
+            self.extra.iter().filter(|e| !videos.iter().any(|v| v.path == e.path)).cloned().collect();
         videos.extend(more);
         videos
     }

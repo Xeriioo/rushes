@@ -26,8 +26,8 @@ const LISTING: Duration = Duration::from_secs(2 * 3600);
 /// Events come in bursts.
 const CALM: Duration = Duration::from_millis(1500);
 /// Between two pages read ahead: the server has other things to do.
-const GENTLE: Duration = Duration::from_millis(250);
-const BETWEEN_POSTERS: Duration = Duration::from_millis(30);
+const GENTLE: Duration = Duration::from_millis(if cfg!(test) { 2 } else { 250 });
+const BETWEEN_POSTERS: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 30 });
 /// A shot of Tears of Steel, (CC) Blender Foundation.
 pub const WELCOME: &[u8] = include_bytes!("../assets/welcome.jpg");
 const LISTED: &str = "listed";
@@ -619,7 +619,9 @@ async fn serve(
                 relist = false;
                 if stale.catalog || all {
                     // A file of this PC may be one of the new titles.
-                    _ = pc.as_ref().map(|pc| pc.send(Ask::Again));
+                    if let Some(pc) = &pc {
+                        _ = pc.send(Ask::Again);
+                    }
                     ahead = Some(AbortOnDrop(tokio::spawn(read_ahead(
                         client.clone(),
                         db.clone(),

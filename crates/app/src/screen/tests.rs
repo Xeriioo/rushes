@@ -199,6 +199,18 @@ fn the_rail_opens_every_page(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn each_title_is_once_in_the_row(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    // Its next episode was not started: the server says to go on with it, and it was added lately.
+    w.screen.update(w.cx, |s, _| s.home.recent.extend(s.home.resume.clone()));
+    let mut row = w.get(|s| s.home.row());
+    let count = row.len();
+    row.sort_unstable();
+    row.dedup();
+    assert_eq!(row.len(), count);
+}
+
+#[gpui::test]
 fn the_home_page_leads_to_its_titles(cx: &mut TestAppContext) {
     let mut w = Walk::start(cx);
     w.click("rail-1");

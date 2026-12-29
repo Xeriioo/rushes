@@ -75,7 +75,9 @@ impl Home {
 
     /// The titles of the row at the bottom: what is started, then what is new.
     pub fn row(&self) -> Vec<usize> {
-        self.resume.iter().chain(&self.recent).copied().collect()
+        // A series whose next episode was not started is in both: one poster cannot be in two places.
+        let new = self.recent.iter().filter(|t| !self.resume.contains(t));
+        self.resume.iter().chain(new).copied().collect()
     }
 }
 

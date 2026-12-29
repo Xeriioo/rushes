@@ -222,14 +222,15 @@ impl Screen {
         };
         let low = self.title_low(cx);
         let below = self.low_page(window, cx);
-        let nothing = (self.library.titles.is_empty() && self.state.view == View::Home && self.shown != Page::ThisPc).then(|| {
-            let text = match self.whole {
-                true => tr("Ta bibliothèque est vide", "Your library is empty"),
-                false if self.offline => "",
-                false => tr("Lecture de ta bibliothèque…", "Reading your library…"),
-            };
-            div().absolute().left(px(LEFT)).top(px(98.)).body(16.).text_color(t.muted).child(text)
-        });
+        let nothing = (self.library.titles.is_empty() && self.state.view == View::Home && self.shown != Page::ThisPc)
+            .then(|| {
+                let text = match self.whole {
+                    true => tr("Ta bibliothèque est vide", "Your library is empty"),
+                    false if self.offline => "",
+                    false => tr("Lecture de ta bibliothèque…", "Reading your library…"),
+                };
+                div().absolute().left(px(LEFT)).top(px(98.)).body(16.).text_color(t.muted).child(text)
+            });
         let head = m.wall_head.alpha();
         let head = (head > 0.02).then(|| self.browse_head(head, cx));
         let hovered = window.use_keyed_state("grip-hover", cx, |_, _| false);
