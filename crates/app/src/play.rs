@@ -40,6 +40,8 @@ pub struct Film {
     pub from: Option<f64>,
     /// See [`Wanted::quality`].
     pub quality: String,
+    /// The only file that will do: the one of a room.
+    pub fixed: Option<String>,
 }
 
 /// Where the film is, in seconds of the film.
@@ -72,6 +74,8 @@ pub enum Order {
 /// What mpv has to load.
 pub struct Load {
     pub url: String,
+    /// Names it for a room. None for a file of this PC.
+    pub session: Option<String>,
     /// The same stream goes on: only what surrounds it is new.
     pub same: bool,
     /// Second of the stream to start from.
@@ -210,8 +214,15 @@ pub async fn preview(
             return Ok(None);
         }
         let file = version.file_id.clone();
-        let wanted =
-            Wanted { id: playback::uuid()?, file, position, audio: None, subtitle: None, quality: AUTO.into() };
+        let wanted = Wanted {
+            id: playback::uuid()?,
+            file,
+            position,
+            audio: None,
+            subtitle: None,
+            quality: AUTO.into(),
+            fixed: false,
+        };
         match Attempt::preview(&client, machine.clone(), &wanted).await {
             // The answer may be lost and the session open: the same question gives the same session, to close it.
             Err(Error::Offline) => Attempt::preview(&client, machine, &wanted).await.map(Some),
@@ -307,6 +318,7 @@ impl Keeper {
 async fn local(file: &Path, from: f64, orders: &mut Orders, told: &flume::Sender<Told>) {
     _ = told.send(Told::Load(Box::new(Load {
         url: file.to_string_lossy().into_owned(),
+        session: None,
         same: false,
         start: from,
         offset: 0.,
@@ -569,12 +581,17 @@ impl Server {
 
     async fn start(&mut self, asked: &mut Pending) -> Result<Box<Attempt>, Turn> {
         if self.file.is_empty() {
-            let detail = self.client.watch(&self.film.id).await.map_err(|error| self.failed(error))?;
+            let mut detail = self.client.watch(&self.film.id).await.map_err(|error| self.failed(error))?;
+            if let Some(wanted) = &self.film.fixed
+                && let Some(k) = detail.versions.iter().position(|v| v.file_id == *wanted)
+            {
+                detail.versions.swap(0, k);
+            }
             let Some(version) = detail.versions.first() else {
                 self.tell(Told::Refused(Refusal::Server("source_unavailable".into())));
                 return Err(Turn::Over);
             };
-            self.file = version.file_id.clone();
+            self.file = self.film.fixed.clone().unwrap_or_else(|| version.file_id.clone());
             self.series = detail.series_id.clone();
             self.tell(Told::Detail(Box::new(detail)));
         }
@@ -589,7 +606,9 @@ impl Server {
         let audio = tracks.audio.and_then(|t| t.index);
         let id = asked.id.take().map_or_else(playback::uuid, Ok).map_err(|error| self.failed(error))?;
         let (file, position, quality) = (self.file.clone(), asked.position, self.quality.clone());
-        let wanted = Wanted { id: id.clone(), file, position, audio, subtitle: tracks.subtitle.clone(), quality };
+        let fixed = self.film.fixed.is_some();
+        let wanted =
+            Wanted { id: id.clone(), file, position, audio, subtitle: tracks.subtitle.clone(), quality, fixed };
         match Attempt::start(&self.client, self.machine.clone(), &wanted).await {
             Ok(Opened::Ready(attempt)) => {
                 log::info!("playing through {}", attempt.plan.delivery);
@@ -690,6 +709,7 @@ impl Server {
         let same = attempt.is_original() && before.is_some_and(|b| path(&b) == path(&plan.stream.url));
         self.tell(Told::Load(Box::new(Load {
             url,
+            session: Some(attempt.session().to_owned()),
             same,
             start: line.player_start_seconds,
             offset: line.timeline_offset_seconds,
@@ -820,7 +840,7 @@ mod tests {
             let client = client.acting_as(Some(Proof { id: "pr-camille".into(), token: None }));
             let (orders, receive) = mpsc::unbounded_channel();
             let (tell, told) = flume::unbounded();
-            let film = Film { id: title.into(), file: None, from: Some(20.), quality: quality.into() };
+            let film = Film { id: title.into(), file: None, from: Some(20.), quality: quality.into(), fixed: None };
             let work = tokio::spawn(run(Some(client), None, Arc::default(), film, receive, tell));
             Self { mock, orders, told, work }
         }

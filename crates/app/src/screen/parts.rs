@@ -101,6 +101,7 @@ impl Screen {
                 d.child(mark("later", "book", tr("À voir", "Watchlist"), film.wanted, Mark::Wanted))
                     .child(mark("seen", "check", tr("Vu", "Watched"), film.seen, Mark::Seen))
                     .child(mark("liked", "heart", tr("Favori", "Favourite"), film.liked, Mark::Liked))
+                    .children(self.company_button(film, cx))
                     .children(trailer.map(|address| {
                         Button::new("trailer", Look::Dark)
                             .label(tr("Bande-annonce", "Trailer"))
@@ -424,7 +425,7 @@ impl Screen {
         let t = theme(cx);
         div()
             .absolute()
-            .right(px(24.))
+            .right(px(24. + self.company_width()))
             .top(px(20.))
             .h(px(52.))
             .pl(px(18.))

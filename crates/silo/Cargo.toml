@@ -9,6 +9,7 @@ description = "Client of a Silo server: sign-in, catalog, marks, live updates"
 [dependencies]
 futures-util.workspace = true
 getrandom.workspace = true
+jiff.workspace = true
 log.workspace = true
 reqwest.workspace = true
 url.workspace = true
