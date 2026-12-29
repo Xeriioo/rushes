@@ -69,6 +69,8 @@ impl Db {
             tx.pragma_update(None, "user_version", (i + 1) as u32)?;
             tx.commit()?;
         }
+        // Of this run only: after a crash nothing plays.
+        sql.execute_batch("CREATE TEMP TABLE watching (id TEXT PRIMARY KEY)")?;
         Ok(Self(Arc::new(Mutex::new(sql))))
     }
 
@@ -377,11 +379,20 @@ impl Db {
         Ok(found.filter(|&(at, of)| share(at, of) < FINISHED).map_or(0., |(at, _): (f64, f64)| at))
     }
 
+    /// A film that plays tells the server by itself, until it ends. Told by the rest of the app as well, each second
+    /// written would be a message, whose echo is one more reason to look for what was not sent.
+    pub fn watching(&self, id: &str, on: bool) -> Result<()> {
+        let sql = if on { "INSERT OR IGNORE INTO watching VALUES (?1)" } else { "DELETE FROM watching WHERE id = ?1" };
+        self.sql().execute(sql, [id])?;
+        Ok(())
+    }
+
     /// What the server was not told yet. Files that only this PC has stay here.
     pub fn unsent(&self) -> Result<Vec<ProgressEntry>> {
         let sql = self.sql();
         let mut find = sql.prepare_cached(
             "SELECT id, position, duration, done, updated FROM progress WHERE sent = 0
+             AND id NOT IN (SELECT id FROM watching)
              AND (id IN (SELECT id FROM copy WHERE source = ?1) OR id IN (SELECT id FROM episode WHERE source = ?1))",
         )?;
         let found = find.query_map([SILO], |row| {
@@ -669,6 +680,10 @@ mod tests {
         assert_eq!(db.unsent().unwrap().len(), 1);
         // The film went on while the server was told: what it was told is no longer the last word.
         db.sent("s1e2", "a").unwrap();
+        assert_eq!(db.unsent().unwrap().len(), 1);
+        db.watching("s1e2", true).unwrap();
+        assert!(db.unsent().unwrap().is_empty());
+        db.watching("s1e2", false).unwrap();
         assert_eq!(db.unsent().unwrap().len(), 1);
         db.sent("s1e2", "b").unwrap();
         assert!(db.unsent().unwrap().is_empty());

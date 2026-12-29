@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 
 use flume::Sender;
 use libmpv2::events::{Event, PropertyData, mpv_event_id};
-use libmpv2::{Format, Mpv, mpv_end_file_reason};
+use libmpv2::{Error, Format, Mpv, mpv_end_file_reason, mpv_error};
 
 use crate::config::{Backend, PlayerConfig};
 use crate::error::Result;
@@ -156,8 +156,13 @@ fn run(client: Mpv, tx: Sender<PlayerEvent>, stop: Arc<AtomicBool>) {
                 tracing::warn!(%err, "mpv event error");
                 // The binding does not say which event failed: with nothing left to play, it was the end of the file.
                 if client.get_property("idle-active").unwrap_or(false) {
-                    state.last_position = None;
-                    vec![PlayerEvent::Failed(err.to_string())]
+                    let played = state.last_position.take().is_some();
+                    // Without a sound card the film plays silent, and mpv gives that as the reason of its end.
+                    if played && matches!(err, Error::Raw(mpv_error::AoInitFailed)) {
+                        vec![PlayerEvent::Ended(EndReason::Eof)]
+                    } else {
+                        vec![PlayerEvent::Failed(err.to_string())]
+                    }
                 } else {
                     vec![PlayerEvent::Error(err.to_string())]
                 }

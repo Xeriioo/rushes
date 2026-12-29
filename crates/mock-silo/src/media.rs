@@ -17,11 +17,12 @@ const CHUNK: u64 = 128 * 1024;
 pub(crate) struct Media {
     dir: PathBuf,
     durations: Mutex<HashMap<String, Option<f64>>>,
+    sounds: Mutex<HashMap<String, usize>>,
 }
 
 impl Media {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, durations: Mutex::default() }
+        Self { dir, durations: Mutex::default(), sounds: Mutex::default() }
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -37,6 +38,19 @@ impl Media {
         let mut known = self.durations.lock().unwrap_or_else(PoisonError::into_inner);
         *known.entry(name.to_owned()).or_insert_with(|| matroska_duration(&self.path(name)))
     }
+
+    /// How many sound tracks the file holds, read from its header.
+    pub fn sounds(&self, name: &str) -> usize {
+        let mut known = self.sounds.lock().unwrap_or_else(PoisonError::into_inner);
+        *known.entry(name.to_owned()).or_insert_with(|| matroska_sounds(&self.path(name)).unwrap_or_default())
+    }
+}
+
+/// AAC is the only sound of the test files.
+fn matroska_sounds(path: &Path) -> Option<usize> {
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut head).ok()?;
+    Some(head.windows(5).filter(|w| w == b"A_AAC").count())
 }
 
 /// Finds `Segment/Info/Duration` without a demuxer: the element sits in the first kilobytes.

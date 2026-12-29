@@ -267,20 +267,28 @@ pub(crate) fn version(app: &App, node: Node<'_>) -> Option<Value> {
             })
         })
         .collect();
+    let sounds: Vec<Value> = ["en", "fr"]
+        .iter()
+        .take(app.media.sounds(name))
+        .enumerate()
+        .map(|(index, language)| {
+            json!({ "codec": "aac", "language": language, "channels": 2, "layout": "stereo", "default": index == 0 })
+        })
+        .collect();
     let bitrate = (size as f64 * 8.0 / duration.max(1.0) / 1000.0) as u64;
     Some(compact(json!({
         "file_id": file_id,
         "file_name": format!("{}.mkv", node.id().replace(':', "-")),
         "container": "mkv",
         "codec_video": if hevc { "hevc" } else { "h264" },
-        "codec_audio": "",
+        "codec_audio": if sounds.is_empty() { "" } else { "aac" },
         "resolution": "2160p",
         "hdr": false,
         "duration": duration.round() as u64,
         "bitrate": bitrate,
         "file_size": size,
         "added_at": stamp(node.title().added_at),
-        "audio_tracks": [],
+        "audio_tracks": sounds,
         "video_tracks": [{
             "codec": if hevc { "hevc" } else { "h264" },
             "profile": if hevc { "Main 10" } else { "High" },

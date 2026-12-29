@@ -133,6 +133,7 @@ pub async fn run(
         Some(from) => from,
         None => keeper.place().await,
     };
+    keeper.watching(true).await;
     let last = match (&film.file, &client) {
         (Some(file), _) => local(file, from, &keeper, &mut orders, &told).await,
         (None, Some(client)) => {
@@ -143,12 +144,13 @@ pub async fn run(
         }
         (None, None) => {
             _ = told.send(Told::Refused(Refusal::Offline));
-            return;
+            None
         }
     };
     if let Some(place) = last {
         keeper.keep(place).await;
     }
+    keeper.watching(false).await;
     // What the server does not know yet: the film was a file, or the last report did not arrive.
     if let (Some(client), Some(db)) = (client, keeper.db)
         && let Err(error) = sync::catch_up(&client, &db).await
@@ -165,6 +167,13 @@ struct Keeper {
 }
 
 impl Keeper {
+    async fn watching(&self, on: bool) {
+        let (Some(db), id) = (self.db.clone(), self.id.clone()) else { return };
+        if let Ok(Err(error)) = tokio::task::spawn_blocking(move || db.watching(&id, on)).await {
+            log::error!("{error}");
+        }
+    }
+
     async fn place(&self) -> f64 {
         let (Some(db), id) = (self.db.clone(), self.id.clone()) else { return 0. };
         let read = tokio::task::spawn_blocking(move || db.place(&id)).await;
