@@ -311,6 +311,7 @@ impl Screen {
     fn end_film(&mut self) {
         self.playing = None;
         self.preview.take_engine();
+        self.preview.ahead = None;
         self.leaving = None;
         if let Some(backend) = &mut self.backend {
             backend.say_goodbye();
@@ -351,6 +352,7 @@ impl Screen {
             }
             News::Opened(file) => self.play_file(&file, window, cx),
             News::Unopened => {
+                self.preview.ahead = None;
                 if let Some(step) = self.hello.ended.filter(|_| self.playing.is_none()) {
                     self.greet(step, window, cx);
                 }

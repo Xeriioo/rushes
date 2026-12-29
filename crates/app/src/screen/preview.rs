@@ -38,6 +38,8 @@ enum Source {
 
 pub(super) struct Preview {
     engine: Option<Engine>,
+    /// On its way, for a film that is about to be asked for.
+    pub ahead: Option<Task<player::Result<Engine>>>,
     /// The title it is for, whether its film started or not.
     of: Option<String>,
     /// The film or the episode that runs.
@@ -66,6 +68,7 @@ impl Default for Preview {
     fn default() -> Self {
         Self {
             engine: None,
+            ahead: None,
             of: None,
             what: None,
             aspect: None,
@@ -110,6 +113,10 @@ impl Preview {
         (self.stream, self.start) = (None, Task::ready(()));
         self._listen.clear();
         self.engine.take()
+    }
+
+    pub fn has_engine(&self) -> bool {
+        self.engine.is_some()
     }
 
     /// Takes it back: the next film starts sooner.

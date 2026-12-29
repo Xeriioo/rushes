@@ -20,6 +20,7 @@ use super::Screen;
 use super::film::What;
 use super::hello::Step;
 use crate::data;
+use crate::engine::Engine;
 use crate::files::{Ask, file_name};
 use crate::i18n::{count, tr};
 use crate::layout::{LEFT, PC_FOLDER, PC_HEAD, PC_HIT, PC_NAME, PC_ROW, PC_TOP, RIGHT};
@@ -177,6 +178,10 @@ impl Screen {
             backend.pass_through();
             self.arrive(cx);
             self.hello.ended = Some(Step::Server);
+        }
+        // Reading what the file is takes about as long as starting mpv: both at once.
+        if self.playing.is_none() && !self.preview.has_engine() {
+            self.preview.ahead = Some(cx.background_executor().spawn(async { Engine::new() }));
         }
         if let Some(backend) = &self.backend {
             backend.ask_pc(Ask::Open(files));

@@ -632,7 +632,8 @@ impl Screen {
         match engine {
             Some(engine) => self.start(engine, from, window, cx),
             None => {
-                let built = cx.background_executor().spawn(async { Engine::new() });
+                let ahead = self.preview.ahead.take();
+                let built = ahead.unwrap_or_else(|| cx.background_executor().spawn(async { Engine::new() }));
                 let task = cx.spawn_in(window, async move |this, cx| {
                     let built = built.await;
                     _ = this.update_in(cx, |this, window, cx| match built {
