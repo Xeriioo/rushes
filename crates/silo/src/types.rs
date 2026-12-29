@@ -517,6 +517,8 @@ pub struct PlaybackSource {
 #[derive(Clone, Debug, Deserialize)]
 pub struct PlaybackMutation {
     pub outcome: String,
+    /// The request that ended the session: another one may have been first.
+    pub stop_id: Option<String>,
 }
 
 /// What is needed to play a title, read just before.
@@ -606,6 +608,24 @@ pub struct SubtitleDownloadBody {
     pub release_name: String,
     pub score: f64,
     pub hearing_impaired: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProgressSyncBatchResult {
+    pub items: Vec<ProgressSyncResult>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProgressSyncResult {
+    pub index: usize,
+    /// success or failure.
+    pub status: String,
+    pub failure: Option<BulkItemFailure>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkItemFailure {
+    pub status: u16,
 }
 
 /// Where a title was left while the server did not listen.

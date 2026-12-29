@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Task, Window};
+use gpui::{Context, ScrollHandle, Task, Window};
 use library::sheet::Episode;
 use library::{Art, Title, sync};
 use player::{EndReason, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, TrackKind};
@@ -19,6 +19,7 @@ use ui::spring::{Spring, Tune};
 
 use super::Screen;
 use crate::data::language;
+use crate::desktop::{Desktop, Now, Remote};
 use crate::engine::Engine;
 use crate::i18n::tr;
 use crate::layout::{self, Box2};
@@ -40,6 +41,8 @@ const TRIES: u32 = 3;
 const LAUNCH: Duration = Duration::from_millis(1500);
 /// A film that stops here is over: the end of the credits does not have to be watched.
 const OVER: f64 = 0.95;
+/// Seconds before the next episode.
+const SOON: u32 = 10;
 const STILL: Duration = Duration::from_millis(260);
 /// Jump of the arrows.
 pub(super) const JUMP: f64 = 10.;
@@ -126,6 +129,8 @@ pub(super) struct Playing {
     pub stats: PlayerStats,
     pub tiles: Option<WatchTrickplay>,
     pub line: Timeline,
+    /// Where the film was when the hand took the line: what is looked for with it is not watched.
+    pub taken: Option<f64>,
     /// The hand rests on the line: the exact image, after the nearest one that came at once.
     exact: Task<()>,
     pub controls: Spring,
@@ -134,6 +139,9 @@ pub(super) struct Playing {
     /// The menu that is open, and the one still on screen while it closes.
     pub menu: Option<Menu>,
     pub drawn: Menu,
+    /// Row of the menu the arrows are on.
+    pub row: Option<usize>,
+    pub menu_scroll: ScrollHandle,
     size: (u32, u32),
     /// The window was made full for the film.
     full: bool,
@@ -159,6 +167,14 @@ pub(super) struct Next {
     pub text: String,
     /// None when the page has to be read first.
     pub what: Option<What>,
+    /// The next episode starts by itself after this many seconds.
+    wait: Option<u32>,
+}
+
+impl Next {
+    pub fn left(&self) -> Option<u32> {
+        self.wait
+    }
 }
 
 pub(super) const SPEEDS: [(f64, &str, &str); 4] =
@@ -196,12 +212,15 @@ impl Playing {
             stats: PlayerStats::default(),
             tiles: None,
             line: Timeline::new(),
+            taken: None,
             exact: Task::ready(()),
             controls: Spring::unit(0., Tune::CONTROLS),
             last: None,
             born: Entrance::now(),
             menu: None,
             drawn: Menu::Tracks,
+            row: None,
+            menu_scroll: ScrollHandle::new(),
             size: (0, 0),
             full: false,
             launched: Some(Instant::now()),
@@ -232,7 +251,20 @@ impl Playing {
     }
 
     fn here(&self) -> Place {
-        Place { position: self.position(), paused: !self.on, ..self.place }
+        let looking = self.taken.filter(|_| self.line.held().is_some());
+        Place { position: looking.unwrap_or(self.position()), paused: !self.on, ..self.place }
+    }
+
+    /// Opens `load` at this second of it, with the tracks that were chosen.
+    fn request(&self, load: &Load, start: f64) -> LoadRequest {
+        LoadRequest {
+            url: load.url.clone(),
+            start: (start > 0.).then_some(start),
+            paused: !self.on,
+            audio: self.audio.filter(|_| load.original && !self.local()).map(|k| k as i64 + 1),
+            without_subtitles: !self.local(),
+            ..LoadRequest::default()
+        }
     }
 
     fn order(&self, order: Order) {
@@ -371,17 +403,22 @@ impl Screen {
             let title = self.library.titles.get(self.state.current).filter(|_| self.backend.is_none())?;
             Some(f64::from(title.progress * title.minutes) * 60.)
         };
-        let from = from.or(known).or_else(sample);
+        let shown = || self.preview.going_on(self.library.titles.get(self.state.current)?);
+        let from = from.or_else(shown).or(known).or_else(sample);
         // The same mpv goes from one film to the next.
         let (engine, full, mute) = match self.playing.take() {
             Some(mut last) => (last.engine.take(), last.full, last.mute),
-            None => (None, false, false),
+            None => {
+                self.fade_preview();
+                let engine = self.preview.take_engine();
+                engine.iter().for_each(|e| e.tell(|p| p.stop()));
+                (engine, false, false)
+            }
         };
         let mut playing = Playing::new(what);
         (playing.full, playing.mute) = (full, mute);
         playing.place.position = from.unwrap_or(0.);
         self.aspect = None;
-        self.leaving = None;
         self.playing = Some(playing);
         self.state.view = View::Play;
         self.state.scenes = false;
@@ -411,6 +448,8 @@ impl Screen {
                 }
             }
         }
+        self.listen_to_desktop(window, cx);
+        self.tell_desktop();
         self.changed(cx);
     }
 
@@ -555,7 +594,10 @@ impl Screen {
             }
             PlayerEvent::Ended(EndReason::Eof) if p.loaded => {
                 p.loaded = false;
-                if !p.local() && p.place.duration - p.place.position > CUT {
+                let missing = p.place.duration - p.place.position;
+                // The length of some files of this PC is only a guess.
+                let cut = missing > CUT && (!p.local() || p.place.position < p.place.duration * OVER);
+                if cut {
                     self.broken("cut", window, cx);
                 } else {
                     p.ended = true;
@@ -563,7 +605,8 @@ impl Screen {
                     self.finish(window, cx);
                 }
             }
-            PlayerEvent::Failed(error) => {
+            // Before that, it is about the last film.
+            PlayerEvent::Failed(error) if p.load.is_some() => {
                 log::warn!("the player stopped: {error}");
                 p.loaded = false;
                 self.broken("load_failed", window, cx);
@@ -654,21 +697,14 @@ impl Screen {
         if let Some(taken) = taken {
             (p.subtitle, p.search) = (Subtitle::Silo(taken.track_id.clone()), Search::No);
         }
-        if load.same {
+        // A stream that was cut has to be opened again, even at the same address.
+        if load.same && p.loaded {
             p.load = Some(load);
             self.apply_subtitle();
             return self.changed(cx);
         }
-        let start = (load.start > 0.).then_some(load.start);
         p.seeking = Some(load.start + load.offset);
-        let request = LoadRequest {
-            url: load.url.clone(),
-            start,
-            paused: !p.on,
-            audio: p.audio.filter(|_| load.original && p.what.file.is_none()).map(|k| k as i64 + 1),
-            without_subtitles: p.what.file.is_none(),
-            ..LoadRequest::default()
-        };
+        let request = p.request(&load, load.start);
         (p.loaded, p.settled) = (false, false);
         p.tracks.clear();
         let offset = load.offset;
@@ -762,7 +798,62 @@ impl Screen {
             }
         }
         self.size_film(window);
+        self.tell_desktop();
         cx.notify();
+        let on = self.state.view == View::End && self.playing.as_ref().is_some_and(|p| p.on);
+        if let Some(left) = self.next.as_mut().filter(|_| on).and_then(|n| n.wait.as_mut()) {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                self.play_next(window, cx);
+            }
+        }
+    }
+
+    /// Media keys, headsets, and the player of the desktop.
+    fn listen_to_desktop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.desktop.is_some() {
+            return;
+        }
+        let (desktop, remote) = Desktop::start();
+        self.desktop = Some(desktop);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(remote) = remote.recv_async().await {
+                if this.update_in(cx, |this, window, cx| this.remote(remote, window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn remote(&mut self, remote: Remote, window: &mut Window, cx: &mut Context<Self>) {
+        let end = self.state.view == View::End;
+        let Some(p) = &self.playing else { return };
+        match remote {
+            Remote::PlayPause => self.toggle_play(window, cx),
+            Remote::Play => self.set_playing(true, window, cx),
+            Remote::Pause => self.set_playing(false, window, cx),
+            Remote::Stop => self.quit_film(window, cx),
+            Remote::Next if end => self.play_next(window, cx),
+            // Only from one episode to the next: a film left by mistake is a nuisance.
+            Remote::Next if p.what.episode.is_some() => {
+                self.next = self.what_next();
+                self.play_next(window, cx);
+            }
+            Remote::Next => {}
+            Remote::SeekBy(by) => self.jump(by, cx),
+            Remote::SeekTo(to) => self.seek(to, cx),
+        }
+    }
+
+    pub(super) fn tell_desktop(&self) {
+        let Some(desktop) = &self.desktop else { return };
+        desktop.show(self.playing.as_ref().map(|p| Now {
+            title: heading(&p.what),
+            length: p.place.duration,
+            position: p.position(),
+            playing: p.on && !p.ended && !p.gone,
+        }));
     }
 
     /// Makes mpv render at the size of the picture at rest. Never while it moves: each change makes new buffers.
@@ -813,6 +904,7 @@ impl Screen {
         }
         self.motion.nudge_picture(on);
         self.last_input = Instant::now();
+        self.tell_desktop();
         cx.notify();
     }
 
@@ -844,8 +936,9 @@ impl Screen {
         (p.seeking, p.moved) = (Some(to), Instant::now());
         // mpv let go of the file at its end.
         if p.ended && whole {
-            let request = LoadRequest { url: load.url.clone(), start: Some(to - load.offset), ..Default::default() };
+            let request = LoadRequest { paused: false, ..p.request(load, to - load.offset) };
             (p.ended, p.settled, p.on) = (false, false, true);
+            p.tracks.clear();
             p.tell(|p| p.load(&request));
         } else if p.loaded && inside {
             let at = to - load.offset;
@@ -884,7 +977,7 @@ impl Screen {
         let Some(p) = &mut self.playing else { return };
         p.menu = if p.menu == Some(menu) { None } else { Some(menu) };
         if p.menu.is_some() {
-            p.drawn = menu;
+            (p.drawn, p.row) = (menu, None);
         }
         if menu == Menu::Facts
             && let Some(player) = p.engine.as_ref().and_then(|e| e.player())
@@ -980,9 +1073,10 @@ impl Screen {
     /// Back to the page of the title. The last picture stays while the still comes back.
     pub(super) fn quit_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_over_film();
-        let Some(p) = self.playing.take() else { return };
+        let Some(mut p) = self.playing.take() else { return };
         self.leaving = p.picture().map(|(picture, _)| (picture, Instant::now()));
-        let (at, share) = (p.position(), p.position() / p.place.duration.max(1.));
+        let at = p.here().position;
+        let share = at / p.place.duration.max(1.);
         let over = share >= OVER;
         if p.shown.is_some() {
             self.left = Some((p.what.id.clone(), if over { 0. } else { at }));
@@ -996,8 +1090,10 @@ impl Screen {
         if p.full && window.is_fullscreen() {
             window.toggle_fullscreen();
         }
+        self.preview.keep_engine(p.engine.take());
         drop(p);
         self.flight = None;
+        self.tell_desktop();
         self.state.view = View::Title;
         self.page.strip = false;
         (self.state.scenes, self.state.hot_card) = (false, None);
@@ -1059,14 +1155,26 @@ impl Screen {
             let at = sheet.episodes.iter().position(|e| e.id == playing.what.id)?;
             let next = sheet.episodes.get(at + 1).filter(|e| e.season > 0 || sheet.episodes[at].season == 0)?;
             let what = episode_of(title, next);
-            return Some(Next { title: current, name: next.name.clone(), text: heading(&what), what: Some(what) });
+            return Some(Next {
+                title: current,
+                name: next.name.clone(),
+                text: heading(&what),
+                what: Some(what),
+                wait: Some(SOON),
+            });
         }
         let row = &self.state.row;
         let after = row.iter().position(|&t| t == current).map_or(0, |k| k + 1);
         let follows = |k: &&usize| **k != current && self.library.titles.get(**k).is_some_and(|t| self.playable(t));
         let next = *row[after..].iter().find(follows)?;
         let title = &self.library.titles[next];
-        Some(Next { title: next, name: title.title.clone(), text: title.overview.clone(), what: self.what(next) })
+        Some(Next {
+            title: next,
+            name: title.title.clone(),
+            text: title.overview.clone(),
+            what: self.what(next),
+            wait: None,
+        })
     }
 
     pub(super) fn play_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1132,10 +1240,15 @@ impl Screen {
                 self.flight = None;
             }
         }
-        if self.leaving.as_ref().is_some_and(|(_, since)| since.elapsed() > FADE) {
-            self.leaving = None;
+        if let Some((_, since)) = &mut self.leaving {
+            // The film that starts takes the place of its preview: nothing shows between the two.
+            if !ready {
+                *since = Instant::now();
+            } else if since.elapsed() > FADE {
+                self.leaving = None;
+            }
         }
-        moving |= self.leaving.is_some();
+        moving |= self.leaving.is_some() && ready;
         let (idle, view, scenes) = (self.last_input.elapsed() > CALM, self.state.view, self.state.scenes);
         let Some(p) = &mut self.playing else { return moving };
         if p.launched.is_some_and(|since| since.elapsed() > LAUNCH) {

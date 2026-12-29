@@ -70,6 +70,9 @@ impl Player {
         if let Some(audio) = req.audio {
             opts.push(format!("aid={audio}"));
         }
+        if req.silent {
+            opts.push("aid=no".into());
+        }
         if req.without_subtitles {
             opts.push("sid=no".into());
         }

@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::types::{
-    AudioPreferenceUpdate, PlaybackCapabilities, PlaybackDecision, PlaybackMutation, PlaybackPlan, ProgressSyncItem,
-    SelectedTracksV3, SubtitleDownloadBody, SubtitlePreferenceUpdate, SubtitleSearchResult, TerminalV3,
-    TrackIdentityV3, WatchDetail,
+    AudioPreferenceUpdate, PlaybackCapabilities, PlaybackDecision, PlaybackMutation, PlaybackPlan,
+    ProgressSyncBatchResult, ProgressSyncItem, SelectedTracksV3, SubtitleDownloadBody, SubtitlePreferenceUpdate,
+    SubtitleSearchResult, TerminalV3, TrackIdentityV3, WatchDetail,
 };
 
 /// The file as it is on the server.
@@ -144,6 +144,9 @@ impl Machine {
 /// What to play.
 #[derive(Clone, Debug)]
 pub struct Wanted {
+    /// Names this start, from [`uuid`]. Sent again with the same name after a lost answer, the server gives the session
+    /// it had opened instead of another one.
+    pub id: String,
     pub file: String,
     pub position: f64,
     /// Place of the audio track in the file. None leaves the choice to the server, which knows the habits of the profile.
@@ -183,10 +186,13 @@ pub struct Attempt {
     tried: Vec<String>,
     failures: u32,
     sequence: i64,
+    /// What was asked and got no answer. The server may have done it: the same words again are harmless, others are
+    /// refused.
+    unanswered: Option<(Again, f64, serde_json::Value)>,
 }
 
 /// A random UUID, version 4.
-fn uuid() -> Result<String> {
+pub fn uuid() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| Error::Unexpected(error.to_string()))?;
     bytes[6] = bytes[6] & 0x0f | 0x40;
@@ -220,7 +226,7 @@ impl Attempt {
             .filter(|f| *f == FEATURES[0] || can.features.iter().any(|known| known == f))
             .map(str::to_owned)
             .collect();
-        let id = uuid()?;
+        let id = wanted.id.clone();
         let mut body = json!({
             "installation_id": installation,
             "protocol_version": 3,
@@ -260,6 +266,7 @@ impl Attempt {
             plan,
             failures: 0,
             sequence: 0,
+            unanswered: None,
         })))
     }
 
@@ -302,7 +309,17 @@ impl Attempt {
         if let Again::Failed(classification) = why {
             body["failure"] = json!({ "classification": classification });
         }
-        let decision = self.client.post(&format!("/playback/{}/replan", self.session), &body).await?;
+        let body = match self.unanswered.take() {
+            Some((same, from, body)) if same == *why && from == position => body,
+            _ => body,
+        };
+        let decision = match self.client.post(&format!("/playback/{}/replan", self.session), &body).await {
+            Err(Error::Offline) => {
+                self.unanswered = Some((why.clone(), position, body));
+                return Err(Error::Offline);
+            }
+            answered => answered?,
+        };
         match taken(decision)? {
             Ok((_, plan)) => {
                 self.failures += failed as u32;
@@ -320,8 +337,8 @@ impl Attempt {
         }
     }
 
-    /// Tells where the film is. This is also what keeps the session alive.
-    pub async fn report(&mut self, position: f64, paused: bool) -> Result<()> {
+    /// Tells where the film is. This is also what keeps the session alive. Returns whether the server took it.
+    pub async fn report(&mut self, position: f64, paused: bool) -> Result<bool> {
         self.sequence += 1;
         let body = json!({
             "installation_id": self.installation,
@@ -329,11 +346,14 @@ impl Attempt {
             "position": position.max(0.),
             "is_paused": paused,
         });
-        self.client.post::<PlaybackMutation>(&format!("/playback/{}/progress", self.session), &body).await.map(drop)
+        let path = format!("/playback/{}/progress", self.session);
+        let answer: PlaybackMutation = self.client.post(&path, &body).await?;
+        Ok(answer.outcome != "stale_sample")
     }
 
-    /// Ends the session, tried a few times: until then it counts as a film being played.
-    pub async fn stop(mut self, position: f64) -> Result<()> {
+    /// Ends the session, tried a few times: until then it counts as a film being played. Returns whether the server
+    /// took the position: it drops it when it had ended the session by itself.
+    pub async fn stop(mut self, position: f64) -> Result<bool> {
         self.sequence += 1;
         let body = json!({
             "installation_id": self.installation,
@@ -348,21 +368,23 @@ impl Attempt {
     /// Ends a `preview`, without saying where it got.
     pub async fn discard(self) -> Result<()> {
         let body = json!({ "installation_id": self.installation, "stop_id": self.stop });
-        self.end(body).await
+        self.end(body).await.map(drop)
     }
 
-    async fn end(&self, body: Value) -> Result<()> {
+    async fn end(&self, body: Value) -> Result<bool> {
         let path = format!("/playback/{}", self.session);
         let mut wait = Duration::from_secs(1);
         loop {
-            match self.client.tell_with(Method::DELETE, &path, &body).await {
+            match self.client.answer_with::<PlaybackMutation>(Method::DELETE, &path, &body).await {
                 Err(Error::Offline) if wait < Duration::from_secs(20) => {
                     tokio::time::sleep(wait).await;
                     wait *= 2;
                 }
                 // Already ended by the server: that is what was wanted.
-                Err(Error::Refused { status: 404 | 410, .. }) => return Ok(()),
-                done => return done,
+                Err(Error::Refused { status: 404 | 410, .. }) => return Ok(false),
+                Err(error) => return Err(error),
+                // Ours, even when a first answer was lost.
+                Ok(end) => return Ok(end.outcome == "stopped" || end.stop_id.as_ref() == Some(&self.stop)),
             }
         }
     }
@@ -450,8 +472,16 @@ impl Client {
     }
 
     /// Tells where titles were left while the server did not listen. It keeps the latest of what it knows and of this.
-    pub async fn catch_up(&self, items: &[ProgressSyncItem]) -> Result<()> {
-        self.tell_with(Method::POST, "/sync/progress", &json!({ "items": items })).await
+    /// Returns which ones are settled: taken, or about a title the server no longer has.
+    pub async fn catch_up(&self, items: &[ProgressSyncItem]) -> Result<Vec<bool>> {
+        let done: ProgressSyncBatchResult = self.post("/sync/progress", &json!({ "items": items })).await?;
+        let mut settled = vec![false; items.len()];
+        for one in done.items {
+            if let Some(settled) = settled.get_mut(one.index) {
+                *settled = one.status == "success" || one.failure.is_some_and(|f| f.status == 404);
+            }
+        }
+        Ok(settled)
     }
 }
 
@@ -474,7 +504,7 @@ mod tests {
     }
 
     async fn start(client: &Client, file: &str, position: f64) -> Opened {
-        let wanted = Wanted { file: file.into(), position, audio: None, subtitle: None };
+        let wanted = Wanted { id: uuid().unwrap(), file: file.into(), position, audio: None, subtitle: None };
         Attempt::start(client, Arc::default(), &wanted).await.unwrap()
     }
 
@@ -501,8 +531,33 @@ mod tests {
         attempt.report(50., false).await.unwrap();
         attempt.report(61.5, false).await.unwrap();
         assert_eq!(left_at(&client).await, Some(61.5));
-        attempt.stop(64.).await.unwrap();
+        assert!(attempt.stop(64.).await.unwrap());
         assert_eq!(left_at(&client).await, Some(64.));
+    }
+
+    #[tokio::test]
+    async fn a_place_the_server_dropped_is_not_called_known() {
+        let (_mock, client, file) = ready().await;
+        let mut attempt = playing(start(&client, &file, 42.).await);
+        attempt.report(50., false).await.unwrap();
+        // What the server does by itself after a silence.
+        let end = json!({ "installation_id": attempt.installation, "stop_id": uuid().unwrap() });
+        client.tell_with(Method::DELETE, &format!("/playback/{}", attempt.session), &end).await.unwrap();
+        assert!(!attempt.stop(900.).await.unwrap());
+        assert_eq!(left_at(&client).await, Some(50.));
+    }
+
+    #[tokio::test]
+    async fn only_what_the_server_took_is_settled() {
+        let (_mock, client, _) = ready().await;
+        let item = |id: &str| ProgressSyncItem {
+            media_item_id: id.into(),
+            position_ms: 60_000,
+            duration_ms: 600_000,
+            updated_at: "2026-12-01T10:00:00Z".into(),
+        };
+        // Gone from the server: asking again would not help.
+        assert_eq!(client.catch_up(&[item("aiguilles"), item("gone")]).await.unwrap(), [true, true]);
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 |---|---|---|---|
 | `vendor/gpui`, `vendor/gpui_renderer_wgpu` | [zed-industries/gpui](https://github.com/zed-industries/gpui) 0.3.0, as published on crates.io | Apache-2.0 (`vendor/LICENSE-APACHE`) | dma-buf surfaces on Linux: see `vendor/gpui_renderer_wgpu/AUDIT-dma-buf.md` and the commit that follows the import |
 | `crates/player`, `crates/stage` | Osmose, by the same author. The GBM producer follows [vegidio/player-rs](https://github.com/vegidio/player-rs) | Apache-2.0 for player-rs | Rewritten for this app's API |
+| `crates/app/src/desktop.rs` | Osmose, by the same author | | One state sent instead of events |
 | `crates/ui/fonts` | [Geist](https://github.com/vercel/geist-font) by Vercel and basement.studio | OFL-1.1 (`crates/ui/fonts/OFL.txt`) | `Geist-T*`: tighter advance widths, made by `scripts/tight-fonts.py`, because GPUI has no letter spacing |
 | `crates/ui/icons` | [Lucide](https://lucide.dev), adapted | ISC | Sizes and strokes |
 | `crates/app/assets/welcome.jpg` | A frame of [Tears of Steel](https://mango.blender.org), (CC) Blender Foundation | CC-BY-3.0 | One frame, compressed again |

@@ -6,6 +6,7 @@ mod hello;
 mod home;
 mod parts;
 mod posters;
+mod preview;
 mod title;
 
 use std::time::{Duration, Instant};
@@ -23,6 +24,8 @@ use ui::{TextField, theme};
 
 use crate::backend::{Backend, Content, News, Told};
 use crate::data::Home;
+use crate::desktop::Desktop;
+use crate::engine;
 use crate::i18n::tr;
 use crate::layout::{self, Frame, resist};
 use crate::meter;
@@ -41,6 +44,9 @@ const SLOP: f32 = 7.;
 const WHEEL_PAUSE: Duration = Duration::from_millis(500);
 /// How long an error stays.
 const TROUBLE: Duration = Duration::from_secs(6);
+
+/// How long the app waits for mpv before it ends.
+const GOODBYE: Duration = Duration::from_secs(2);
 
 pub struct Screen {
     library: Library,
@@ -65,6 +71,12 @@ pub struct Screen {
     drag: Option<Drag>,
     /// Before the backend: it is told where the film was left.
     playing: Option<film::Playing>,
+    /// Media keys, and the screen that stays on. From the first film.
+    desktop: Option<Desktop>,
+    /// The film that runs behind the picture.
+    preview: preview::Preview,
+    /// Pixels of the screen for one of the layout.
+    scale: f32,
     /// Width over height of the film, once known.
     aspect: Option<f32>,
     /// The last picture of a film that was left, while the still comes back.
@@ -149,18 +161,21 @@ impl Screen {
             // What had the keyboard is gone, a button for one: the arrows still have to work.
             cx.on_focus_lost(window, |this: &mut Self, window, cx| window.focus(&this.focus, cx)),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+                this.preview.away = (!window.is_window_active()).then(Instant::now);
+                this.aim_preview(cx);
+            }),
             cx.on_app_quit(|this, _| {
-                this.playing = None;
-                if let Some(backend) = &mut this.backend {
-                    backend.say_goodbye();
-                }
+                this.end_film();
                 async {}
             }),
         ];
         let idle = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
+                let battery = cx.background_executor().spawn(async { preview::on_battery() }).await;
                 let alive = this.update(cx, |this: &mut Self, cx| {
+                    this.watch_preview(battery, cx);
                     let s = &this.state;
                     let calm = s.view == View::Home && !s.open && !s.idle && !s.row.is_empty();
                     if calm && this.last_input.elapsed() > idle_after() {
@@ -172,6 +187,12 @@ impl Screen {
                     break;
                 }
             }
+        });
+        // Closing the window drops the screen before the app quits, and the graphics device with it.
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            _ = this.update(cx, |this, _| this.end_film());
+            true
         });
         let mut screen = Self {
             library,
@@ -190,6 +211,9 @@ impl Screen {
             focus,
             drag: None,
             playing: None,
+            desktop: None,
+            preview: preview::Preview::default(),
+            scale: 1.,
             aspect: None,
             leaving: None,
             flight: None,
@@ -212,6 +236,17 @@ impl Screen {
         screen.changed(cx);
         screen.resume_session(window, cx);
         screen
+    }
+
+    /// The app closes: the server is told where the film was left.
+    fn end_film(&mut self) {
+        self.playing = None;
+        self.preview.take_engine();
+        self.leaving = None;
+        if let Some(backend) = &mut self.backend {
+            backend.say_goodbye();
+        }
+        engine::wait_closed(GOODBYE);
     }
 
     fn hear(&mut self, library: u32, news: News, window: &mut Window, cx: &mut Context<Self>) {
@@ -298,6 +333,7 @@ impl Screen {
             Some(title) => self.picture.show(current, title.backdrop.clone(), self.side),
             None => self.picture.show(usize::MAX, Some(Art::Welcome), 0.),
         }
+        self.aim_preview(cx);
         cx.notify();
     }
 
@@ -605,8 +641,10 @@ impl Screen {
         let b = layout::timeline(self.motion.frame);
         let on = self.controls_on();
         let Some(p) = self.playing.as_mut().filter(|_| on) else { return false };
+        let before = p.position();
         let held = p.menu.is_none() && p.line.press(at.x.into(), at.y.into(), b);
         if held {
+            p.taken = Some(before);
             let share = p.line.held().unwrap_or(0.);
             let to = f64::from(share) * p.duration();
             self.seek_to(to, true, cx);
@@ -666,6 +704,9 @@ impl Screen {
     /// Returns whether the key means something.
     fn film_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (end, scenes) = (self.state.view == View::End, self.state.scenes);
+        if matches!(key, "up" | "down" | "enter") && !scenes && !end && self.menu_key(key, cx) {
+            return true;
+        }
         match key {
             "escape" if scenes => self.show_scenes(false, cx),
             "escape" => match self.playing.as_mut().filter(|_| !end).and_then(|p| p.menu.take()) {
@@ -683,6 +724,7 @@ impl Screen {
             "right" => self.jump(film::JUMP, cx),
             "left" => self.jump(-film::JUMP, cx),
             "down" | "up" => self.show_scenes(key == "down", cx),
+            "c" => self.toggle_menu(film::Menu::Tracks, cx),
             "m" => self.toggle_mute(cx),
             "f" => self.toggle_full(window, cx),
             _ => return false,
@@ -882,6 +924,7 @@ impl Render for Screen {
         let reduced = cx.reduce_motion();
         let size = window.viewport_size();
         let frame = Frame { w: size.width.into(), h: size.height.into() };
+        self.scale = window.scale_factor();
         if frame != self.motion.frame {
             self.motion.aim(&self.state, frame, self.aspect());
             self.changed(cx);
@@ -894,17 +937,20 @@ impl Render for Screen {
             }
         }
         let moving = self.motion.step(&self.state, reduced) | self.picture.step(reduced);
-        let moving = moving | self.step_film(reduced, cx);
+        let moving = moving | self.step_film(reduced, cx) | self.preview.fading();
         let entering = !reduced && !(self.title_in.done(600) && self.page_in.done(1300));
         if moving || entering {
             window.request_animation_frame();
         }
         let t = theme(cx);
         let black = self.motion.black.alpha();
-        let film = self.playing.as_ref().and_then(|p| p.picture()).or_else(|| {
-            let (picture, since) = self.leaving.as_ref()?;
-            Some((picture.clone(), 1. - (since.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.)))
+        let film = self.playing.as_ref().and_then(|p| p.picture()).or_else(|| self.preview.picture());
+        // Under a film that comes in, the last picture stays whole. Over a still, it goes.
+        let last = self.leaving.as_ref().map(|(picture, since)| {
+            let gone = (since.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.);
+            (picture.clone(), if film.is_some() { 1. } else { 1. - gone })
         });
+        let films: Vec<_> = last.into_iter().chain(film).collect();
         let pointing = self.drag.is_none() && self.pointed();
         let root = div()
             .id("root")
@@ -920,7 +966,7 @@ impl Render for Screen {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
             .children((black > 0.01).then(|| div().absolute().inset_0().bg(gpui::black()).opacity(black)))
-            .child(self.picture.render(self.motion.picture(), film, reduced, window, cx))
+            .child(self.picture.render(self.motion.picture(), films, reduced, window, cx))
             .child(picture::shade(self.motion.shade.alpha()))
             .child(self.title_block(window, cx))
             .child(self.drawer(window, cx))

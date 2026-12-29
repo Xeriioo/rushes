@@ -70,7 +70,7 @@ impl Db {
             tx.commit()?;
         }
         // Of this run only: after a crash nothing plays.
-        sql.execute_batch("CREATE TEMP TABLE watching (id TEXT PRIMARY KEY)")?;
+        sql.execute_batch("CREATE TEMP TABLE watching (id TEXT NOT NULL)")?;
         Ok(Self(Arc::new(Mutex::new(sql))))
     }
 
@@ -372,9 +372,10 @@ impl Db {
         })
     }
 
-    /// The second to start from. 0 for what was never started, or was finished.
+    /// The second to start from. 0 for what was never started, or was finished. What was finished once and is being
+    /// watched again has a place too: the server says `completed` with a position.
     pub fn place(&self, id: &str) -> Result<f64> {
-        let find = "SELECT position, duration FROM progress WHERE id = ?1 AND done = 0";
+        let find = "SELECT position, duration FROM progress WHERE id = ?1 AND position > 0";
         let found = self.sql().query_row(find, [id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
         Ok(found.filter(|&(at, of)| share(at, of) < FINISHED).map_or(0., |(at, _): (f64, f64)| at))
     }
@@ -382,7 +383,11 @@ impl Db {
     /// A film that plays tells the server by itself, until it ends. Told by the rest of the app as well, each second
     /// written would be a message, whose echo is one more reason to look for what was not sent.
     pub fn watching(&self, id: &str, on: bool) -> Result<()> {
-        let sql = if on { "INSERT OR IGNORE INTO watching VALUES (?1)" } else { "DELETE FROM watching WHERE id = ?1" };
+        // One line per run: a film left and started again at once has two, and the first to end leaves the other.
+        let sql = match on {
+            true => "INSERT INTO watching VALUES (?1)",
+            false => "DELETE FROM watching WHERE rowid = (SELECT rowid FROM watching WHERE id = ?1 LIMIT 1)",
+        };
         self.sql().execute(sql, [id])?;
         Ok(())
     }
@@ -497,7 +502,7 @@ pub(crate) fn art(row: &Row, column: usize) -> rusqlite::Result<Option<Art>> {
 /// How far each title was watched, by identifier of the copy.
 fn lefts(sql: &Connection) -> Result<HashMap<String, (f32, Option<Next>)>> {
     let mut left = HashMap::new();
-    let mut films = sql.prepare("SELECT id, position, duration FROM progress WHERE done = 0 AND position > 0")?;
+    let mut films = sql.prepare("SELECT id, position, duration FROM progress WHERE position > 0")?;
     let mut rows = films.query([])?;
     while let Some(row) = rows.next()? {
         let share = share(row.get(1)?, row.get(2)?);
@@ -683,6 +688,9 @@ mod tests {
         assert_eq!(db.unsent().unwrap().len(), 1);
         db.watching("s1e2", true).unwrap();
         assert!(db.unsent().unwrap().is_empty());
+        db.watching("s1e2", true).unwrap();
+        db.watching("s1e2", false).unwrap();
+        assert!(db.unsent().unwrap().is_empty(), "it was started again");
         db.watching("s1e2", false).unwrap();
         assert_eq!(db.unsent().unwrap().len(), 1);
         db.sent("s1e2", "b").unwrap();

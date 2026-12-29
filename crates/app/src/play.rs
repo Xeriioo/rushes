@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use library::{Db, sync};
-use silo::playback::{Again, Attempt, Machine, Opened, Wanted};
+use silo::playback::{self, Again, Attempt, Machine, Opened, Wanted};
 use silo::types::{
     AudioPreferenceUpdate, PlaybackSource, SelectedTracksV3, SubtitleInventoryItemV3, SubtitlePreferenceUpdate,
     SubtitleSearchResult, TrackIdentityV3, WatchDetail,
@@ -24,6 +24,9 @@ const LAST_TRY: Duration = Duration::from_secs(15);
 const PATIENCE: Duration = Duration::from_secs(120);
 /// A move of more than this between two positions is a seek.
 const JUMP: f64 = 5.;
+
+/// How long a session that is given up may take to close.
+const LEAVE: Duration = Duration::from_secs(5);
 
 /// What to play.
 pub struct Film {
@@ -117,7 +120,8 @@ pub enum Refusal {
     Other,
 }
 
-type Orders = mpsc::UnboundedReceiver<Order>;
+/// An order, and the date its place was written under.
+type Orders = mpsc::UnboundedReceiver<(Order, Option<String>)>;
 
 /// Plays `film` until told to stop. `machine` is not needed for a file of this PC.
 pub async fn run(
@@ -125,7 +129,7 @@ pub async fn run(
     db: Option<Db>,
     machine: Arc<Machine>,
     film: Film,
-    mut orders: Orders,
+    orders: mpsc::UnboundedReceiver<Order>,
     told: flume::Sender<Told>,
 ) {
     let keeper = Keeper { db, id: film.id.clone() };
@@ -134,21 +138,23 @@ pub async fn run(
         None => keeper.place().await,
     };
     keeper.watching(true).await;
-    let last = match (&film.file, &client) {
-        (Some(file), _) => local(file, from, &keeper, &mut orders, &told).await,
-        (None, Some(client)) => {
-            let scratch = Scratch::default();
-            Server { client: client.clone(), machine, film, keeper: keeper.clone(), told, scratch, series: None }
-                .play(from, &mut orders)
-                .await
-        }
-        (None, None) => {
-            _ = told.send(Told::Refused(Refusal::Offline));
-            None
+    let (pass, mut written) = mpsc::unbounded_channel();
+    let playing = async {
+        match (&film.file, &client) {
+            (Some(file), _) => local(file, from, &mut written, &told).await,
+            (None, Some(client)) => {
+                let scratch = Scratch::default();
+                Server { client: client.clone(), machine, film, keeper: keeper.clone(), told, scratch, series: None }
+                    .play(from, &mut written)
+                    .await;
+            }
+            (None, None) => _ = told.send(Told::Refused(Refusal::Offline)),
         }
     };
-    if let Some(place) = last {
-        keeper.keep(place).await;
+    tokio::select! {
+        () = playing => {}
+        // The film ends after its last order, not with it.
+        () = async { keeper.write(orders, pass).await; std::future::pending().await } => {}
     }
     keeper.watching(false).await;
     // What the server does not know yet: the film was a file, or the last report did not arrive.
@@ -180,6 +186,23 @@ impl Keeper {
         read.ok().and_then(|r| r.map_err(|error| log::error!("{error}")).ok()).unwrap_or(0.)
     }
 
+    /// Writes each place as soon as it comes, whatever the server is being asked meanwhile: the app may be killed.
+    async fn write(
+        &self,
+        mut orders: mpsc::UnboundedReceiver<Order>,
+        pass: mpsc::UnboundedSender<(Order, Option<String>)>,
+    ) {
+        while let Some(order) = orders.recv().await {
+            let date = match &order {
+                Order::At(place) | Order::Stop(place) => self.keep(*place).await,
+                _ => None,
+            };
+            if pass.send((order, date)).is_err() {
+                return;
+            }
+        }
+    }
+
     /// Returns the date it is kept under.
     async fn keep(&self, place: Place) -> Option<String> {
         // Nothing was seen yet, or the length is not known: that would erase what is.
@@ -207,13 +230,7 @@ impl Keeper {
     }
 }
 
-async fn local(
-    file: &Path,
-    from: f64,
-    keeper: &Keeper,
-    orders: &mut Orders,
-    told: &flume::Sender<Told>,
-) -> Option<Place> {
+async fn local(file: &Path, from: f64, orders: &mut Orders, told: &flume::Sender<Told>) {
     _ = told.send(Told::Load(Box::new(Load {
         url: file.to_string_lossy().into_owned(),
         same: false,
@@ -226,20 +243,14 @@ async fn local(
         source: PlaybackSource::default(),
         window: Window { whole: true, known: None },
     })));
-    let mut last = None;
-    while let Some(order) = orders.recv().await {
+    while let Some((order, _)) = orders.recv().await {
         match order {
-            Order::At(place) => {
-                last = Some(place);
-                keeper.keep(place).await;
-            }
-            Order::Stop(place) => return Some(place),
+            Order::Stop(_) => return,
             // A file does not come back by asking again.
             Order::Again(..) => _ = told.send(Told::Refused(Refusal::Other)),
             _ => {}
         }
     }
-    last
 }
 
 /// Files that live as long as the film.
@@ -256,6 +267,8 @@ impl Drop for Scratch {
 
 /// Something asked to the server that did not get its answer yet.
 struct Pending {
+    /// Names the start this asks for, until the server answers.
+    id: Option<String>,
     why: Again,
     position: f64,
     wait: Duration,
@@ -266,7 +279,7 @@ struct Pending {
 impl Pending {
     fn new(why: Again, position: f64) -> Self {
         let now = Instant::now();
-        Self { why, position, wait: FIRST_TRY, next: now, until: now + PATIENCE }
+        Self { id: None, why, position, wait: FIRST_TRY, next: now, until: now + PATIENCE }
     }
 
     /// Later. False when it lasted long enough.
@@ -300,7 +313,7 @@ impl Server {
         _ = self.told.send(told);
     }
 
-    async fn play(mut self, from: f64, orders: &mut Orders) -> Option<Place> {
+    async fn play(mut self, from: f64, orders: &mut Orders) {
         let mut file = String::new();
         let mut attempt: Option<Box<Attempt>> = None;
         let mut pending = Some(Pending::new(Again::Lost, from));
@@ -321,16 +334,19 @@ impl Server {
             tokio::select! {
                 order = orders.recv() => match order {
                     None => break last,
-                    Some(Order::Stop(place)) => break Some(place),
-                    Some(Order::At(place)) => {
+                    Some((Order::Stop(place), date)) => {
+                        kept = date.or(kept);
+                        break Some(place);
+                    }
+                    Some((Order::At(place), date)) => {
                         report = last.is_some_and(|l| {
                             l.paused != place.paused || (l.position - place.position).abs() > JUMP
                         });
                         last = Some(place);
-                        kept = self.keeper.keep(place).await.or(kept);
+                        kept = date.or(kept);
                     }
-                    Some(Order::Again(why, position)) => pending = Some(Pending::new(why, position)),
-                    Some(order) => {
+                    Some((Order::Again(why, position), _)) => pending = Some(Pending::new(why, position)),
+                    Some((order, _)) => {
                         if let Some(why) = self.aside(order, &file, attempt.as_deref()).await {
                             pending = Some(Pending::new(why, last.map_or(from, |l| l.position)));
                         }
@@ -342,14 +358,14 @@ impl Server {
                         Some(running) => match self.ask_again(running, &asked).await {
                             // The session is lost, the film is not: from the same place, with a new one.
                             None => {
-                                attempt = None;
+                                asked.why = self.leave(attempt.take(), asked.position, asked.why).await;
                                 asked.next = Instant::now();
                                 pending = Some(asked);
                                 continue;
                             }
                             Some(turn) => turn,
                         },
-                        none => match self.start(&mut file, asked.position, &asked.why).await {
+                        none => match self.start(&mut file, &mut asked).await {
                             Ok(started) => {
                                 *none = Some(started);
                                 Turn::Done
@@ -374,10 +390,17 @@ impl Server {
             }
             let (Some(running), Some(place), true, None) = (&mut attempt, last, report, &pending) else { continue };
             match running.report(place.position, place.paused).await {
-                Ok(()) => {
+                Ok(true) => {
                     if let Some(date) = kept.take() {
                         self.keeper.sent(date).await;
                     }
+                }
+                Ok(false) => {}
+                // Forgotten by the server, after a sleep of this PC for one.
+                Err(Error::Refused { status: 404, .. }) => {
+                    let why = Again::Tracks(running.plan.selected_tracks.clone());
+                    attempt = None;
+                    pending = Some(Pending::new(why, place.position));
                 }
                 Err(Error::Refused { status: 410, kind, .. }) => {
                     self.tell(Told::Gone { paused_too_long: kind == "playback_session_paused_timeout" });
@@ -388,24 +411,33 @@ impl Server {
                 Err(error) => log::debug!("the server was not told where the film is: {error}"),
             }
         };
-        if let Some(place) = stop {
-            kept = self.keeper.keep(place).await.or(kept);
-        }
         if let Some(running) = attempt {
             match running.stop(stop.map_or(from, |s| s.position)).await {
-                Ok(()) => {
-                    if let Some(date) = kept {
+                Ok(taken) => {
+                    if let Some(date) = kept.filter(|_| taken) {
                         self.keeper.sent(date).await;
                     }
                 }
                 Err(error) => log::warn!("a session was not closed: {error}"),
             }
         }
-        // Already written.
-        None
     }
 
-    async fn start(&mut self, file: &mut String, position: f64, why: &Again) -> Result<Box<Attempt>, Turn> {
+    /// Gives up a session the server no longer agrees about, for a new one with the same tracks. Closed first: the
+    /// account may only have the right to a few at a time.
+    async fn leave(&self, attempt: Option<Box<Attempt>>, position: f64, why: Again) -> Again {
+        let Some(attempt) = attempt else { return why };
+        let tracks = match why {
+            Again::Tracks(tracks) => tracks,
+            _ => attempt.plan.selected_tracks.clone(),
+        };
+        if let Ok(Err(error)) = tokio::time::timeout(LEAVE, attempt.stop(position)).await {
+            log::debug!("a session was not closed: {error}");
+        }
+        Again::Tracks(tracks)
+    }
+
+    async fn start(&mut self, file: &mut String, asked: &mut Pending) -> Result<Box<Attempt>, Turn> {
         if file.is_empty() {
             let detail = self.client.watch(&self.film.id).await.map_err(|error| self.failed(error))?;
             let Some(version) = detail.versions.first() else {
@@ -416,12 +448,14 @@ impl Server {
             self.series = detail.series_id.clone();
             self.tell(Told::Detail(Box::new(detail)));
         }
-        let tracks = match why {
+        let tracks = match &asked.why {
             Again::Tracks(tracks) => tracks.clone(),
             _ => SelectedTracksV3::default(),
         };
         let audio = tracks.audio.and_then(|t| t.index);
-        let wanted = Wanted { file: file.clone(), position, audio, subtitle: tracks.subtitle };
+        let id = asked.id.take().map_or_else(playback::uuid, Ok).map_err(|error| self.failed(error))?;
+        let (file, position) = (file.clone(), asked.position);
+        let wanted = Wanted { id: id.clone(), file, position, audio, subtitle: tracks.subtitle };
         match Attempt::start(&self.client, self.machine.clone(), &wanted).await {
             Ok(Opened::Ready(attempt)) => {
                 log::info!("playing through {}", attempt.plan.delivery);
@@ -433,7 +467,10 @@ impl Server {
                 self.tell(Told::Refused(Refusal::Server(terminal.reason)));
                 Err(Turn::Over)
             }
-            Err(error) => Err(self.failed(error)),
+            Err(error) => {
+                asked.id = error.is_offline().then_some(id);
+                Err(self.failed(error))
+            }
         }
     }
 

@@ -56,17 +56,17 @@ impl Picture {
         !reduced && self.stills.last().is_some_and(|s| s.born.elapsed() < SLIDE) || self.stills.len() > 1
     }
 
-    /// `film` is the picture of the film and its opacity.
+    /// `films` are the pictures of the film and their opacity, the last one on top.
     pub fn render(
         &self,
         b: Box2,
-        film: Option<(stage::Picture, f32)>,
+        films: Vec<(stage::Picture, f32)>,
         reduced: bool,
         window: &Window,
         cx: &App,
     ) -> impl IntoElement + use<> {
         // Behind a film that covers it, a still could only show as a line at the edge.
-        let covered = film.as_ref().is_some_and(|(_, opacity)| *opacity >= 1.);
+        let covered = films.iter().any(|(_, opacity)| *opacity >= 1.);
         let layers = self.stills.iter().filter(|_| !covered).filter_map(|still| {
             // Asked at the size of the window: a picture that moves must not be decoded again.
             let view = window.viewport_size();
@@ -100,7 +100,7 @@ impl Picture {
             .rounded(px(b.r))
             .bg(rgb(0x000000))
             .children(layers.collect::<Vec<_>>())
-            .children(film.map(|(picture, opacity)| {
+            .children(films.into_iter().map(|(picture, opacity)| {
                 let film = stage::film(picture, stage::Fit::Cover, px(b.r));
                 div().absolute().inset_0().opacity(opacity).child(film)
             }))

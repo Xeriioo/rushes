@@ -18,6 +18,8 @@ use crate::layout::{self, FRAME_W, PLAYER_BOTTOM, PLAYER_MENU, PLAYER_SIDE, PLAY
 use crate::state::View;
 
 /// Tallest list of tracks, from the bottom of the window.
+/// Row of the menu of the tracks.
+const ROW_H: f32 = 38.;
 const MENU_ROOM: f32 = 120.;
 
 /// Subtitles offered at most after a search: the best ones come first.
@@ -273,6 +275,7 @@ impl Screen {
             .w(px(width))
             .max_h(px((self.motion.frame.h - PLAYER_MENU - MENU_ROOM).max(160.)))
             .overflow_y_scroll()
+            .track_scroll(&p.menu_scroll)
             .p(px(8.))
             .rounded(px(18.))
             .bg(over::panel())
@@ -286,18 +289,56 @@ impl Screen {
         Some(panel.into_any_element())
     }
 
+    fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        match pick {
+            Pick::Audio(k) => self.choose_audio(k, cx),
+            Pick::Subtitle(s) => self.choose_subtitle(s, cx),
+            Pick::Search => self.search_subtitles(cx),
+            Pick::Take(k) => self.take_subtitles(k, cx),
+            Pick::Nothing => {}
+        }
+    }
+
+    /// The arrows and Enter in the menu of the tracks. Returns whether it is open.
+    pub(super) fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.playing.as_mut().filter(|p| p.menu == Some(Menu::Tracks)) else { return false };
+        let mut rows = audio_rows(p);
+        rows.append(&mut subtitle_rows(p));
+        let last = rows.len().saturating_sub(1);
+        p.row = match (key, p.row) {
+            ("down", at) => Some(at.map_or(0, |k| (k + 1).min(last))),
+            ("up", at) => Some(at.map_or(last, |k| k.saturating_sub(1))),
+            (_, at) => at,
+        };
+        if let Some(k) = p.row {
+            // In the middle of the menu, as far as it can be.
+            let room = p.menu_scroll.bounds().size.height;
+            let most = p.menu_scroll.max_offset().y;
+            let to = (px(ROW_H) * (k as f32 + 1.) - room / 2.).clamp(px(0.), most.max(px(0.)));
+            p.menu_scroll.set_offset(gpui::point(px(0.), -to));
+            if key == "enter"
+                && let Some(row) = rows.into_iter().nth(k)
+            {
+                self.pick(row.pick, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
     fn tracks_menu(&self, p: &Playing, cx: &mut Context<Self>) -> AnyElement {
         let head = |text: &str| {
             div().pt(px(8.)).pb(px(2.)).px(px(12.)).body(13.).text_color(over::muted()).child(text.to_owned())
         };
-        let rows = |id: &'static str, rows: Vec<Row>, cx: &mut Context<Self>| {
+        let hot = p.row;
+        let rows = |id: &'static str, first: usize, rows: Vec<Row>, cx: &mut Context<Self>| {
             let lines = rows.into_iter().enumerate().map(move |(i, row)| {
                 let pick = row.pick;
                 div()
                     .id((id, i))
                     .role(gpui::accesskit::Role::RadioButton)
                     .aria_label(row.name.clone())
-                    .h(px(38.))
+                    .h(px(ROW_H))
                     .px(px(12.))
                     .flex()
                     .items_center()
@@ -306,28 +347,24 @@ impl Screen {
                     .medium(14.5)
                     .cursor_pointer()
                     .hover(|s| s.bg(over::row_hover()))
+                    .when(hot == Some(first + i), |d| d.bg(over::row_hover()))
                     .child(div().flex_1().min_w_0().truncate().child(row.name))
                     .children(row.on.then(|| icon("check", 16., over::text())))
-                    .on_click(cx.listener(move |this, _, _, cx| match pick.clone() {
-                        Pick::Audio(k) => this.choose_audio(k, cx),
-                        Pick::Subtitle(s) => this.choose_subtitle(s, cx),
-                        Pick::Search => this.search_subtitles(cx),
-                        Pick::Take(k) => this.take_subtitles(k, cx),
-                        Pick::Nothing => {}
-                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick(pick.clone(), cx)))
             });
             div().children(lines.collect::<Vec<_>>())
         };
         let (audio, subtitles) = (audio_rows(p), subtitle_rows(p));
+        let heard = audio.len();
         let screen = cx.entity().downgrade();
         let speeds = SPEEDS.map(|(_, fr, en)| SharedString::from(tr(fr, en).to_owned()));
         let speeds = Segments::new("speed", speeds, p.speed, move |k, _, cx| {
             _ = screen.update(cx, |this, cx| this.set_speed(k, cx));
         });
         div()
-            .when(!audio.is_empty(), |d| d.child(head("Audio")).child(rows("audio", audio, cx)))
+            .when(!audio.is_empty(), |d| d.child(head("Audio")).child(rows("audio", 0, audio, cx)))
             .child(head(tr("Sous-titres", "Subtitles")))
-            .child(rows("subtitle", subtitles, cx))
+            .child(rows("subtitle", heard, subtitles, cx))
             .child(head(tr("Vitesse", "Speed")))
             .child(div().flex().mt(px(4.)).mx(px(8.)).mb(px(8.)).child(speeds.over_film()))
             .into_any_element()
@@ -338,6 +375,10 @@ impl Screen {
         let opacity = self.motion.next.alpha();
         let next = self.next.as_ref().filter(|_| opacity > 0.02)?;
         let b = layout::next_block(self.motion.frame);
+        let soon = match next.left() {
+            Some(s) => format!("{} {s} s", tr("À voir ensuite, dans", "Up next, in")),
+            None => tr("À voir ensuite", "Up next").to_owned(),
+        };
         let watch = Button::new("next", Look::White).icon("play").label(tr("Regarder", "Watch"));
         let again = Button::new("again", Look::Dark).label(tr("Revoir la fin", "See the end"));
         Some(
@@ -348,7 +389,7 @@ impl Screen {
                 .w(px(b.w))
                 .opacity(opacity)
                 .text_color(over::text())
-                .child(div().body(15.).text_color(over::faint()).child(tr("À voir ensuite", "Up next").to_owned()))
+                .child(div().body(15.).text_color(over::faint()).child(soon))
                 .child(
                     div()
                         .mt(px(2.))
