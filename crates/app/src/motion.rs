@@ -623,6 +623,48 @@ mod tests {
         }
     }
 
+    /// Everything the user can go to from everywhere, turned back after a few frames: a new goal moves nothing by itself.
+    #[test]
+    fn a_change_halfway_moves_nothing_at_once() {
+        let place = |view, open, page| {
+            let mut s = state(60);
+            (s.view, s.open, s.page) = (view, open, page);
+            s.strip = Strip { version: 1, count: 12, people: false };
+            (s.current, s.recent_top) = (3, 300.);
+            s
+        };
+        let mut places = vec![place(View::Home, false, Page::Home), place(View::Home, true, Page::Home)];
+        places.extend([Page::Films, Page::Requests, Page::Settings].map(|page| place(View::Home, true, page)));
+        places.extend([false, true].map(|open| place(View::Title, open, Page::Home)));
+        places.extend([View::Play, View::End, View::Find].map(|view| place(view, false, Page::Home)));
+        places.push(State { mini: true, ..place(View::Home, true, Page::Films) });
+        places.push(State { idle: true, ..place(View::Home, false, Page::Home) });
+        let near = |a: Box2, b: Box2| {
+            [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)].iter().all(|(a, b)| (a - b).abs() < 1.01)
+        };
+        for (i, from) in places.iter().enumerate() {
+            for (j, to) in places.iter().enumerate().filter(|(j, _)| *j != i) {
+                let mut m = Motion::new(from, F, 2.4);
+                settle(&mut m, from);
+                for (wait, next) in [(0, to), (9, from), (7, to), (5, from)] {
+                    let now = if std::ptr::eq(next, to) { from } else { to };
+                    (0..wait).for_each(|_| _ = m.advance(now, DT, false));
+                    let (posters, picture, drawer) = (boxes(&m), m.picture.map(|s| s.get()), m.drawer.get());
+                    let cards: Vec<_> = m.cards.iter().map(|c| c.y.get()).collect();
+                    m.aim(next, F, 2.4);
+                    assert_eq!((picture, drawer), (m.picture.map(|s| s.get()), m.drawer.get()), "{i} to {j}");
+                    let after = boxes(&m);
+                    for (title, b) in posters {
+                        let a = after[&title];
+                        assert!(near(a, b), "poster {title}, {i} to {j} after {wait}: {b:?} then {a:?}");
+                    }
+                    assert!(m.cards.iter().zip(cards).all(|(c, y)| c.y.get() == y), "cards, {i} to {j}");
+                }
+                settle(&mut m, from);
+            }
+        }
+    }
+
     #[test]
     fn posters_come_to_rest_on_whole_pixels() {
         for density in [1., 1.25, 1.5, 2.] {

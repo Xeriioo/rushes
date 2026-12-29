@@ -6,7 +6,7 @@ use library::db::Mark;
 use ui::anim::use_spring;
 use ui::spring::Tune;
 use ui::theme::{Type, over, theme};
-use ui::{Button, Look, Stars, art, icon};
+use ui::{Button, Look, Paragraph, Stars, art, icon};
 
 use super::Screen;
 use crate::data;
@@ -46,7 +46,7 @@ impl Screen {
             // Over the open page there is room for one line.
             None => {
                 let lines = if self.state.view == View::Title && self.state.open { 1 } else { 3 };
-                div().w(px(760.)).display().line_clamp(lines).child(film.title.clone())
+                div().display().child(Paragraph::new(film.title.clone(), 760.).lines(lines))
             }
         };
         let at_home = !matches!(self.state.view, View::Title | View::Play | View::End);
@@ -140,9 +140,7 @@ impl Screen {
                             .opacity(m.overview.alpha())
                             .body(15.5)
                             .line_height(px(23.25))
-                            .line_clamp(3)
-                            .text_ellipsis()
-                            .child(film.overview.clone()),
+                            .child(Paragraph::new(film.overview.clone(), 560.).lines(3)),
                     )
                     .children(ratings.map(|ratings| {
                         div().absolute().top(px(31.)).opacity(second * (2. * around - 1.).max(0.)).child(ratings)

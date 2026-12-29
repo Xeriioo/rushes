@@ -472,6 +472,8 @@ pub const CARD_H: f32 = 119.;
 pub const FACE_W: f32 = 88.;
 pub const FACE_H: f32 = 128.;
 pub const MEMBER_W: f32 = 205.;
+/// The facts at the right of the story of a title.
+pub const ABOUT_FACTS: f32 = 420.;
 
 /// Distance between two cards of the title page.
 pub fn card_step(people: bool) -> f32 {

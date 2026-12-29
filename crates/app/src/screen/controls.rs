@@ -7,7 +7,7 @@ use library::text::clock;
 use ui::anim::use_spring;
 use ui::spring::Tune;
 use ui::theme::{Type, over};
-use ui::{Button, Look, Slider, art, icon};
+use ui::{Button, Look, Paragraph, Slider, art, icon};
 
 use super::Screen;
 use super::film::{FLASH, JUMP, Playing, chapter_name, heading};
@@ -479,8 +479,7 @@ impl Screen {
                         .mt(px(2.))
                         .heading(38., "Geist T35")
                         .line_height(px(44.))
-                        .line_clamp(3)
-                        .child(next.name.clone()),
+                        .child(Paragraph::new(next.name.clone(), b.w).lines(3)),
                 )
                 .child(
                     div()
@@ -489,9 +488,7 @@ impl Screen {
                         .body(15.5)
                         .line_height(px(23.25))
                         .text_color(over::soft())
-                        .line_clamp(5)
-                        .text_ellipsis()
-                        .child(next.text.clone()),
+                        .child(Paragraph::new(next.text.clone(), b.w).lines(5)),
                 )
                 .child(
                     div()

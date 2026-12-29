@@ -290,6 +290,7 @@ impl Screen {
         if let Some(backend) = &screen.backend {
             backend.ask_pc(Ask::Folders(screen.settings.folders.clone()));
         }
+        screen.browse.read(&screen.library);
         screen.dress(window, cx);
         screen.changed(cx);
         screen.resume_session(window, cx);

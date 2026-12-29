@@ -14,7 +14,7 @@ use library::sheet::{Episode, Person, SeasonState};
 use library::{Art, Sheet, Title, sync};
 use silo::types::MediaRequestCreate;
 use ui::theme::{Type, theme};
-use ui::{Button, Caption, Look, Segments, Tile, art};
+use ui::{Button, Caption, Look, Paragraph, Segments, Tile, art};
 
 use super::shelves::{Line, Size};
 use super::{Screen, requests};
@@ -678,14 +678,20 @@ impl Screen {
     fn about(&self, film: &Title, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let tagline = Some(self.page.sheet.tagline.clone()).filter(|text| !text.is_empty());
+        let wide = (self.motion.frame.content() - layout::ABOUT_FACTS - 60.).min(680.);
         let story = div()
-            .flex_1()
-            .min_w_0()
-            .max_w(px(680.))
+            .flex_none()
+            .w(px(wide))
             .children(tagline.map(|text| {
                 div().mb(px(10.)).heading(21., "Geist T25").line_height(px(28.)).text_color(t.fg).child(text)
             }))
-            .child(div().body(15.5).line_height(px(25.)).text_color(t.fg).child(film.overview.clone()));
+            .child(
+                div()
+                    .body(15.5)
+                    .line_height(px(25.))
+                    .text_color(t.fg)
+                    .child(Paragraph::new(film.overview.clone(), wide)),
+            );
         let facts = data::about(film, &self.page.sheet).into_iter().map(|(name, value)| {
             div()
                 .flex()
@@ -693,7 +699,13 @@ impl Screen {
                 .child(div().flex_none().w(px(120.)).body(14.5).text_color(t.muted).child(name))
                 .child(div().flex_1().min_w_0().medium(14.5).text_color(t.fg).child(value))
         });
-        let facts = div().flex_none().w(px(420.)).flex().flex_col().gap(px(7.)).children(facts.collect::<Vec<_>>());
+        let facts = div()
+            .flex_none()
+            .w(px(layout::ABOUT_FACTS))
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .children(facts.collect::<Vec<_>>());
         div().flex().justify_between().gap(px(60.)).child(story).child(facts).into_any_element()
     }
 
@@ -937,7 +949,11 @@ fn face(
                 .top(px(4.))
                 .w(px(layout::MEMBER_W - FACE_W - 12.))
                 .child(
-                    div().medium(14.).line_height(px(17.5)).text_color(t.fg).line_clamp(2).child(member.name.clone()),
+                    div()
+                        .medium(14.)
+                        .line_height(px(17.5))
+                        .text_color(t.fg)
+                        .child(Paragraph::new(member.name.clone(), layout::MEMBER_W - FACE_W - 12.).lines(2)),
                 )
                 .child(
                     div()
@@ -945,8 +961,7 @@ fn face(
                         .body(13.)
                         .line_height(px(17.))
                         .text_color(t.muted)
-                        .line_clamp(3)
-                        .child(member.role.clone()),
+                        .child(Paragraph::new(member.role.clone(), layout::MEMBER_W - FACE_W - 12.).lines(3)),
                 ),
         )
         .into_any_element()

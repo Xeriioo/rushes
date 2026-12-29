@@ -10,7 +10,7 @@ use library::{Art, Title};
 use ui::anim::use_spring;
 use ui::spring::Tune;
 use ui::theme::{Type, theme};
-use ui::{Button, Caption, Look, Tile, art};
+use ui::{Button, Caption, Look, Paragraph, Tile, art};
 
 use super::Screen;
 use crate::data;
@@ -257,7 +257,7 @@ impl Screen {
             // Without artwork the title says what it is.
             .when(missing && !wide, |d| {
                 let name = div().absolute().top_0().left_0().w(px(w)).h(px(h)).p(px(12.));
-                d.child(name.medium(14.).text_color(t.muted).child(film.title.clone()))
+                d.child(name.medium(14.).text_color(t.muted).child(Paragraph::new(film.title.clone(), w - 24.)))
             })
             .into_any_element()
     }

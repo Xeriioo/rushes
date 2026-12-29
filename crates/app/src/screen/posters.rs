@@ -3,7 +3,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, IntoElement, Rgba, Window, div, px};
 use ui::theme::{Type, theme};
-use ui::{Caption, Tile, art};
+use ui::{Caption, Paragraph, Tile, art};
 
 use super::Screen;
 use crate::data;
@@ -86,7 +86,7 @@ impl Screen {
         // Without artwork the title says what it is.
         let name = missing.then(|| {
             let at = div().absolute().left(px(b.x)).top(px(b.y - top)).w(px(b.w)).h(px(b.h)).p(px(12.));
-            at.opacity(opacity).medium(14.).text_color(t.muted).child(film.title.clone())
+            at.opacity(opacity).medium(14.).text_color(t.muted).child(Paragraph::new(film.title.clone(), b.w - 24.))
         });
         let element = div().absolute().inset_0().child(tile.draw(&t)).children(name);
         Some(element.into_any_element())

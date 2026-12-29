@@ -13,7 +13,7 @@ use silo::types::{MediaRequestCreate, RequestMediaDetail, RequestMediaResult, Re
 use ui::anim::{Entrance, use_spring};
 use ui::spring::Tune;
 use ui::theme::{Type, alpha, mix, theme};
-use ui::{Button, Look, TextField, art, icon};
+use ui::{Button, Look, Paragraph, TextField, art, icon};
 
 use super::Screen;
 use crate::backend::Account;
@@ -524,7 +524,12 @@ impl Screen {
             div().mt(px(4.)).mb(px(12.)).body(14.5).text_color(t.muted).child(facts.join(", ")).into_any_element(),
         ];
         if !overview.is_empty() {
-            let overview = div().mb(px(14.)).body(15.).line_height(px(22.5)).text_color(t.fg).child(overview);
+            let overview = div()
+                .mb(px(14.))
+                .body(15.)
+                .line_height(px(22.5))
+                .text_color(t.fg)
+                .child(Paragraph::new(overview, ASIDE_W));
             lines.push(overview.into_any_element());
         }
         let state = detail.map_or(&one.request, |d| &d.request);
