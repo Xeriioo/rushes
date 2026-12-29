@@ -532,7 +532,11 @@ type Words = (&'static str, &'static str);
 /// What keys do, and which ones.
 pub(super) type Shortcut = (Words, &'static [Words]);
 
-const EVERYWHERE: [Shortcut; 1] = [(("Rechercher partout", "Search everywhere"), &[("Ctrl", "Ctrl"), ("K", "K")])];
+const EVERYWHERE: [Shortcut; 3] = [
+    (("Rechercher partout", "Search everywhere"), &[("Ctrl", "Ctrl"), ("K", "K")]),
+    (("Page précédente", "Previous page"), &[("Ctrl", "Ctrl"), ("Page ↑", "Page Up")]),
+    (("Page suivante", "Next page"), &[("Ctrl", "Ctrl"), ("Page ↓", "Page Down")]),
+];
 
 /// The keys of the player.
 pub(super) const FILM_KEYS: [Shortcut; 17] = [

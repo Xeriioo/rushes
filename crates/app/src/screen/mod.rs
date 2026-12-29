@@ -1037,13 +1037,29 @@ impl Screen {
             }
             return cx.stop_propagation();
         }
+        if stroke.modifiers.control && matches!(stroke.key.as_str(), "pageup" | "pagedown") {
+            self.turn_page(stroke.key == "pagedown", window, cx);
+            return cx.stop_propagation();
+        }
         if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
             return;
+        }
+        if stroke.key == "tab" && !matches!(self.state.view, View::Hello | View::Find) {
+            match stroke.modifiers.shift {
+                true => window.focus_prev(cx),
+                false => window.focus_next(cx),
+            }
+            return cx.stop_propagation();
         }
         let typing = [&self.filter, &self.asks.field, &self.local.field]
             .into_iter()
             .any(|field| field.focus_handle(cx).is_focused(window));
         let (view, open) = (self.state.view, self.state.open);
+        // The arrows and Escape are not for the button that has the keyboard: it gives it back.
+        let leaves = matches!(stroke.key.as_str(), "left" | "right" | "up" | "down" | "escape");
+        if leaves && !typing && !matches!(view, View::Hello | View::Find) {
+            window.focus(&self.focus, cx);
+        }
         match (view, stroke.key.as_str()) {
             (View::Hello, "enter") => self.hello_enter(window, cx),
             (View::Hello, "escape") => self.hello_back(window, cx),

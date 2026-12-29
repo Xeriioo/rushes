@@ -164,7 +164,11 @@ impl RenderOnce for Button {
             .medium(if self.small { 13.5 } else { 15. })
             .text_color(fg)
             .whitespace_nowrap()
-            .focus_visible(|s| s.border_2().border_color(t.muted))
+            // The ring takes its place from the margins: the button keeps its width.
+            .focus_visible(|s| {
+                let s = s.border_2().border_color(t.muted);
+                if labelled { s.px(px(if self.small { 11. } else { 16. })) } else { s }
+            })
             .children(self.icon.map(|name| icon(name, 18., fg)))
             .children(self.label)
             .when(self.disabled, |d| d.opacity(0.4))

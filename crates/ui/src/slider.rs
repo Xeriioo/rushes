@@ -119,6 +119,18 @@ impl RenderOnce for Slider {
         let start = self.from * way;
         let (low, high) = (place.min(start), place.max(start));
         let (value, steps, on_move) = (self.value, self.steps, self.on_move);
+        let keys = {
+            let on_move = on_move.clone();
+            move |event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App| {
+                let by = match event.keystroke.key.as_str() {
+                    "left" => -1.,
+                    "right" => 1.,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                on_move(step(value + by / steps as f32, steps), window, cx);
+            }
+        };
         let share = {
             let at = at.clone();
             move |x: Pixels| step(f32::from(x - at.get().left() - px(KNOB / 2.)) / way, steps)
@@ -197,6 +209,10 @@ impl RenderOnce for Slider {
             .debug_selector(|| selector)
             .role(gpui::accesskit::Role::Slider)
             .aria_label(self.name)
+            .tab_index(0)
+            .on_key_down(keys)
+            .rounded(px(TALL / 2.))
+            .focus_visible(|s| s.bg(alpha(full, 0.14)))
             .relative()
             .flex_none()
             .w(px(self.width))

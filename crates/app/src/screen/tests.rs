@@ -590,3 +590,27 @@ fn the_arrows_reach_every_picture(cx: &mut TestAppContext) {
     w.at(View::Home, true, Page::Films);
     assert_eq!(w.get(Screen::place), crate::pad::Place::Library { corner: false });
 }
+
+#[gpui::test]
+fn tab_reaches_the_controls_and_the_arrows_give_the_keyboard_back(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.keys("ctrl-pagedown");
+    w.at(View::Home, true, Page::Films);
+    w.keys("ctrl-pageup");
+    w.at(View::Home, false, Page::Home);
+    // Every stop is on screen, and going round comes back to the first.
+    let focused = |w: &mut Walk| w.cx.update(|window, cx| window.focused(cx));
+    w.keys("tab");
+    let first = focused(&mut w);
+    assert!(first.is_some());
+    let round = (1..80).find(|_| {
+        w.keys("tab");
+        focused(&mut w) == first
+    });
+    assert!(round.is_some_and(|n| n >= RAIL_STOPS), "{round:?}");
+    w.keys("shift-tab right");
+    assert!(w.screen.update_in(w.cx, |s, window, _| s.focus.is_focused(window)));
+}
+
+/// The entries of the rail.
+const RAIL_STOPS: usize = 8;

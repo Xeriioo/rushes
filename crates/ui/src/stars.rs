@@ -6,7 +6,7 @@ use gpui::prelude::*;
 use gpui::{App, ElementId, IntoElement, MouseButton, SharedString, Window, div, px};
 
 use crate::controls::icon;
-use crate::theme::{over, theme};
+use crate::theme::{alpha, over, theme};
 
 const SIZE: f32 = 20.;
 const STEP: f32 = 24.;
@@ -59,11 +59,27 @@ impl RenderOnce for Stars {
             pointed => pointed,
         };
         let left = pointed.clone();
+        let (by_key, disabled) = (self.on_rate.clone(), self.disabled);
+        let keys = move |event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App| {
+            let to = match event.keystroke.key.as_str() {
+                "left" => value.saturating_sub(1),
+                "right" => (value + 1).min(10),
+                _ => return,
+            };
+            cx.stop_propagation();
+            if to != value && !disabled {
+                by_key(to, window, cx);
+            }
+        };
         div()
             .id(self.id.clone())
             .debug_selector(|| self.id.to_string())
             .role(gpui::accesskit::Role::Slider)
             .aria_label(self.name)
+            .tab_index(0)
+            .on_key_down(keys)
+            .rounded(px(STEP / 4.))
+            .focus_visible(|s| s.bg(alpha(full, 0.14)))
             .relative()
             .flex_none()
             .w(px(5. * STEP))
