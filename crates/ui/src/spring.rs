@@ -19,6 +19,13 @@ impl Tune {
     pub const PANEL: Self = Self::new(320., 0.8);
     pub const NAV: Self = Self::new(300., 0.72);
     pub const SCROLL: Self = Self::new(260., 0.95);
+    // The line of time: how thick, where it bends, how much, and the images that fan out.
+    pub const LINE: Self = Self::new(260., 0.8);
+    pub const LINE_AT: Self = Self::new(420., 0.82);
+    pub const LINE_BEND: Self = Self::new(300., 0.3);
+    pub const FAN: Self = Self::new(170., 0.8);
+    /// Controls of the player that come and go.
+    pub const CONTROLS: Self = Self::new(90., 1.);
     /// Opacities: quick, and never past their goal.
     pub const FADE: Self = Self::new(320., 1.);
 

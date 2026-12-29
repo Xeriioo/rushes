@@ -21,9 +21,11 @@ pub const ORIGINAL: &str = "original_http";
 pub const PROGRESSIVE: &str = "server_remux_progressive";
 
 /// What this client understands. Offered when the server knows it too.
-const FEATURES: [&str; 9] = [
+///
+/// Not `header_authenticated_media_v1`: a film lasts longer than an access token, and mpv would keep sending the one it
+/// was given. Without it the address of the stream is signed for a day, and the session never reaches mpv.
+const FEATURES: [&str; 8] = [
     "playback_plan_v3",
-    "header_authenticated_media_v1",
     "software_video_decode_v1",
     "embedded_subtitles_v1",
     "subrip_sidecar_v1",
@@ -341,12 +343,9 @@ impl Attempt {
         }
     }
 
-    /// Address of the stream, and the headers it needs. The session only goes to its own server.
-    pub async fn stream(&self) -> Result<(String, Vec<(String, String)>)> {
-        let url = self.client.absolute(&self.plan.stream.url)?;
-        let ours = url.origin() == self.client.base().origin();
-        let headers = if ours { self.client.media_headers().await? } else { Vec::new() };
-        Ok((url.into(), headers))
+    /// Address of the stream. It is signed: not for a log.
+    pub fn stream(&self) -> Result<String> {
+        Ok(self.client.absolute(&self.plan.stream.url)?.into())
     }
 
     /// The text of a subtitle track that is a file of its own.
@@ -471,8 +470,10 @@ mod tests {
         let mut attempt = playing(start(&client, &file, 42.).await);
         assert!(attempt.is_original() && attempt.reaches(3.));
         assert_eq!(attempt.plan.timeline.player_start_seconds, 42.);
-        let (url, headers) = attempt.stream().await.unwrap();
-        assert!(url.starts_with(client.base().as_str()) && !headers.is_empty());
+        let url = attempt.stream().unwrap();
+        assert!(url.starts_with(client.base().as_str()));
+        // No session with it: the address is enough.
+        assert!(reqwest::get(&url).await.unwrap().status().is_success());
         attempt.report(50., false).await.unwrap();
         attempt.report(61.5, false).await.unwrap();
         assert_eq!(left_at(&client).await, Some(61.5));

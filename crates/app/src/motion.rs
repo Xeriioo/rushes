@@ -182,7 +182,7 @@ impl Motion {
     }
 
     fn aim_cards(&mut self, s: &State, f: Frame) {
-        let shown = s.view == View::Title;
+        let shown = s.view == View::Title || s.view == View::Play && s.scenes;
         if self.strip.version != s.strip.version {
             self.cards.clear();
             self.tx.jump(s.tx);
@@ -385,6 +385,23 @@ impl Motion {
     pub fn picture(&self) -> Box2 {
         let [x, y, w, h, r] = [0, 1, 2, 3, 4].map(|i| self.picture[i].get());
         Box2 { x, y, w: w.max(1.), h: h.max(1.), r: r.max(0.) }
+    }
+
+    /// The picture swells a little when the film starts, and shrinks when it stops.
+    pub fn nudge_picture(&mut self, playing: bool) {
+        let push = if playing { 160. } else { -160. };
+        self.picture[0].kick(-push / 2.);
+        self.picture[2].kick(push);
+    }
+
+    pub fn tune_picture(&mut self, tune: Tune) {
+        for spring in &mut self.picture {
+            spring.tune = tune;
+        }
+    }
+
+    pub fn picture_at_rest(&self) -> bool {
+        self.picture.iter().all(Spring::at_rest)
     }
 
     /// Where a poster is in the window.

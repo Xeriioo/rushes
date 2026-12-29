@@ -13,6 +13,7 @@ use ui::theme::{Type, over, theme};
 use ui::{Button, Look, Segments, art, line};
 
 use super::Screen;
+use super::film::episode_of;
 use crate::data;
 use crate::i18n::{count, tr};
 use crate::layout::{self, CARD_H, CARD_W, FACE_H, FACE_W, LEFT};
@@ -30,6 +31,10 @@ pub(super) struct Open {
     /// What the cards show, to tell when they change.
     cards: (String, Option<Tab>, u32),
     pub person: Person,
+    /// Something of it plays as soon as its episodes are known.
+    pub play: bool,
+    /// The strip was opened over the film: it only has scenes, even while it leaves.
+    pub strip: bool,
     /// Season being asked for.
     asking: Option<u32>,
     /// What the server is told, one request at a time per title and mark, and where the user wants it.
@@ -145,7 +150,10 @@ impl Screen {
         tabs
     }
 
-    fn tab(&self) -> Option<Tab> {
+    pub(super) fn tab(&self) -> Option<Tab> {
+        if self.state.view == View::Play {
+            return Some(Tab::Scenes).filter(|tab| self.tabs().contains(tab));
+        }
         let tabs = self.tabs();
         self.state.tab.filter(|tab| tabs.contains(tab)).or(tabs.first().copied())
     }
@@ -159,7 +167,7 @@ impl Screen {
         self.state.season.and_then(named).or_else(|| next.and_then(named)).or_else(here).or(seasons.first())
     }
 
-    fn episodes(&self) -> impl Iterator<Item = &Episode> {
+    pub(super) fn episodes(&self) -> impl Iterator<Item = &Episode> {
         let season = self.season().map(|s| s.number);
         self.page.sheet.episodes.iter().filter(move |e| Some(e.season) == season)
     }
@@ -225,9 +233,35 @@ impl Screen {
         self.changed(cx);
     }
 
-    pub(super) fn open_card(&mut self, k: usize, cx: &mut Context<Self>) {
-        // Scenes and episodes start the film: that comes with the player.
-        if self.tab() == Some(Tab::Cast)
+    /// Whether the episodes of this title are not known yet.
+    pub(super) fn unread(&self) -> bool {
+        !self.page.ready
+    }
+
+    pub(super) fn open_card(&mut self, k: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(film) = self.film() else { return };
+        let playable = self.playable(film);
+        if film.is_series() {
+            let Some(what) = self.episodes().nth(k).filter(|_| playable).map(|e| episode_of(film, e)) else { return };
+            if self.playing.as_ref().is_some_and(|p| p.what == what) {
+                return self.show_scenes(false, cx);
+            }
+            self.fly(k);
+            return self.play(what, None, window, cx);
+        }
+        if self.tab() == Some(Tab::Scenes) {
+            let Some(at) = self.page.sheet.scenes.get(k).map(|s| f64::from(s.at)) else { return };
+            self.fly(k);
+            if let Some(length) = self.playing.as_ref().map(|p| p.duration()) {
+                self.show_scenes(false, cx);
+                self.seek(at * length, cx);
+            } else if let Some(what) = self.what(self.state.current).filter(|_| playable) {
+                let at = at * f64::from(what.minutes) * 60.;
+                self.play(what, Some(at), window, cx);
+            } else {
+                self.flight = None;
+            }
+        } else if self.tab() == Some(Tab::Cast)
             && let Some(member) = self.page.sheet.cast.get(k)
         {
             let id = member.id.clone();
@@ -451,6 +485,10 @@ impl Screen {
         let mut low =
             div().absolute().left(px(LEFT)).top_0().w(px(self.motion.frame.content())).h_full().opacity(opacity);
         let head = |segments: Segments| div().absolute().left_0().top(px(20.)).flex().child(segments);
+        if self.page.strip && !film.is_series() {
+            let head = div().absolute().left_0().top(px(27.)).medium(16.).text_color(t.fg);
+            return Some(low.child(head.child(tr("Scènes", "Scenes").to_owned())).into_any_element());
+        }
         if film.is_series() {
             let seasons = &self.page.sheet.seasons;
             let current = self.season()?;

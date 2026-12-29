@@ -4871,9 +4871,11 @@ dependencies = [
  "jiff 0.2.46",
  "library",
  "log",
+ "player",
  "serde",
  "serde_json",
  "silo",
+ "stage",
  "tokio",
  "ui",
 ]

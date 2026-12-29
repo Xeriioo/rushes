@@ -267,6 +267,29 @@ pub fn title_poster(f: Frame) -> Poster {
     Poster { x: LEFT, y: f.h - 566., scale: 200. / POSTER_W, opacity: 1., caption: 0. }
 }
 
+/// The line of time of the player: what answers to the pointer, the line itself is in its middle.
+pub fn timeline(f: Frame) -> Box2 {
+    Box2 { x: 44., y: f.h - 104., w: f.w - 88., h: 26., r: 0. }
+}
+
+/// Bars at the top and at the bottom of the player.
+pub const PLAYER_SIDE: f32 = 34.;
+pub const PLAYER_TOP: f32 = 24.;
+pub const PLAYER_BOTTOM: f32 = 22.;
+/// Bottom of the menus and of the button that skips, from the bottom of the window.
+pub const PLAYER_MENU: f32 = 84.;
+pub const PLAYER_SKIP: f32 = 128.;
+
+/// Width of the images that follow the pointer on the line of time, and what separates them when they fan out.
+pub const FRAME_W: f32 = 240.;
+pub const FRAME_STEP: f32 = 222.;
+
+/// Where the next film is presented: right of the credits.
+pub fn next_block(f: Frame) -> Box2 {
+    let left = 64. + f.w * 760. / 1440. + 76.;
+    Box2 { x: left, y: f.h * 0.3, w: (f.w - left - 64.).clamp(200., 440.), h: 0., r: 0. }
+}
+
 pub const CARD_W: f32 = 212.;
 pub const CARD_H: f32 = 119.;
 /// The photo of somebody, and the card with their name next to it.

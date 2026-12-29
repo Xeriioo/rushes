@@ -2,13 +2,16 @@
 
 mod backend;
 mod data;
+mod engine;
 mod i18n;
 mod layout;
 mod meter;
 mod motion;
 mod picture;
+mod play;
 mod screen;
 mod state;
+mod timeline;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,7 +76,9 @@ fn main() {
 fn fetch(art: &Art) -> Result<Vec<u8>, artwork::Error> {
     match art {
         Art::File(path) => Ok(std::fs::read(path)?),
-        Art::Silo(_) | Art::Part(..) => Err(artwork::Error::Missing),
+        // The sheet of the sample is a file.
+        Art::Part(sheet, _) => Ok(std::fs::read(sheet.path())?),
+        Art::Silo(_) => Err(artwork::Error::Missing),
         Art::Welcome => Ok(backend::WELCOME.to_vec()),
     }
 }

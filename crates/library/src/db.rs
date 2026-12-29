@@ -318,6 +318,90 @@ impl Db {
         })
     }
 
+    /// Where a film or an episode was left. Known here at once, and by the server once it was told: see `unsent`.
+    /// Past the credits it is finished, and a series goes on with its next episode.
+    pub fn leave_at(&self, id: &str, position: f64, duration: f64, now: &str) -> Result<()> {
+        let done = share(position, duration) >= FINISHED;
+        self.write(|tx| {
+            tx.prepare_cached("INSERT OR REPLACE INTO progress VALUES (?1, ?2, ?3, ?4, ?5, 0)")?
+                .execute(params![id, position, duration, done, now])?;
+            let find = "SELECT series, season, number FROM episode WHERE id = ?1";
+            let episode = tx
+                .prepare_cached(find)?
+                .query_row([id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, u32>(2)?)));
+            // What to go on with: this one, or the one after it.
+            let (title, on) = match episode.optional()? {
+                None => (id.to_owned(), (!done).then_some((None, None, None, position, duration))),
+                Some((series, season, number)) if !done => {
+                    (series, Some((Some(id.to_owned()), Some(season), Some(number), position, duration)))
+                }
+                Some((series, season, number)) => {
+                    let next = tx
+                        .prepare_cached(
+                            "SELECT id, season, number, minutes * 60.0 FROM episode
+                             WHERE series = ?1 AND season > 0 AND (season, number) > (?2, ?3)
+                             ORDER BY season, number LIMIT 1",
+                        )?
+                        .query_row(params![series, season, number], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?, 0., row.get(3)?))
+                        })
+                        .optional()?;
+                    (series, next)
+                }
+            };
+            let Some((episode, season, number, position, duration)) = on else {
+                tx.execute("DELETE FROM resume WHERE title = ?1", [&title])?;
+                return Ok(());
+            };
+            let known = tx
+                .prepare_cached(
+                    "UPDATE resume SET episode = ?2, season = ?3, number = ?4, position = ?5, duration = ?6
+                     WHERE title = ?1",
+                )?
+                .execute(params![title, episode, season, number, position, duration])?;
+            if known == 0 {
+                // Watched last: first of the row.
+                tx.execute(
+                    "INSERT INTO resume SELECT coalesce(min(place), 1) - 1, ?1, ?2, ?3, ?4, ?5, ?6 FROM resume",
+                    params![title, episode, season, number, position, duration],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The second to start from. 0 for what was never started, or was finished.
+    pub fn place(&self, id: &str) -> Result<f64> {
+        let find = "SELECT position, duration FROM progress WHERE id = ?1 AND done = 0";
+        let found = self.sql().query_row(find, [id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        Ok(found.filter(|&(at, of)| share(at, of) < FINISHED).map_or(0., |(at, _): (f64, f64)| at))
+    }
+
+    /// What the server was not told yet. Files that only this PC has stay here.
+    pub fn unsent(&self) -> Result<Vec<ProgressEntry>> {
+        let sql = self.sql();
+        let mut find = sql.prepare_cached(
+            "SELECT id, position, duration, done, updated FROM progress WHERE sent = 0
+             AND (id IN (SELECT id FROM copy WHERE source = ?1) OR id IN (SELECT id FROM episode WHERE source = ?1))",
+        )?;
+        let found = find.query_map([SILO], |row| {
+            Ok(ProgressEntry {
+                media_item_id: row.get(0)?,
+                position_seconds: row.get(1)?,
+                duration_seconds: row.get(2)?,
+                completed: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        Ok(found.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The server knows it now, unless the film went on since.
+    pub fn sent(&self, id: &str, updated: &str) -> Result<()> {
+        self.sql().execute("UPDATE progress SET sent = 1 WHERE id = ?1 AND updated = ?2", [id, updated])?;
+        Ok(())
+    }
+
     /// What to go on with, in the order of the server.
     pub fn put_resume(&self, cards: &[CatalogItem]) -> Result<()> {
         self.write(|tx| {
@@ -555,5 +639,40 @@ mod tests {
         let library = db.read().unwrap();
         let progress = |id: &str| library.titles[library.find(id).unwrap()].progress;
         assert_eq!((progress("silo:a"), progress("silo:b")), (0.5, 0.));
+    }
+
+    #[test]
+    fn a_series_goes_on_with_its_next_episode() {
+        let db = Db::in_memory().unwrap();
+        db.put_cards(&[CatalogItem { r#type: "series".into(), ..card("s", None, "1") }], 1).unwrap();
+        let episode = |season_number, episode_number| Episode {
+            content_id: format!("s{season_number}e{episode_number}"),
+            season_number,
+            episode_number,
+            title: String::new(),
+            overview: None,
+            runtime: 50.,
+            still_url: None,
+            air_date: None,
+            user_data: None,
+        };
+        db.put_seasons("s", &[], &[episode(1, 1), episode(1, 2), episode(2, 1)]).unwrap();
+        let next = |db: &Db| {
+            let library = db.read().unwrap();
+            let title = &library.titles[library.find("silo:s").unwrap()];
+            (title.next.as_ref().map(|n| n.id.clone()), title.progress, library.resume.len())
+        };
+        db.leave_at("s1e2", 1500., 3000., "a").unwrap();
+        assert_eq!((next(&db), db.place("s1e2").unwrap()), ((Some("s1e2".into()), 0.5, 1), 1500.));
+        db.leave_at("s1e2", 2950., 3000., "b").unwrap();
+        assert_eq!((next(&db), db.place("s1e2").unwrap()), ((Some("s2e1".into()), 0., 1), 0.));
+        assert_eq!(db.unsent().unwrap().len(), 1);
+        // The film went on while the server was told: what it was told is no longer the last word.
+        db.sent("s1e2", "a").unwrap();
+        assert_eq!(db.unsent().unwrap().len(), 1);
+        db.sent("s1e2", "b").unwrap();
+        assert!(db.unsent().unwrap().is_empty());
+        db.leave_at("s2e1", 3000., 3000., "c").unwrap();
+        assert_eq!(next(&db), (None, 0., 0));
     }
 }

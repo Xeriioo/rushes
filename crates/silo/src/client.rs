@@ -188,16 +188,6 @@ impl Client {
         self.base.join(address).map_err(|error| Error::Unexpected(error.to_string()))
     }
 
-    /// The headers that authorise a media request, for the player. Only for addresses of this server.
-    pub async fn media_headers(&self) -> Result<Vec<(String, String)>> {
-        let mut headers = vec![("Authorization".to_owned(), format!("Bearer {}", self.access().await?))];
-        if let Some(profile) = self.profile() {
-            headers.push(("X-Profile-Id".to_owned(), profile.id.clone()));
-            headers.extend(profile.token.clone().map(|token| ("X-Profile-Token".to_owned(), token)));
-        }
-        Ok(headers)
-    }
-
     /// Bytes of an image. Its address is signed: no session is sent, and it may be on another host.
     pub async fn image(&self, address: &str) -> Result<Vec<u8>> {
         let answer = self.http.get(self.absolute(address)?).send().await?;

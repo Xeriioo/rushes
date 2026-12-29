@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use silo::types::WatchTrickplay;
+
 use crate::sheet::{Person, Sheet};
 use crate::text::fold;
 
@@ -109,6 +111,8 @@ pub struct Library {
     pub titles: Vec<Title>,
     /// Pages by key. Only the sample content has them here: the others are read when they are opened.
     pub sheets: HashMap<String, Sheet>,
+    /// Images for seeking, by key: same.
+    pub tiles: HashMap<String, WatchTrickplay>,
     /// Started and not finished, last watched first.
     pub resume: Vec<usize>,
     index: HashMap<String, usize>,

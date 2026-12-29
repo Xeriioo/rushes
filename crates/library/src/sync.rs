@@ -1,7 +1,9 @@
 //! Brings what the server has into the database. Each step stands alone: whatever fails, the rest is up to date.
 
 use silo::Client;
-use silo::types::{CalendarEvent, CatalogItem, ItemDetail, MediaRequest, RequestMediaSeason};
+use silo::types::{
+    CalendarEvent, CatalogItem, ItemDetail, MediaRequest, ProgressSyncItem, RequestMediaSeason, WatchTrickplay,
+};
 
 use crate::db::{self, Db, Mark};
 use crate::model::Kind;
@@ -62,8 +64,30 @@ pub async fn latest(client: &Client, db: &Db) -> Result<()> {
     Ok(())
 }
 
+/// Tells the server what was watched without it.
+pub async fn catch_up(client: &Client, db: &Db) -> Result<()> {
+    let left = db.unsent()?;
+    for part in left.chunks(50) {
+        let items: Vec<_> = part
+            .iter()
+            .map(|p| ProgressSyncItem {
+                media_item_id: p.media_item_id.clone(),
+                position_ms: (p.position_seconds * 1000.) as i64,
+                duration_ms: (p.duration_seconds * 1000.) as i64,
+                updated_at: p.updated_at.clone(),
+            })
+            .collect();
+        client.catch_up(&items).await?;
+        for p in part {
+            db.sent(&p.media_item_id, &p.updated_at)?;
+        }
+    }
+    Ok(())
+}
+
 /// Progress, and what to go on with.
 pub async fn marks(client: &Client, db: &Db) -> Result<()> {
+    catch_up(client, db).await?;
     db.put_progress(&client.progress().await?)?;
     let row =
         client.home().await?.into_iter().filter(|s| matches!(s.section_type.as_str(), "continue_watching" | "next_up"));
@@ -135,6 +159,20 @@ pub async fn sheet(client: &Client, db: &Db, id: &str, kind: Kind) -> Result<()>
         Err(error) => return Err(error.into()),
     }
     Ok(())
+}
+
+/// The images made for seeking in a film or an episode. Kept: they do not change.
+pub async fn tiles(client: Option<&Client>, db: &Db, id: &str) -> Result<Option<WatchTrickplay>> {
+    let note = tiles_note(id);
+    if let Some(known) = db.note(&note)? {
+        return Ok(Some(known));
+    }
+    let Some(client) = client else { return Ok(None) };
+    let tiles = client.trickplay(id).await?;
+    if let Some(tiles) = &tiles {
+        db.set_note(&note, tiles)?;
+    }
+    Ok(tiles)
 }
 
 /// Somebody: the server knows all their titles, the pages already read only some.

@@ -1,0 +1,565 @@
+//! One film being played, away from the window: talks to Silo, writes where the film is, finds another way when one
+//! fails. The window owns mpv and tells what it sees with [`Order`]; it hears what to do as [`Told`].
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use library::{Db, sync};
+use silo::playback::{Again, Attempt, Machine, Opened, Wanted};
+use silo::types::{
+    AudioPreferenceUpdate, PlaybackSource, SelectedTracksV3, SubtitleInventoryItemV3, SubtitlePreferenceUpdate,
+    SubtitleSearchResult, TrackIdentityV3, WatchDetail,
+};
+use silo::{Client, Error};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+/// Between two reports to the server. It forgets a film after 45 seconds of silence.
+const REPORT: Duration = Duration::from_secs(10);
+/// The connection was lost: tried again after this long, then twice that…
+const FIRST_TRY: Duration = Duration::from_secs(1);
+const LAST_TRY: Duration = Duration::from_secs(15);
+/// …until this much time went by.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// A move of more than this between two positions is a seek.
+const JUMP: f64 = 5.;
+
+/// What to play.
+pub struct Film {
+    /// Identifier of the film or of the episode, on the server or on this PC.
+    pub id: String,
+    /// A video file of this PC. The server is then only told where it was left.
+    pub file: Option<PathBuf>,
+    /// From the start, whatever is known.
+    pub from: Option<f64>,
+}
+
+/// Where the film is, in seconds of the film.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    pub position: f64,
+    pub duration: f64,
+    pub paused: bool,
+}
+
+pub enum Order {
+    /// Every second, and at each pause or seek.
+    At(Place),
+    Again(Again, f64),
+    /// Fetch the text of a subtitle track.
+    Subtitle(Box<SubtitleInventoryItemV3>),
+    /// Search subtitles in a language.
+    Search(String),
+    Keep(Box<SubtitleSearchResult>),
+    PreferAudio(AudioPreferenceUpdate),
+    PreferSubtitle(SubtitlePreferenceUpdate),
+    /// The user left.
+    Stop(Place),
+}
+
+/// What mpv has to load.
+pub struct Load {
+    pub url: String,
+    /// The same stream goes on: only what surrounds it is new.
+    pub same: bool,
+    /// Second of the stream to start from.
+    pub start: f64,
+    /// What to add to the time of the stream to have the time of the film.
+    pub offset: f64,
+    /// The file as it is. Otherwise the server chose its tracks.
+    pub original: bool,
+    /// Place of the audio track in the file.
+    pub audio: Option<i64>,
+    pub subtitles: Vec<SubtitleInventoryItemV3>,
+    /// The one the server gives with this stream.
+    pub subtitle: Option<String>,
+    pub source: PlaybackSource,
+    /// Whether the player may move by itself, and where.
+    pub window: Window,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Window {
+    pub whole: bool,
+    pub known: Option<(f64, f64)>,
+}
+
+impl Window {
+    /// Whether the stream has this second of the film.
+    pub fn has(&self, position: f64) -> bool {
+        self.whole || self.known.is_some_and(|(from, to)| (from..to).contains(&position))
+    }
+}
+
+pub enum Told {
+    Detail(Box<WatchDetail>),
+    Load(Box<Load>),
+    /// The connection is lost, and being looked for.
+    Waiting,
+    /// This film does not play, and nothing more will be tried.
+    Refused(Refusal),
+    /// The server ended the session.
+    Gone {
+        paused_too_long: bool,
+    },
+    /// The text of a track is in this file.
+    Subtitle(String, PathBuf),
+    NoSubtitle,
+    Found(Vec<SubtitleSearchResult>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Refusal {
+    /// The reason the server gives.
+    Server(String),
+    Offline,
+    Other,
+}
+
+type Orders = mpsc::UnboundedReceiver<Order>;
+
+/// Plays `film` until told to stop. `machine` is not needed for a file of this PC.
+pub async fn run(
+    client: Option<Client>,
+    db: Option<Db>,
+    machine: Arc<Machine>,
+    film: Film,
+    mut orders: Orders,
+    told: flume::Sender<Told>,
+) {
+    let keeper = Keeper { db, id: film.id.clone() };
+    let from = match film.from {
+        Some(from) => from,
+        None => keeper.place().await,
+    };
+    let last = match (&film.file, &client) {
+        (Some(file), _) => local(file, from, &keeper, &mut orders, &told).await,
+        (None, Some(client)) => {
+            let scratch = Scratch::default();
+            Server { client: client.clone(), machine, film, keeper: keeper.clone(), told, scratch, series: None }
+                .play(from, &mut orders)
+                .await
+        }
+        (None, None) => {
+            _ = told.send(Told::Refused(Refusal::Offline));
+            return;
+        }
+    };
+    if let Some(place) = last {
+        keeper.keep(place).await;
+    }
+    // What the server does not know yet: the film was a file, or the last report did not arrive.
+    if let (Some(client), Some(db)) = (client, keeper.db)
+        && let Err(error) = sync::catch_up(&client, &db).await
+    {
+        log::debug!("the server will be told later: {error}");
+    }
+}
+
+/// Writes where the film is.
+#[derive(Clone)]
+struct Keeper {
+    db: Option<Db>,
+    id: String,
+}
+
+impl Keeper {
+    async fn place(&self) -> f64 {
+        let (Some(db), id) = (self.db.clone(), self.id.clone()) else { return 0. };
+        let read = tokio::task::spawn_blocking(move || db.place(&id)).await;
+        read.ok().and_then(|r| r.map_err(|error| log::error!("{error}")).ok()).unwrap_or(0.)
+    }
+
+    /// Returns the date it is kept under.
+    async fn keep(&self, place: Place) -> Option<String> {
+        // Nothing was seen yet, or the length is not known: that would erase what is.
+        if place.duration <= 0. || place.position <= 0. {
+            return None;
+        }
+        let (db, id, now) = (self.db.clone()?, self.id.clone(), jiff::Timestamp::now().to_string());
+        let at = now.clone();
+        let write = move || db.leave_at(&id, place.position, place.duration, &at);
+        match tokio::task::spawn_blocking(write).await {
+            Ok(Ok(())) => Some(now),
+            Ok(Err(error)) => {
+                log::error!("the place in the film is not kept: {error}");
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    async fn sent(&self, date: String) {
+        let (Some(db), id) = (self.db.clone(), self.id.clone()) else { return };
+        if let Ok(Err(error)) = tokio::task::spawn_blocking(move || db.sent(&id, &date)).await {
+            log::error!("{error}");
+        }
+    }
+}
+
+async fn local(
+    file: &Path,
+    from: f64,
+    keeper: &Keeper,
+    orders: &mut Orders,
+    told: &flume::Sender<Told>,
+) -> Option<Place> {
+    _ = told.send(Told::Load(Box::new(Load {
+        url: file.to_string_lossy().into_owned(),
+        same: false,
+        start: from,
+        offset: 0.,
+        original: true,
+        audio: None,
+        subtitles: Vec::new(),
+        subtitle: None,
+        source: PlaybackSource::default(),
+        window: Window { whole: true, known: None },
+    })));
+    let mut last = None;
+    while let Some(order) = orders.recv().await {
+        match order {
+            Order::At(place) => {
+                last = Some(place);
+                keeper.keep(place).await;
+            }
+            Order::Stop(place) => return Some(place),
+            // A file does not come back by asking again.
+            Order::Again(..) => _ = told.send(Told::Refused(Refusal::Other)),
+            _ => {}
+        }
+    }
+    last
+}
+
+/// Files that live as long as the film.
+#[derive(Default)]
+struct Scratch(Vec<PathBuf>);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// Something asked to the server that did not get its answer yet.
+struct Pending {
+    why: Again,
+    position: f64,
+    wait: Duration,
+    next: Instant,
+    until: Instant,
+}
+
+impl Pending {
+    fn new(why: Again, position: f64) -> Self {
+        let now = Instant::now();
+        Self { why, position, wait: FIRST_TRY, next: now, until: now + PATIENCE }
+    }
+
+    /// Later. False when it lasted long enough.
+    fn later(&mut self) -> bool {
+        let now = Instant::now();
+        (self.next, self.wait) = (now + self.wait, (self.wait * 2).min(LAST_TRY));
+        self.next < self.until
+    }
+}
+
+/// What an answer to a new plan means.
+enum Turn {
+    Done,
+    Later,
+    Over,
+}
+
+struct Server {
+    client: Client,
+    machine: Arc<Machine>,
+    film: Film,
+    keeper: Keeper,
+    told: flume::Sender<Told>,
+    scratch: Scratch,
+    /// Whose habits a choice of track changes. None for a film.
+    series: Option<String>,
+}
+
+impl Server {
+    fn tell(&self, told: Told) {
+        _ = self.told.send(told);
+    }
+
+    async fn play(mut self, from: f64, orders: &mut Orders) -> Option<Place> {
+        let mut file = String::new();
+        let mut attempt: Option<Box<Attempt>> = None;
+        let mut pending = Some(Pending::new(Again::Lost, from));
+        let mut last: Option<Place> = None;
+        // The date of the last place that was written, to say that the server knows it.
+        let mut kept: Option<String> = None;
+        let mut reports = tokio::time::interval(REPORT);
+        reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let stop = loop {
+            let next = pending.as_ref().map(|p| p.next);
+            let try_again = async {
+                match next {
+                    Some(next) => tokio::time::sleep_until(next).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let mut report = false;
+            tokio::select! {
+                order = orders.recv() => match order {
+                    None => break last,
+                    Some(Order::Stop(place)) => break Some(place),
+                    Some(Order::At(place)) => {
+                        report = last.is_some_and(|l| {
+                            l.paused != place.paused || (l.position - place.position).abs() > JUMP
+                        });
+                        last = Some(place);
+                        kept = self.keeper.keep(place).await.or(kept);
+                    }
+                    Some(Order::Again(why, position)) => pending = Some(Pending::new(why, position)),
+                    Some(order) => {
+                        if let Some(why) = self.aside(order, &file, attempt.as_deref()).await {
+                            pending = Some(Pending::new(why, last.map_or(from, |l| l.position)));
+                        }
+                    }
+                },
+                () = try_again => {
+                    let Some(mut asked) = pending.take() else { continue };
+                    let turn = match &mut attempt {
+                        Some(running) => match self.ask_again(running, &asked).await {
+                            // The session is lost, the film is not: from the same place, with a new one.
+                            None => {
+                                attempt = None;
+                                asked.next = Instant::now();
+                                pending = Some(asked);
+                                continue;
+                            }
+                            Some(turn) => turn,
+                        },
+                        none => match self.start(&mut file, asked.position, &asked.why).await {
+                            Ok(started) => {
+                                *none = Some(started);
+                                Turn::Done
+                            }
+                            Err(turn) => turn,
+                        },
+                    };
+                    match turn {
+                        Turn::Done => {}
+                        Turn::Over => break last,
+                        Turn::Later if asked.later() => {
+                            self.tell(Told::Waiting);
+                            pending = Some(asked);
+                        }
+                        Turn::Later => {
+                            self.tell(Told::Refused(Refusal::Offline));
+                            break last;
+                        }
+                    }
+                }
+                _ = reports.tick() => report = true,
+            }
+            let (Some(running), Some(place), true, None) = (&mut attempt, last, report, &pending) else { continue };
+            match running.report(place.position, place.paused).await {
+                Ok(()) => {
+                    if let Some(date) = kept.take() {
+                        self.keeper.sent(date).await;
+                    }
+                }
+                Err(Error::Refused { status: 410, kind, .. }) => {
+                    self.tell(Told::Gone { paused_too_long: kind == "playback_session_paused_timeout" });
+                    attempt = None;
+                    break last;
+                }
+                // The stream itself tells when it no longer comes.
+                Err(error) => log::debug!("the server was not told where the film is: {error}"),
+            }
+        };
+        if let Some(place) = stop {
+            kept = self.keeper.keep(place).await.or(kept);
+        }
+        if let Some(running) = attempt {
+            match running.stop(stop.map_or(from, |s| s.position)).await {
+                Ok(()) => {
+                    if let Some(date) = kept {
+                        self.keeper.sent(date).await;
+                    }
+                }
+                Err(error) => log::warn!("a session was not closed: {error}"),
+            }
+        }
+        // Already written.
+        None
+    }
+
+    async fn start(&mut self, file: &mut String, position: f64, why: &Again) -> Result<Box<Attempt>, Turn> {
+        if file.is_empty() {
+            let detail = self.client.watch(&self.film.id).await.map_err(|error| self.failed(error))?;
+            let Some(version) = detail.versions.first() else {
+                self.tell(Told::Refused(Refusal::Server("source_unavailable".into())));
+                return Err(Turn::Over);
+            };
+            *file = version.file_id.clone();
+            self.series = detail.series_id.clone();
+            self.tell(Told::Detail(Box::new(detail)));
+        }
+        let tracks = match why {
+            Again::Tracks(tracks) => tracks.clone(),
+            _ => SelectedTracksV3::default(),
+        };
+        let audio = tracks.audio.and_then(|t| t.index);
+        let wanted = Wanted { file: file.clone(), position, audio, subtitle: tracks.subtitle };
+        match Attempt::start(&self.client, self.machine.clone(), &wanted).await {
+            Ok(Opened::Ready(attempt)) => {
+                log::info!("playing through {}", attempt.plan.delivery);
+                self.load(&attempt, None)?;
+                Ok(attempt)
+            }
+            Ok(Opened::Refused(terminal)) => {
+                log::warn!("refused: {} {}", terminal.reason, terminal.message);
+                self.tell(Told::Refused(Refusal::Server(terminal.reason)));
+                Err(Turn::Over)
+            }
+            Err(error) => Err(self.failed(error)),
+        }
+    }
+
+    /// None when the session no longer exists.
+    async fn ask_again(&self, running: &mut Attempt, asked: &Pending) -> Option<Turn> {
+        let before = running.plan.stream.url.clone();
+        Some(match running.again(&asked.why, asked.position).await {
+            Ok(None) => {
+                log::info!("playing through {}", running.plan.delivery);
+                let kept = matches!(asked.why, Again::Tracks(_)).then_some(before);
+                self.load(running, kept).map_or_else(|turn| turn, |()| Turn::Done)
+            }
+            Ok(Some(terminal)) => {
+                log::warn!("refused: {} {}", terminal.reason, terminal.message);
+                self.tell(Told::Refused(Refusal::Server(terminal.reason)));
+                Turn::Over
+            }
+            Err(Error::Refused { status: 410, kind, .. }) => {
+                self.tell(Told::Gone { paused_too_long: kind == "playback_session_paused_timeout" });
+                Turn::Over
+            }
+            Err(Error::Refused { status, kind, detail, .. }) if status < 500 && status != 408 && status != 429 => {
+                log::info!("the session is lost: {kind} {detail}");
+                return None;
+            }
+            Err(error) => self.failed(error),
+        })
+    }
+
+    fn failed(&self, error: Error) -> Turn {
+        match error {
+            Error::Offline => Turn::Later,
+            Error::Refused { status, .. } if status >= 500 || status == 408 || status == 429 => Turn::Later,
+            error => {
+                log::warn!("the film does not start: {error}");
+                self.tell(Told::Refused(Refusal::Other));
+                Turn::Over
+            }
+        }
+    }
+
+    /// `before` is the address that plays, when it may go on.
+    fn load(&self, attempt: &Attempt, before: Option<String>) -> Result<(), Turn> {
+        let (plan, line) = (&attempt.plan, &attempt.plan.timeline);
+        let url = attempt.stream().map_err(|error| self.failed(error))?;
+        // The signature changes, the stream does not.
+        let path = |address: &str| address.split('?').next().unwrap_or_default().to_owned();
+        let same = attempt.is_original() && before.is_some_and(|b| path(&b) == path(&plan.stream.url));
+        self.tell(Told::Load(Box::new(Load {
+            url,
+            same,
+            start: line.player_start_seconds,
+            offset: line.timeline_offset_seconds,
+            original: attempt.is_original(),
+            audio: plan.selected_tracks.audio.as_ref().and_then(|t| t.index),
+            subtitles: plan.subtitle.inventory.clone(),
+            subtitle: plan.subtitle.track_id.clone().filter(|_| plan.subtitle.mode != "off"),
+            source: plan.source.clone(),
+            window: Window {
+                whole: line.can_seek_anywhere,
+                known: line.seek_window_start_seconds.zip(line.seek_window_end_seconds),
+            },
+        })));
+        Ok(())
+    }
+
+    /// What does not touch the film. Returns what the server has to be asked after it.
+    async fn aside(&mut self, order: Order, file: &str, attempt: Option<&Attempt>) -> Option<Again> {
+        match order {
+            Order::Subtitle(track) => {
+                let text = match (attempt, &track.url) {
+                    (Some(attempt), Some(url)) => attempt.subtitle(url).await,
+                    _ => Err(Error::Unexpected("a track without an address".into())),
+                };
+                let kept = text.map_err(|e| e.to_string()).and_then(|text| {
+                    let end = track.url.as_deref().and_then(|u| u.split('?').next()?.rsplit('.').next());
+                    let end = end.filter(|e| e.len() < 5 && e.chars().all(char::is_alphanumeric)).unwrap_or("srt");
+                    self.scratch.keep(&text, end).map_err(|e| e.to_string())
+                });
+                match kept {
+                    Ok(path) => self.tell(Told::Subtitle(track.track_id.clone(), path)),
+                    Err(error) => {
+                        log::warn!("a subtitle track does not come: {error}");
+                        self.tell(Told::NoSubtitle);
+                    }
+                }
+            }
+            Order::Search(language) => {
+                let found = self.client.search_subtitles(file, &language).await;
+                let found = found.map_err(|error| log::warn!("no subtitle search: {error}")).unwrap_or_default();
+                self.tell(Told::Found(found));
+            }
+            Order::Keep(found) => match self.client.keep_subtitle(file, *found).await {
+                // It is in the list of the next plan.
+                Ok(()) => {
+                    let tracks = attempt.map(|a| a.plan.selected_tracks.clone()).unwrap_or_default();
+                    return Some(Again::Tracks(tracks));
+                }
+                Err(error) => {
+                    log::warn!("the subtitles were not kept: {error}");
+                    self.tell(Told::NoSubtitle);
+                }
+            },
+            Order::PreferAudio(wanted) => {
+                if let Some(series) = &self.series
+                    && let Err(error) = self.client.prefer_audio(series, &wanted).await
+                {
+                    log::warn!("the audio track is not remembered: {error}");
+                }
+            }
+            Order::PreferSubtitle(wanted) => {
+                if let Some(series) = &self.series
+                    && let Err(error) = self.client.prefer_subtitle(series, &wanted).await
+                {
+                    log::warn!("the subtitles are not remembered: {error}");
+                }
+            }
+            Order::At(_) | Order::Again(..) | Order::Stop(_) => {}
+        }
+        None
+    }
+}
+
+impl Scratch {
+    fn keep(&mut self, text: &[u8], end: &str) -> std::io::Result<PathBuf> {
+        let name = format!("rushes-{}-{}.{end}", std::process::id(), self.0.len());
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let path = dir.join(name);
+        std::fs::write(&path, text)?;
+        self.0.push(path.clone());
+        Ok(path)
+    }
+}
+
+/// How a track is named to the server.
+pub fn identity(track: &SubtitleInventoryItemV3) -> TrackIdentityV3 {
+    TrackIdentityV3 { id: track.track_id.clone(), index: Some(track.combined_index) }
+}
