@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use silo::types::{FileVersion, ItemDetail, WatchTrickplay};
+use silo::types::{FileVersion, ItemDetail, ItemVideoInfo, WatchTrickplay};
 
 use crate::db::{Db, Result, SILO, art, share};
 use crate::model::{Art, Remote, Scene, Title};
@@ -19,8 +19,24 @@ pub struct Sheet {
     pub facts: Facts,
     pub seasons: Vec<Season>,
     pub episodes: Vec<Episode>,
+    /// What sites say of it: their name, and what they give on their own scale.
+    pub ratings: Vec<(String, String)>,
+    pub tagline: String,
+    /// The address of its trailer, on another site.
+    pub trailer: Option<String>,
+    pub credits: Vec<(Job, String)>,
+    /// Titles of the library that resemble it, by their identifiers on the server.
+    pub similar: Vec<String>,
     /// The server told what is in the title, once at least.
     pub read: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    Direction,
+    Writing,
+    Music,
+    Camera,
 }
 
 /// Somebody, in a title.
@@ -41,7 +57,15 @@ pub struct Facts {
     /// Language codes, as the file gives them.
     pub sound: Vec<String>,
     pub subtitles: Vec<String>,
-    pub genres: Vec<String>,
+    /// Gigabytes.
+    pub size: f32,
+    /// `2024-02-28`.
+    pub released: String,
+    pub original_title: String,
+    /// Studios of a film, networks of a series.
+    pub studios: Vec<String>,
+    /// Codes of two letters, as a rule.
+    pub countries: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,15 +108,45 @@ pub struct Person {
 pub(crate) fn tiles_note(id: &str) -> String {
     format!("tiles:{id}")
 }
+pub(crate) fn similar_note(id: &str) -> String {
+    format!("similar:{id}")
+}
 pub(crate) fn seasons_note(id: &str) -> String {
     format!("seasons:{id}")
+}
+
+/// The episodes of a series as one source has them.
+const EPISODES: &str = "SELECT e.id, e.season, e.number, e.title, e.still, e.minutes, p.position, p.duration, p.done
+                        FROM episode e LEFT JOIN progress p ON p.id = e.id
+                        WHERE e.source = ?1 AND e.series = ?2 ORDER BY e.season, e.number";
+
+fn episode(row: &rusqlite::Row) -> rusqlite::Result<Episode> {
+    let at = share(row.get::<_, Option<f64>>(6)?.unwrap_or(0.), row.get::<_, Option<f64>>(7)?.unwrap_or(0.));
+    Ok(Episode {
+        id: row.get(0)?,
+        season: row.get(1)?,
+        number: row.get(2)?,
+        name: row.get(3)?,
+        image: art(row, 4)?,
+        minutes: row.get(5)?,
+        progress: at as f32,
+        seen: row.get::<_, Option<bool>>(8)?.unwrap_or(false),
+    })
 }
 
 impl Db {
     /// The page of a title, from what is known now.
     pub fn sheet(&self, title: &Title) -> Result<Sheet> {
         let mut sheet = Sheet { id: title.id.clone(), ..Default::default() };
-        let Some(id) = &title.silo else { return Ok(sheet) };
+        if let Some(id) = &title.silo {
+            self.read_sheet(title, id, &mut sheet)?;
+        }
+        self.add_local(title, &mut sheet)?;
+        Ok(sheet)
+    }
+
+    /// What the server says of it.
+    fn read_sheet(&self, title: &Title, id: &str, sheet: &mut Sheet) -> Result<()> {
         let detail = {
             let sql = self.sql();
             let body: Option<Option<String>> = sql
@@ -106,26 +160,8 @@ impl Db {
                 Ok(Member { id: row.get(0)?, name: row.get(1)?, role: row.get(2)?, photo: art(row, 3)? })
             })?;
             sheet.cast = members.collect::<rusqlite::Result<_>>()?;
-            let mut episodes = sql.prepare_cached(
-                "SELECT e.id, e.season, e.number, e.title, e.still, e.minutes, p.position, p.duration, p.done
-                 FROM episode e LEFT JOIN progress p ON p.id = e.id
-                 WHERE e.source = ?1 AND e.series = ?2 ORDER BY e.season, e.number",
-            )?;
-            let found = episodes.query_map([SILO, id], |row| {
-                let seen = row.get::<_, Option<bool>>(8)?.unwrap_or(false);
-                let at =
-                    share(row.get::<_, Option<f64>>(6)?.unwrap_or(0.), row.get::<_, Option<f64>>(7)?.unwrap_or(0.));
-                Ok(Episode {
-                    id: row.get(0)?,
-                    season: row.get(1)?,
-                    number: row.get(2)?,
-                    name: row.get(3)?,
-                    image: art(row, 4)?,
-                    minutes: row.get(5)?,
-                    progress: at as f32,
-                    seen,
-                })
-            })?;
+            let mut episodes = sql.prepare_cached(EPISODES)?;
+            let found = episodes.query_map([SILO, id], episode)?;
             sheet.episodes = found.collect::<rusqlite::Result<_>>()?;
             let mut seasons = sql.prepare_cached(
                 "SELECT number FROM season WHERE source = ?1 AND series = ?2 ORDER BY number = 0, number",
@@ -142,19 +178,42 @@ impl Db {
         }
         // The specials last, as the first thing to watch is the first season.
         sheet.seasons.sort_by_key(|s| (s.number == 0, s.number));
-        if let Some(detail) = detail.as_deref().and_then(|text| serde_json::from_str::<ItemDetail>(text).ok())
-            && let Some(file) = detail.versions.first()
-        {
-            sheet.scenes = chapters(file);
-            sheet.facts = facts(file, detail.genres.clone());
-            sheet.read = true;
+        if let Some(detail) = detail.as_deref().and_then(|text| serde_json::from_str::<ItemDetail>(text).ok()) {
+            if let Some(file) = detail.versions.first() {
+                sheet.scenes = chapters(file);
+                sheet.facts = facts(file);
+            }
+            // The server gives no file for a series, whose episodes have theirs.
+            sheet.read = !detail.versions.is_empty() || title.is_series();
+            about(sheet, detail);
         }
+        sheet.similar = self.note(&similar_note(id))?.unwrap_or_default();
         if sheet.scenes.is_empty()
             && let Some(tiles) = self.note::<WatchTrickplay>(&tiles_note(id))?
         {
             sheet.scenes = tiles_scenes(&tiles, title.minutes);
         }
-        Ok(sheet)
+        Ok(())
+    }
+
+    /// The episodes that only this PC has.
+    fn add_local(&self, title: &Title, sheet: &mut Sheet) -> Result<()> {
+        sheet.read |= title.silo.is_none();
+        let sql = self.sql();
+        let mut find = sql.prepare_cached(EPISODES)?;
+        let found = find.query_map(["pc", &title.id], episode)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for episode in found {
+            match sheet.seasons.iter_mut().find(|s| s.number == episode.season) {
+                Some(season) => season.state = SeasonState::Here,
+                None => sheet.seasons.push(Season { number: episode.season, state: SeasonState::Here }),
+            }
+            if !sheet.episodes.iter().any(|e| (e.season, e.number) == (episode.season, episode.number)) {
+                sheet.episodes.push(episode);
+            }
+        }
+        sheet.episodes.sort_by_key(|e| (e.season, e.number));
+        sheet.seasons.sort_by_key(|s| (s.number == 0, s.number));
+        Ok(())
     }
 
     /// A season was asked for.
@@ -225,7 +284,50 @@ pub fn tile(t: &WatchTrickplay, n: u32) -> Option<Art> {
     Some(Art::Part(Remote(url.clone()), part))
 }
 
-fn facts(file: &FileVersion, genres: Vec<String>) -> Facts {
+/// What is said of the title itself, whatever its file.
+fn about(sheet: &mut Sheet, detail: ItemDetail) {
+    const JOBS: [(Job, &[&str]); 4] = [
+        (Job::Direction, &["Director"]),
+        (Job::Writing, &["Writer", "Screenplay", "Author"]),
+        (Job::Music, &["Original Music Composer", "Composer", "Music"]),
+        (Job::Camera, &["Director of Photography", "Cinematography"]),
+    ];
+    for (job, names) in JOBS {
+        let mut who: Vec<&str> = Vec::new();
+        for credit in detail.crew.iter().filter(|c| names.contains(&c.job.as_str())) {
+            if !who.contains(&credit.name.as_str()) && who.len() < 3 {
+                who.push(&credit.name);
+            }
+        }
+        if !who.is_empty() {
+            sheet.credits.push((job, who.join(", ")));
+        }
+    }
+    sheet.trailer = trailer(&detail.videos);
+    sheet.ratings = detail.ratings.into_iter().map(|r| (r.name, r.display)).collect();
+    sheet.tagline = detail.tagline.unwrap_or_default();
+    let facts = &mut sheet.facts;
+    facts.released = detail.release_date.or(detail.first_air_date).unwrap_or_default();
+    facts.original_title = detail.original_title.filter(|t| *t != detail.card.title).unwrap_or_default();
+    facts.studios = if detail.networks.is_empty() { detail.studios } else { detail.networks };
+    facts.studios.truncate(2);
+    facts.countries = detail.countries;
+}
+
+/// The address of the best trailer. What the server gives goes in an address: only plain keys are taken.
+fn trailer(videos: &[ItemVideoInfo]) -> Option<String> {
+    let known = |v: &&ItemVideoInfo| {
+        let plain = v.site_key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        plain && !v.site_key.is_empty() && matches!(v.site.as_str(), "YouTube" | "Vimeo") && v.kind == "Trailer"
+    };
+    let best = videos.iter().filter(known).min_by_key(|v| !v.is_official)?;
+    Some(match best.site.as_str() {
+        "Vimeo" => format!("https://vimeo.com/{}", best.site_key),
+        _ => format!("https://www.youtube.com/watch?v={}", best.site_key),
+    })
+}
+
+fn facts(file: &FileVersion) -> Facts {
     let languages = |all: Vec<Option<String>>| {
         let mut found: Vec<String> = Vec::new();
         for language in all.into_iter().flatten().filter(|l| !l.is_empty() && l != "und") {
@@ -241,7 +343,8 @@ fn facts(file: &FileVersion, genres: Vec<String>) -> Facts {
         hdr: file.hdr,
         sound: languages(file.audio_tracks.iter().map(|t| t.language.clone()).collect()),
         subtitles: languages(file.subtitle_tracks.iter().map(|t| t.language.clone()).collect()),
-        genres,
+        size: file.file_size as f32 / 1e9,
+        ..Default::default()
     }
 }
 

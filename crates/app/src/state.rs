@@ -1,6 +1,6 @@
 //! What is open, focused and typed. The only thing that decides what is on screen: `layout()` reads it, nothing else.
 
-use library::model::Sort;
+use library::model::{Only, Sort};
 use library::{Kind, Library};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,20 +66,21 @@ pub struct Place {
     pub open: bool,
     pub page: Page,
     pub sy: f32,
-    /// The title, its tab, its season and how far its cards were scrolled.
+    /// The title, its season, how far its cards and its page were scrolled.
     pub current: usize,
-    pub tab: Option<Tab>,
     pub season: Option<u32>,
     pub tx: f32,
+    pub ly: f32,
+    pub only: Option<Only>,
     pub person: Option<String>,
 }
 
-/// What the page of a title shows under it.
+/// What the cards of a title are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
+    Episodes,
     Scenes,
     Cast,
-    Details,
 }
 
 /// The cards under a title: scenes, people or episodes.
@@ -105,9 +106,13 @@ pub struct State {
     pub page: Page,
     /// Titles whose posters the open page shows.
     pub list: Vec<usize>,
+    /// The first poster of each group of a wall.
+    pub groups: Vec<usize>,
     /// Changes when `list` does, so that new posters appear instead of scrolling in.
     pub list_version: u64,
     pub query: String,
+    /// What the wall of the films or of the series is narrowed to. None shows their front page instead.
+    pub only: Option<Only>,
     pub sort: Sort,
     /// Scroll of the row and of the open page.
     pub sx: f32,
@@ -121,14 +126,16 @@ pub struct State {
     pub trail: Vec<Place>,
     /// Top of the line of recent posters in the home page.
     pub recent_top: f32,
-    /// Tab of the title page. None is the first one there is.
-    pub tab: Option<Tab>,
     /// Season of the title page. None is the one to go on with.
     pub season: Option<u32>,
     pub strip: Strip,
     /// Scroll of the cards of the title page, and the one under the pointer.
     pub tx: f32,
+    /// Scroll of the page of a title, once open.
+    pub ly: f32,
     pub hot_card: Option<usize>,
+    /// The page of this PC shows the copies kept offline, rather than the files.
+    pub copies: bool,
     /// Section of the settings.
     pub section: usize,
     /// The film covers the window, without black bars.
@@ -160,6 +167,7 @@ impl State {
         self.open = page != Page::Home || again;
         (self.sy, self.aside) = (0., 0.);
         self.query.clear();
+        self.only = None;
         self.hot = None;
         self.trail.clear();
         self.idle = false;
@@ -198,6 +206,7 @@ impl State {
         self.sy = 0.;
         self.hot = None;
         self.query.clear();
+        self.only = None;
         self.trail.clear();
         // The picture is again the one of the poster that stands out.
         self.focus(self.focus);
@@ -210,9 +219,10 @@ impl State {
             page: self.page,
             sy: self.sy,
             current: self.current,
-            tab: self.tab,
             season: self.season,
             tx: self.tx,
+            ly: self.ly,
+            only: self.only.clone(),
             person: self.person.clone(),
         }
     }
@@ -227,7 +237,7 @@ impl State {
         self.open = false;
         self.idle = false;
         self.hot = None;
-        (self.tab, self.season, self.tx, self.hot_card) = (None, None, 0., None);
+        (self.season, self.tx, self.ly, self.hot_card) = (None, 0., 0., None);
     }
 
     /// Opens the page of somebody, from a title.
@@ -250,7 +260,8 @@ impl State {
             return self.close_drawer();
         };
         (self.view, self.open, self.page, self.sy) = (place.view, place.open, place.page, place.sy);
-        (self.tab, self.season, self.tx, self.person) = (place.tab, place.season, place.tx, place.person);
+        (self.season, self.tx, self.ly, self.person) = (place.season, place.tx, place.ly, place.person);
+        self.only = place.only;
         if self.view == View::Title || self.page == Page::Person {
             self.current = place.current;
         } else if !self.open {
@@ -258,11 +269,18 @@ impl State {
         }
     }
 
+    /// Whether the page of the films or of the series shows a wall, and not its front page.
+    pub fn walled(&self) -> bool {
+        self.page.is_wall() && (self.only.is_some() || !self.query.is_empty())
+    }
+
     /// Recomputes the posters of the open page.
     pub fn refresh(&mut self, library: &Library, recent: &[usize]) {
         let list = match self.page {
-            Page::Films => library.wall(Kind::Film, &self.query, self.sort),
-            Page::Series => library.wall(Kind::Series, &self.query, self.sort),
+            _ if self.walled() => {
+                let kind = if self.page == Page::Films { Kind::Film } else { Kind::Series };
+                library.wall(kind, &self.query, self.only.as_ref().unwrap_or(&Only::default()), self.sort)
+            }
             Page::Home => recent.to_vec(),
             Page::Person => self.starring.clone(),
             Page::Collections => self.shelf.clone(),
@@ -309,14 +327,14 @@ mod tests {
         s.go(Page::Films);
         s.sy = 500.;
         s.open_title(9);
-        (s.tab, s.tx) = (Some(Tab::Cast), 300.);
+        (s.open, s.ly, s.tx) = (true, 120., 300.);
         s.open_person("p".into());
         assert_eq!((s.view, s.open, s.page), (View::Home, true, Page::Person));
         s.open_title(12);
         s.back();
         assert_eq!((s.page, s.person.as_deref(), s.current), (Page::Person, Some("p"), 9));
         s.back();
-        assert_eq!((s.view, s.current, s.tab, s.tx), (View::Title, 9, Some(Tab::Cast), 300.));
+        assert_eq!((s.view, s.open, s.current, s.ly, s.tx), (View::Title, true, 9, 120., 300.));
         s.back();
         assert_eq!((s.view, s.open, s.page, s.sy), (View::Home, true, Page::Films, 500.));
         s.close_drawer();

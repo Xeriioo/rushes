@@ -46,8 +46,8 @@ pub(super) fn routes() -> Routes {
 }
 
 /// The acting profile and, for a managed operation, the device.
-struct Owner {
-    viewer: Viewer,
+pub(super) struct Owner {
+    pub(super) viewer: Viewer,
     device: Option<String>,
 }
 
@@ -88,7 +88,7 @@ impl Owner {
         }
     }
 
-    fn require_device(&self) -> Result<(), Problem> {
+    pub(super) fn require_device(&self) -> Result<(), Problem> {
         if self.device.is_none() {
             return Err(bad_device("This operation needs a device."));
         }

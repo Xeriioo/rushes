@@ -40,6 +40,8 @@ pub(super) struct Preview {
     engine: Option<Engine>,
     /// The title it is for, whether its film started or not.
     of: Option<String>,
+    /// The film or the episode that runs.
+    what: Option<String>,
     aspect: Option<f32>,
     size: (u32, u32),
     /// The last frame that is not of this film, and when the first one of it came.
@@ -65,6 +67,7 @@ impl Default for Preview {
         Self {
             engine: None,
             of: None,
+            what: None,
             aspect: None,
             size: (0, 0),
             before: 0,
@@ -94,15 +97,17 @@ impl Preview {
 
     /// Where the film goes on from when it is watched for good: it does not jump back under the eyes. Left alone for
     /// longer, it was not being watched.
-    pub fn going_on(&self, title: &Title) -> Option<f64> {
+    pub fn going_on(&self, title: &Title, what: &str) -> Option<f64> {
         let (from, at) = self.ran;
-        let same = self.of.as_ref() == Some(&title.id) && self.shown.is_some() && title.progress > 0.;
+        let same = self.of.as_ref() == Some(&title.id) && self.what.as_deref() == Some(what);
+        let same = same && self.shown.is_some() && title.progress > 0.;
         (same && (from..from + WATCHED).contains(&at)).then_some(at)
     }
 
     /// Gives mpv to a film that is really watched.
     pub fn take_engine(&mut self) -> Option<Engine> {
-        (self.of, self.shown, self.stream, self.start) = (None, None, None, Task::ready(()));
+        (self.of, self.what, self.shown) = (None, None, None);
+        (self.stream, self.start) = (None, Task::ready(()));
         self._listen.clear();
         self.engine.take()
     }
@@ -121,8 +126,8 @@ impl Preview {
 }
 
 impl Screen {
-    /// The title whose film can run behind the picture, where it is, and the second to start at.
-    fn to_preview(&self, cx: &Context<Self>) -> Option<(String, Source, f64)> {
+    /// The title whose film can run behind the picture, what runs, where it is, and the second to start at.
+    fn to_preview(&self, cx: &Context<Self>) -> Option<(String, String, Source, f64)> {
         let seen = matches!(self.state.view, View::Home | View::Title) && !self.state.open;
         let away = self.preview.away.is_some_and(|since| since.elapsed() > AWAY);
         if !seen || away || self.preview.battery || !self.settings.animate || cx.reduce_motion() {
@@ -130,15 +135,15 @@ impl Screen {
         }
         let title = self.library.titles.get(self.state.current)?;
         let share = if title.progress > 0. && self.settings.resume { title.progress } else { INSIDE };
-        let source = match &title.file {
-            Some(file) => Source::File(file.clone()),
-            None if !self.playable(title) => return None,
-            None => Source::Silo(self.what(self.state.current)?.id),
-        };
+        if !self.playable(title) {
+            return None;
+        }
+        let film::What { id, file, .. } = self.what(self.state.current)?;
+        let source = file.map_or_else(|| Source::Silo(id.clone()), Source::File);
         if matches!(&source, Source::Silo(id) if self.preview.converted.contains(id)) {
             return None;
         }
-        Some((title.id.clone(), source, f64::from(share * title.minutes) * 60.))
+        Some((title.id.clone(), id, source, f64::from(share * title.minutes) * 60.))
     }
 
     /// Follows the title in the picture.
@@ -153,10 +158,11 @@ impl Screen {
             self.preview.used = Instant::now();
         }
         self.preview.stream = None;
-        self.preview.of = wanted.as_ref().map(|(id, ..)| id.clone());
+        (self.preview.of, self.preview.what) =
+            wanted.as_ref().map(|(title, what, ..)| (title.clone(), what.clone())).unzip();
         self.preview.start = match wanted {
             None => Task::ready(()),
-            Some((_, source, from)) => cx.spawn(async move |this, cx| {
+            Some((_, _, source, from)) => cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(WAIT).await;
                 let Ok(missing) = this.update(cx, |this, _| this.preview.engine.is_none()) else { return };
                 if missing {

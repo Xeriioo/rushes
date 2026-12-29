@@ -1561,6 +1561,7 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
+    exact_paint: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
@@ -2770,6 +2771,7 @@ impl Window {
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
+            exact_paint: false,
             mouse_position,
             mouse_hit_test: HitTest::default(),
             modifiers,
@@ -4069,9 +4071,22 @@ impl Window {
         }
     }
 
+    /// Paints what `f` paints where it is, between two device pixels if need be. Without it each edge of what moves
+    /// slowly jumps from pixel to pixel, at another time than the opposite edge. Give rounded corners to what is painted:
+    /// they are what smooths the edges.
+    pub fn with_exact_paint<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let before = std::mem::replace(&mut self.exact_paint, true);
+        let done = f(self);
+        self.exact_paint = before;
+        done
+    }
+
     #[inline]
     fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
         let scale_factor = self.scale_factor();
+        if self.exact_paint {
+            return bounds.scale(scale_factor);
+        }
         let left = round_to_device_pixel(bounds.left().0, scale_factor);
         let top = round_to_device_pixel(bounds.top().0, scale_factor);
         let right = round_to_device_pixel(bounds.right().0, scale_factor).max(left);
@@ -5746,7 +5761,13 @@ impl Window {
             (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+        // Text that moves goes with what is around it: the glyph on whole pixels, drawn between them.
+        let (subpixel_variant, integer_origin) = if self.exact_paint {
+            (Point::default(), glyph_origin)
+        } else {
+            (subpixel_variant, integer_origin)
+        };
+        let subpixel_rendering = !self.exact_paint && self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
             font_id,

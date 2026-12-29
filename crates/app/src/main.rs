@@ -4,7 +4,9 @@ mod backend;
 mod data;
 mod desktop;
 mod engine;
+mod files;
 mod i18n;
+mod knob;
 mod layout;
 mod meter;
 mod motion;
@@ -28,6 +30,8 @@ pub const APP_ID: &str = "io.github.xeriioo.Rushes";
 
 fn main() {
     env_logger::init();
+    // A relative name is one of the folder the app was started from.
+    let files: Vec<PathBuf> = std::env::args_os().skip(1).filter_map(|file| std::path::absolute(file).ok()).collect();
     i18n::from_environment();
     let sample = sample();
     let backend = match &sample {
@@ -59,8 +63,12 @@ fn main() {
             ..Default::default()
         };
         let library = sample.unwrap_or_default();
-        let window = cx.open_window(options, |window, cx| {
-            cx.new(|cx| screen::Screen::new(library, backend, settings, window, cx))
+        let window = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let mut screen = screen::Screen::new(library, backend, settings, window, cx);
+                screen.open_paths(&files, window, cx);
+                screen
+            })
         });
         cx.spawn(async move |cx| {
             if let Err(error) = window.await {

@@ -29,6 +29,13 @@ impl Media {
         self.dir.join(name)
     }
 
+    /// What stands for a conversion to `height` lines: `film.480p.mkv` next to `film.mkv` when there is one, for a
+    /// quality that can be seen, the file itself otherwise.
+    pub fn at_height(&self, name: &str, height: u32) -> PathBuf {
+        let smaller = self.path(&name.replace(".mkv", &format!(".{height}p.mkv")));
+        if smaller.exists() { smaller } else { self.path(name) }
+    }
+
     pub fn size(&self, name: &str) -> u64 {
         std::fs::metadata(self.path(name)).map_or(0, |m| m.len())
     }
@@ -102,8 +109,13 @@ pub(crate) async fn serve_file(
 ) -> Result<Response, Problem> {
     let missing = || Problem::not_found("The media file is not on this server. Start it with --media.");
     let mut file = tokio::fs::File::open(path).await.map_err(|_| missing())?;
-    let len = file.metadata().await.map_err(|_| missing())?.len();
-    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let about = file.metadata().await.map_err(|_| missing())?;
+    let len = about.len();
+    let made = about.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    let version = format!("\"{len:x}-{:x}\"", made.as_nanos());
+    // The rest of another file is of no use: the whole of this one is sent.
+    let same = headers.get(header::IF_RANGE).is_none_or(|v| v.as_bytes() == version.as_bytes());
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).filter(|_| same);
     let (status, from, to) = match range {
         None => (StatusCode::OK, 0, len.saturating_sub(1)),
         Some(value) => match parse_range(value, len) {
@@ -134,6 +146,7 @@ pub(crate) async fn serve_file(
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, version)
         .header(header::CONTENT_LENGTH, wanted);
     if status == StatusCode::PARTIAL_CONTENT {
         response = response.header(header::CONTENT_RANGE, format!("bytes {from}-{to}/{len}"));

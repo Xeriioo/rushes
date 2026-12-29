@@ -5,7 +5,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gpui::{
-    App, Global, Hsla, IntoElement, SharedString, Styled, TextAlign, TextRun, TruncateFrom, Window, canvas, font, px,
+    App, Global, Hsla, IntoElement, Pixels, Point, SharedString, Styled, TextAlign, TextRun, TruncateFrom, Window,
+    canvas, font, px,
 };
 
 use crate::theme::SANS;
@@ -39,15 +40,27 @@ pub fn medium(text: SharedString, size: f32, width: f32, color: Hsla) -> impl In
     canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
-            let Some(line) = shaped(text, size, width, color, window, cx) else { return };
-            let height = px(size * 1.4);
-            if let Err(error) = line.paint(bounds.origin, height, TextAlign::Left, None, window, cx) {
-                log::warn!("a line cannot be painted: {error}");
-            }
+            paint(text, size, width, color, bounds.origin, window, cx);
         },
     )
     .w(px(width))
     .h(px(size * 1.4))
+}
+
+/// Same, painted at once at `origin`.
+pub fn paint(
+    text: SharedString,
+    size: f32,
+    width: f32,
+    color: Hsla,
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(line) = shaped(text, size, width, color, window, cx) else { return };
+    if let Err(error) = line.paint(origin, px(size * 1.4), TextAlign::Left, None, window, cx) {
+        log::warn!("a line cannot be painted: {error}");
+    }
 }
 
 fn shaped(

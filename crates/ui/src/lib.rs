@@ -6,10 +6,18 @@ pub mod assets;
 pub mod controls;
 pub mod input;
 pub mod line;
+pub mod slider;
 pub mod spring;
+pub mod stars;
 pub mod theme;
+pub mod tile;
+pub mod tooltip;
 
 pub use assets::{Assets, load_fonts};
 pub use controls::{Button, Look, Segments, Toggle, icon};
 pub use input::TextField;
+pub use slider::Slider;
+pub use stars::Stars;
 pub use theme::{Theme, theme};
+pub use tile::{Caption, Tile};
+pub use tooltip::Tip;

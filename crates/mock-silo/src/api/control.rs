@@ -66,11 +66,13 @@ async fn playback(State(app): Shared, params: Params) -> Result<StatusCode, Prob
         "refuse" => PlaybackMode::Refuse,
         "transcode" => PlaybackMode::Transcode,
         "fail_then_repair" => PlaybackMode::FailThenRepair,
+        "refuse_quality" => PlaybackMode::RefuseQuality,
+        "busy" => PlaybackMode::Busy,
         _ => {
             return Err(Problem::validation(
                 "query.mode",
                 "invalid",
-                "mode is direct, refuse, transcode or fail_then_repair.",
+                "mode is direct, refuse, transcode, fail_then_repair, refuse_quality or busy.",
             ));
         }
     };

@@ -66,6 +66,38 @@ pub(super) fn routes() -> Routes {
     list(routes, "/favorites", List::Favorites)
         .route("/watched", patch(watched_batch))
         .route("/watched/{id}", post(watched).delete(unwatched))
+        .route("/ratings/{id}", get(rating).put(rate).delete(unrate))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RatingSet {
+    rating: u8,
+}
+
+async fn rating(State(app): Shared, viewer: Viewer, Path(id): Path<String>) -> Result<Json<Value>, Problem> {
+    let known = app.store().profile(&viewer.profile).ratings.get(&id).copied();
+    let (rating, at) = known.ok_or_else(|| Problem::not_found("Not rated."))?;
+    Ok(Json(json!({ "item_id": id, "rating": rating, "rated_at": stamp(at) })))
+}
+
+async fn rate(
+    State(app): Shared,
+    viewer: Viewer,
+    Path(id): Path<String>,
+    Payload(input): Payload<RatingSet>,
+) -> Result<StatusCode, Problem> {
+    find(&app, &viewer, &id)?;
+    if !(1..=10).contains(&input.rating) {
+        return Err(Problem::validation("body.rating", "out_of_range", "A rating runs from 1 to 10."));
+    }
+    app.store().profile(&viewer.profile).ratings.insert(id, (input.rating, Timestamp::now()));
+    Ok(NO_CONTENT)
+}
+
+async fn unrate(State(app): Shared, viewer: Viewer, Path(id): Path<String>) -> StatusCode {
+    app.store().profile(&viewer.profile).ratings.remove(&id);
+    NO_CONTENT
 }
 
 fn page(app: &App, list: List, viewer: &Viewer, params: &Params) -> Result<Value, Problem> {

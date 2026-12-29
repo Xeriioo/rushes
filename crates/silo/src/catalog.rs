@@ -56,6 +56,13 @@ impl Client {
         Ok(self.get::<List<CatalogItem>>("/catalog", &query).await?.items)
     }
 
+    /// Titles of the library that resemble this one, the closest first.
+    pub async fn similar(&self, id: &str) -> Result<Vec<CatalogItem>> {
+        let mut query = vec![("limit", "20")];
+        query.extend(SIZES);
+        Ok(self.get::<List<CatalogItem>>(&format!("/recommendations/similar/{id}"), &query).await?.items)
+    }
+
     /// The collections that hold something: where from, identifier and name. Those of the profile first.
     pub async fn collections(&self) -> Result<Vec<(Shelf, String, String)>> {
         let own: List<PersonalCollection> = self.get("/collections", &[]).await?;

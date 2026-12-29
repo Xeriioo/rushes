@@ -10,6 +10,13 @@ const FIXTURES: &str = include_str!("../fixtures/library.json");
 /// Fixed so that the catalog is the same on every run.
 const ADDED_UNTIL: &str = "2026-12-24T18:00:00Z";
 
+/// Between the id of a file and the one of the smaller version of the same film.
+const SMALL: u32 = 5_000_000;
+
+pub(crate) fn is_small(file_id: &str) -> bool {
+    file_id.parse::<u32>().is_ok_and(|id| (SMALL..10_000_000).contains(&id))
+}
+
 pub(crate) const FILM_LIBRARY: &str = "1";
 pub(crate) const SERIES_LIBRARY: &str = "2";
 
@@ -262,7 +269,13 @@ impl<'a> Node<'a> {
         }
     }
 
-    /// The id of the one file behind a film or an episode.
+    /// Every other film also has a smaller version.
+    pub fn small_file_id(self) -> Option<String> {
+        let film = matches!(self, Node::Title(t) if t.index.is_multiple_of(2));
+        self.file_id().filter(|_| film)?.parse::<u32>().ok().map(|id| (id + SMALL).to_string())
+    }
+
+    /// The id of the first file behind a film or an episode.
     pub fn file_id(self) -> Option<String> {
         match self {
             Node::Title(t) if t.kind == Kind::Movie => Some((1000 + t.index).to_string()),
@@ -443,7 +456,8 @@ impl Catalog {
             let exists = episode >= 1 && episode as usize <= season.episodes.len();
             exists.then_some(Node::Episode(title, season, episode))
         } else {
-            let title = self.titles.get(number.checked_sub(1000)? as usize)?;
+            let small = number >= SMALL;
+            let title = self.titles.get(number.checked_sub(if small { SMALL + 1000 } else { 1000 })? as usize)?;
             (title.kind == Kind::Movie).then_some(Node::Title(title))
         }
     }

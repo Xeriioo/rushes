@@ -4,11 +4,12 @@
 mod auth;
 mod catalog;
 mod client;
+pub mod downloads;
 mod error;
 mod events;
 mod marks;
 pub mod playback;
-mod requests;
+pub mod requests;
 pub mod settings;
 pub mod types;
 

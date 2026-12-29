@@ -235,6 +235,26 @@ impl Client {
         Ok(self.send(As::Profile, false, build).await?.json().await?)
     }
 
+    /// Any request, with headers of its own.
+    pub(crate) async fn with_headers(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<Response> {
+        let build = || {
+            let request = self.http.request(method.clone(), self.with(path, query));
+            let request = headers.iter().fold(request, |request, (name, value)| request.header(*name, *value));
+            match body {
+                Some(body) => request.json(body),
+                None => request,
+            }
+        };
+        self.send(As::Profile, method == Method::GET, build).await
+    }
+
     /// Bytes that belong to a film being played, at an address the server gave. The session only goes to its own server.
     pub(crate) async fn media(&self, address: &str) -> Result<Vec<u8>> {
         let url = self.absolute(address)?;

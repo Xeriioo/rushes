@@ -39,6 +39,9 @@ const FEATURES: [&str; 8] = [
 const CONTAINERS: [&str; 14] =
     ["mkv", "mp4", "m4v", "mov", "webm", "avi", "ts", "m2ts", "mpegts", "mpeg", "wmv", "flv", "ogv", "3gp"];
 
+/// The file as it is, when it can play here. What a film starts with.
+pub const AUTO: &str = "auto";
+
 /// Recoveries of one film, as the server counts them.
 const ATTEMPTS: u32 = 8;
 const KEYS: usize = 16;
@@ -152,6 +155,8 @@ pub struct Wanted {
     /// Place of the audio track in the file. None leaves the choice to the server, which knows the habits of the profile.
     pub audio: Option<i64>,
     pub subtitle: Option<TrackIdentityV3>,
+    /// [`AUTO`], a height such as `1080p`, or the label of one of the qualities of a plan.
+    pub quality: String,
 }
 
 /// Why the server is asked again.
@@ -164,6 +169,8 @@ pub enum Again {
     /// Nothing changed: the connection was lost.
     Lost,
     Tracks(SelectedTracksV3),
+    /// Another quality, by its label, with the tracks as they are now.
+    Quality(String, SelectedTracksV3),
 }
 
 pub enum Opened {
@@ -182,6 +189,10 @@ pub struct Attempt {
     session: String,
     stop: String,
     pub plan: PlaybackPlan,
+    /// What was chosen. Every request says it again: the server takes the last one it heard.
+    quality: String,
+    /// What was chosen here since the plan came, with nothing asked: mpv changes the tracks of a file by itself.
+    tracks: SelectedTracksV3,
     /// Ways of playing that were tried, so that the server does not come back to them.
     tried: Vec<String>,
     failures: u32,
@@ -234,7 +245,7 @@ impl Attempt {
             "file_id": wanted.file,
             "profile_id": client.profile().map(|p| p.id.as_str()).unwrap_or_default(),
             "playback_attempt_id": id,
-            "quality_preference": "auto",
+            "quality_preference": wanted.quality,
             "subtitle_fidelity_preference": "compatible",
             "start_position": wanted.position,
             "client_capabilities": machine.capabilities(),
@@ -263,6 +274,8 @@ impl Attempt {
             session: session.ok_or_else(|| Error::Unexpected("a plan without a session".into()))?,
             stop: uuid()?,
             tried: vec![plan.plan_attempt_key.clone()],
+            quality: wanted.quality.clone(),
+            tracks: plan.selected_tracks.clone(),
             plan,
             failures: 0,
             sequence: 0,
@@ -270,7 +283,21 @@ impl Attempt {
         })))
     }
 
-    /// Asks for another plan from `position`. On success, `self.plan` has to be loaded.
+    pub fn quality(&self) -> &str {
+        &self.quality
+    }
+
+    pub fn tracks(&self) -> &SelectedTracksV3 {
+        &self.tracks
+    }
+
+    /// The tracks were changed without the server.
+    pub fn chose(&mut self, tracks: SelectedTracksV3) {
+        self.tracks = tracks;
+    }
+
+    /// Asks for another plan from `position`. On success, `self.plan` has to be loaded. When the server refuses, the
+    /// plan there was is still good.
     pub async fn again(&mut self, why: &Again, position: f64) -> Result<Option<TerminalV3>> {
         let failed = matches!(why, Again::Failed(_));
         if failed && self.failures >= ATTEMPTS {
@@ -283,11 +310,14 @@ impl Attempt {
             // The same stream, opened again where it was cut.
             Again::Lost if self.plan.delivery == PROGRESSIVE => "seek_reanchor",
             Again::Lost | Again::Tracks(_) => "track_change",
+            Again::Quality(..) => "quality_change",
         };
-        let tracks = match why {
-            Again::Tracks(tracks) => tracks,
-            _ => &self.plan.selected_tracks,
+        let (quality, tracks) = match why {
+            Again::Tracks(tracks) => (&self.quality, tracks),
+            Again::Quality(quality, tracks) => (quality, tracks),
+            _ => (&self.quality, &self.tracks),
         };
+        let (quality, tracks) = (quality.clone(), tracks.clone());
         let mut body = json!({
             "installation_id": self.installation,
             "protocol_version": 3,
@@ -300,7 +330,7 @@ impl Attempt {
             "plan_attempt_key": self.plan.plan_attempt_key,
             "attempted_plan_keys": self.tried,
             "attempt_count": (self.failures + 1).min(ATTEMPTS),
-            "quality_preference": "auto",
+            "quality_preference": quality,
             "position_seconds": position.max(0.),
             "selected_tracks": tracks,
             "client_capabilities": self.machine.capabilities(),
@@ -330,6 +360,7 @@ impl Attempt {
                         self.tried.remove(0);
                     }
                 }
+                (self.quality, self.tracks) = (quality, plan.selected_tracks.clone());
                 self.plan = plan;
                 Ok(None)
             }
@@ -507,8 +538,13 @@ mod tests {
         (mock, client, file)
     }
 
+    fn wanted(file: &str, position: f64) -> Wanted {
+        let (id, quality) = (uuid().unwrap(), AUTO.to_owned());
+        Wanted { id, file: file.into(), position, audio: None, subtitle: None, quality }
+    }
+
     async fn start(client: &Client, file: &str, position: f64) -> Opened {
-        let wanted = Wanted { id: uuid().unwrap(), file: file.into(), position, audio: None, subtitle: None };
+        let wanted = wanted(file, position);
         Attempt::start(client, Arc::default(), &wanted).await.unwrap()
     }
 
@@ -564,7 +600,7 @@ mod tests {
         let before = left_at(&client).await;
         // The fake film is as long as whatever this machine has for it.
         let half = client.watch("aiguilles").await.unwrap().versions[0].duration_seconds / 2.;
-        let wanted = Wanted { id: uuid().unwrap(), file: file.clone(), position: half, audio: None, subtitle: None };
+        let wanted = wanted(&file, half);
         playing(Attempt::preview(&client, Arc::default(), &wanted).await.unwrap()).discard().await.unwrap();
         assert_eq!(left_at(&client).await, before);
         playing(start(&client, &file, half).await).discard().await.unwrap();
@@ -607,6 +643,67 @@ mod tests {
         mock.set_offline(false);
         assert!(attempt.again(&Again::Lost, 20.).await.unwrap().is_none());
         assert_eq!((attempt.failures, attempt.plan.timeline.player_start_seconds), (1, 20.));
+    }
+
+    #[tokio::test]
+    async fn a_quality_is_kept_by_what_follows() {
+        let (mock, client, file) = ready().await;
+        let mut attempt = playing(start(&client, &file, 0.).await);
+        assert!(attempt.plan.active_quality.is_none() && !attempt.plan.available_qualities.is_empty());
+        // Changed in mpv only: the server hears of it with the next question.
+        let french = play_track(&attempt, 1);
+        attempt.chose(french.clone());
+        let label = "720p-medium".to_owned();
+        let change = Again::Quality(label.clone(), attempt.tracks().clone());
+        assert!(attempt.again(&change, 33.).await.unwrap().is_none());
+        let seen =
+            |a: &Attempt| (a.quality().to_owned(), a.plan.active_quality.clone(), a.plan.effective_recipe.height);
+        let small = (label.clone(), Some(label), Some(720));
+        assert_eq!(seen(&attempt), small);
+        assert_eq!(attempt.plan.timeline.player_start_seconds, 33.);
+        assert_eq!(attempt.plan.selected_tracks.subtitle, french.subtitle);
+
+        for why in [Again::Moved, Again::Failed("network_error"), Again::Lost, Again::Tracks(french.clone())] {
+            assert!(attempt.again(&why, 60.).await.unwrap().is_none());
+            assert_eq!(seen(&attempt), small, "{why:?}");
+            assert_eq!(attempt.plan.selected_tracks.subtitle, french.subtitle, "{why:?}");
+        }
+
+        // Refused, the film goes on as it was.
+        mock.set_playback(PlaybackMode::RefuseQuality);
+        let plan = attempt.plan.plan_id.clone();
+        let change = Again::Quality("1080p-high".into(), french.clone());
+        assert_eq!(attempt.again(&change, 61.).await.unwrap().unwrap().reason, "transcoding_disabled");
+        assert_eq!((seen(&attempt), &attempt.plan.plan_id), (small, &plan));
+        mock.set_playback(PlaybackMode::Direct);
+        assert!(attempt.report(62., false).await.unwrap());
+        assert!(attempt.again(&Again::Quality(AUTO.into(), french), 62.).await.unwrap().is_none());
+        assert!(attempt.is_original() && attempt.plan.active_quality.is_none());
+    }
+
+    fn play_track(attempt: &Attempt, k: usize) -> SelectedTracksV3 {
+        let track = &attempt.plan.subtitle.inventory[k];
+        let identity = TrackIdentityV3 { id: track.track_id.clone(), index: Some(track.combined_index) };
+        SelectedTracksV3 { audio: None, subtitle: Some(identity) }
+    }
+
+    #[tokio::test]
+    async fn a_film_may_start_smaller_and_in_another_file() {
+        let (_mock, client, _) = ready().await;
+        let versions = client.watch("orbite-basse").await.unwrap().versions;
+        assert_eq!(versions.len(), 2);
+        assert!(versions[1].bitrate <= versions[0].bitrate && !versions[0].codec_video.is_empty());
+        let wanted = Wanted { quality: "480p".into(), ..wanted(&versions[1].file_id, 5.) };
+        let attempt = playing(Attempt::start(&client, Arc::default(), &wanted).await.unwrap());
+        assert_eq!(attempt.plan.source.media_file_id, versions[1].file_id);
+        assert_eq!((attempt.plan.source.height, attempt.plan.effective_recipe.height), (Some(1080), Some(480)));
+    }
+
+    #[tokio::test]
+    async fn chapters_come_with_the_film() {
+        let (_mock, client, _) = ready().await;
+        let chapters = &client.watch("les-cartographes").await.unwrap().versions[0].chapters;
+        assert!(chapters.len() > 1 && chapters.windows(2).all(|w| w[0].start_seconds < w[1].start_seconds));
     }
 
     #[tokio::test]

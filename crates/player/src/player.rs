@@ -12,7 +12,7 @@ use crate::hdr::HdrKind;
 use crate::header::{check_media_url, encode_header_fields};
 use crate::options;
 use crate::parse::{parse_chapters, parse_devices, parse_tracks};
-use crate::types::{AudioDevice, Chapter, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, VideoParams};
+use crate::types::{AudioDevice, Beside, Chapter, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, VideoParams};
 
 /// Handle to one mpv core running on its own event thread.
 ///
@@ -81,6 +81,11 @@ impl Player {
         if req.without_subtitles {
             opts.push("sid=no".into());
         }
+        match req.beside {
+            Beside::Nothing => {}
+            Beside::Named => opts.push("sub-auto=exact".into()),
+            Beside::Folder => opts.push("sub-auto=fuzzy".into()),
+        }
         self.core.command("loadfile", &[&req.url, "replace", "-1", &opts.join(",")])?;
         Ok(())
     }
@@ -146,6 +151,11 @@ impl Player {
         }
         let speed: f64 = options::sanitize("speed", &speed.to_string())?.parse().unwrap_or(1.0);
         Ok(self.core.set_property("speed", speed)?)
+    }
+
+    /// One image further or back. The film pauses.
+    pub fn step_frame(&self, forward: bool) -> Result<()> {
+        Ok(self.core.command(if forward { "frame-step" } else { "frame-back-step" }, &[])?)
     }
 
     // ---- options -------------------------------------------------------------------------
@@ -263,6 +273,11 @@ impl Player {
         }
         self.core.command("sub-add", &args)?;
         Ok(())
+    }
+
+    /// What the subtitles say now, without their style.
+    pub fn subtitle_text(&self) -> Option<String> {
+        self.property("sub-text").filter(|text| !text.trim().is_empty())
     }
 
     /// Moves external subtitles by `seconds`: their times are those of the film, the stream may start later.

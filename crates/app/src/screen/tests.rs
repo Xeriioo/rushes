@@ -7,12 +7,15 @@ use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, Point, TestAppContext, VisualTestContext, size};
 use mock_silo::{Mock, Options};
+use silo::downloads::Device;
 use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
 use silo::{Client, Proof, Url};
 
 use super::*;
 use crate::backend::{Account, Session, Who};
 use crate::settings::Show;
+
+mod player;
 
 const PROFILE: &str = "pr-camille";
 
@@ -35,9 +38,13 @@ impl Drop for Walk<'_> {
 impl<'a> Walk<'a> {
     /// The app, as a user who signed in before finds it.
     fn start(cx: &'a mut TestAppContext) -> Self {
+        Self::start_with(Options::default(), cx)
+    }
+
+    fn start_with(options: Options, cx: &'a mut TestAppContext) -> Self {
         // The network has its own threads.
         cx.executor().allow_parking();
-        let mock = Mock::start(Options::default()).unwrap();
+        let mock = Mock::start(options).unwrap();
         // The port is this test's alone.
         let port = mock.url().rsplit(':').next().unwrap().trim_matches('/').to_owned();
         let root = std::env::temp_dir().join(format!("rushes-walk-{}-{port}", std::process::id()));
@@ -103,6 +110,22 @@ impl<'a> Walk<'a> {
         self.click_at(bounds.center());
     }
 
+    /// Scrolls the page until something shows.
+    #[track_caller]
+    fn reach(&mut self, selector: &str) {
+        let name: &'static str = selector.to_owned().leak();
+        self.screen.update(self.cx, |s, cx| s.scroll_by(-1e5, cx));
+        self.pass();
+        for _ in 0..40 {
+            if self.cx.debug_bounds(name).is_some_and(|b| b.center().y > px(160.) && b.center().y < px(800.)) {
+                return;
+            }
+            self.screen.update(self.cx, |s, cx| s.scroll_by(200., cx));
+            self.pass();
+        }
+        panic!("`{selector}` is nowhere on the page");
+    }
+
     fn click_at(&mut self, at: Point<Pixels>) {
         // The window gets what the platform says, before the size of the interface.
         let zoom = self.get(|s| s.settings.zoom());
@@ -154,8 +177,19 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// One step up, and back.
+    #[track_caller]
+    fn steps(&mut self, id: &str, read: fn(&Settings) -> usize) {
+        let before = self.get(|s| read(&s.settings));
+        self.click(&format!("{id}-more"));
+        assert_eq!(self.get(|s| read(&s.settings)), before + 1, "`{id}`");
+        self.click(&format!("{id}-less"));
+        assert_eq!(self.get(|s| read(&s.settings)), before, "`{id}`");
+    }
+
     fn known(&self, key: &str) -> serde_json::Value {
-        self.wait.block_on(self.client.settings(&[key])).unwrap().remove(0).value
+        let device = Device { id: "test-walk".into(), name: "Test".into() };
+        self.wait.block_on(self.client.settings(&device, &[key])).unwrap().remove(0).value
     }
 }
 
@@ -177,6 +211,18 @@ fn the_rail_opens_every_page(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn each_title_is_once_in_the_row(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    // Its next episode was not started: the server says to go on with it, and it was added lately.
+    w.screen.update(w.cx, |s, _| s.home.recent.extend(s.home.resume.clone()));
+    let mut row = w.get(|s| s.home.row());
+    let count = row.len();
+    row.sort_unstable();
+    row.dedup();
+    assert_eq!(row.len(), count);
+}
+
+#[gpui::test]
 fn the_home_page_leads_to_its_titles(cx: &mut TestAppContext) {
     let mut w = Walk::start(cx);
     w.click("rail-1");
@@ -193,15 +239,103 @@ fn the_home_page_leads_to_its_titles(cx: &mut TestAppContext) {
     w.click_poster(recent);
     assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, recent));
     w.keys("escape");
-    w.screen.update(w.cx, |s, cx| s.scroll_by(5000., cx));
-    w.pass();
     let short = w.get(|s| s.home.short[1]);
+    w.reach(&format!("short-{short}"));
     w.click(&format!("short-{short}"));
     assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, short));
     w.keys("escape");
+    w.reach("collection-card-2");
     w.click("collection-card-2");
     w.at(View::Home, true, Page::Collections);
     assert_eq!(w.get(|s| s.state.collection), 2);
+}
+
+#[gpui::test]
+fn a_poster_has_a_menu(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.click("rail-1");
+    if !w.get(|s| s.state.open) {
+        w.click("rail-1");
+    }
+    let title = w.get(|s| s.home.recent[0]);
+    let id = w.get(|s| s.library.titles[title].silo.clone().unwrap());
+    let was = w.get(|s| s.library.titles[title].wanted);
+    let b = w.get(|s| s.motion.poster_box(&s.motion.posters[&title]));
+    let zoom = w.get(|s| s.settings.zoom());
+    let on = gpui::point(px((b.x + 20.) * zoom), px((b.y + 20.) * zoom));
+    let press = |w: &mut Walk| {
+        w.cx.simulate_mouse_move(on, None, Modifiers::none());
+        w.cx.simulate_mouse_down(on, MouseButton::Right, Modifiers::none());
+        w.cx.simulate_mouse_up(on, MouseButton::Right, Modifiers::none());
+        w.pass();
+    };
+    press(&mut w);
+    // Watch, details, then the watchlist.
+    w.click("quick-2");
+    assert!(w.get(|s| s.quick.is_none()));
+    w.at(View::Home, true, Page::Home);
+    w.until("the mark shows", |s| s.library.titles[title].wanted != was);
+    let marked = |w: &Walk| w.wait.block_on(w.client.item(&id)).unwrap()["user_state"]["in_watchlist"].as_bool();
+    let started = Instant::now();
+    while marked(&w) != Some(!was) {
+        assert!(started.elapsed() < Duration::from_secs(20), "the server never knew: {:?}", marked(&w));
+        w.pass();
+    }
+    press(&mut w);
+    w.keys("escape");
+    assert!(w.get(|s| s.quick.is_none()), "one escape closes the menu, and the menu only");
+    w.at(View::Home, true, Page::Home);
+    press(&mut w);
+    w.keys("down down enter");
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, title));
+}
+
+#[gpui::test]
+fn films_are_browsed_by_genre_then_as_a_wall(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.click("rail-2");
+    w.at(View::Home, true, Page::Films);
+    assert!(!w.get(|s| s.state.walled()), "the page opens on its shelves");
+    w.reach("genres-1");
+    w.click("genres-1");
+    assert!(w.get(|s| s.state.walled() && !s.state.list.is_empty()));
+    let genre = w.get(|s| s.state.only.clone().unwrap().genre.unwrap());
+    assert!(w.get(|s| s.state.list.iter().all(|&k| s.library.titles[k].genres.contains(&genre))));
+    w.keys("right enter");
+    let first = w.get(|s| s.state.list[0]);
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, first));
+    // One step back at a time: the wall, the shelves, the picture.
+    w.keys("escape");
+    assert!(w.get(|s| s.state.view == View::Home && s.state.walled()));
+    w.keys("escape");
+    assert!(!w.get(|s| s.state.walled()));
+    w.at(View::Home, true, Page::Films);
+    w.keys("escape");
+    w.at(View::Home, false, Page::Home);
+}
+
+#[gpui::test]
+fn a_title_opens_and_is_rated(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    let title = w.get(|s| s.home.resume[0]);
+    let id = w.get(|s| s.library.titles[title].silo.clone().unwrap());
+    w.click("rail-2");
+    w.screen.update_in(w.cx, |s, window, cx| s.open_title(title, window, cx));
+    w.until("the page is read", |s| s.page.sheet.id == s.library.titles[title].id);
+    w.screen.update(w.cx, |s, cx| s.rate(7, cx));
+    let rated = |w: &Walk| w.wait.block_on(w.client.item(&id)).unwrap()["user_rating"].as_u64();
+    let started = Instant::now();
+    while rated(&w).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(20), "the server never knew");
+        w.pass();
+    }
+    w.until("the rating shows", |s| s.library.titles[title].rated == 7);
+    w.click("unfold");
+    assert!(w.get(|s| s.state.open));
+    w.keys("down down");
+    assert!(w.get(|s| s.state.ly > 0.));
+    w.keys("escape");
+    assert_eq!(w.get(|s| (s.state.view, s.state.open)), (View::Title, false));
 }
 
 #[gpui::test]
@@ -304,19 +438,25 @@ fn every_setting_does_something(cx: &mut TestAppContext) {
     w.toggles("Reprendre là où je me suis arrêté", |s| s.resume);
     w.toggles("Passer les génériques de début", |s| s.skip_intros);
     w.choices("next", 3, |s| s.next);
+    w.choices("quality", 4, |s| s.quality.clone());
     w.toggles("Animer l’image sur l’accueil", |s| s.animate);
     w.click("section-1");
-    w.choices("bars", 2, |s| s.fill);
+    w.choices("shape", 3, |s| (s.fill, s.stretch));
+    w.choices("deinterlace", 3, |s| s.deinterlace);
     w.click("section-2");
-    w.toggles("Envoyer le son tel quel à l’ampli", |s| s.passthrough);
-    w.toggles("Mode nuit", |s| s.night);
+    w.toggles("raw", |s| s.passthrough);
+    w.toggles("night", |s| s.night);
+    w.toggles("voices", |s| s.voices);
     w.choices("language", 2, |s| s.audio.clone());
     w.until("the server knows the language", |s| s.settings_page.settled());
     assert_eq!(w.known(AUDIO_LANGUAGE), "fr");
     w.click("section-3");
-    w.choices("sub-size", 3, |s| s.subtitle_size);
-    w.choices("sub-back", 2, |s| s.subtitle_box);
-    w.choices("sub-color", 2, |s| s.subtitle_yellow);
+    w.steps("sub-size", |s| s.style.size);
+    w.choices("sub-font", 4, |s| s.style.font);
+    w.choices("sub-color", 5, |s| s.style.color);
+    w.click("sub-edge-2");
+    w.steps("sub-back", |s| s.style.back);
+    w.choices("sub-edge", 4, |s| s.style.edge);
     w.choices("show", 3, |s| s.subtitles);
     w.until("the server knows the subtitles", |s| s.settings_page.settled());
     assert_eq!(w.known(SUBTITLE_MODE), Show::ALL[2].mode());
@@ -352,4 +492,77 @@ fn the_account_can_be_left(cx: &mut TestAppContext) {
     assert!(w.get(|s| s.left.is_none()), "the next viewer would start where this one stopped");
     assert!(!w.root.join("session.json").exists());
     assert!(w.wait.block_on(w.client.profiles()).is_err(), "the session still works");
+}
+
+#[gpui::test]
+fn a_film_is_kept_and_plays_without_the_server(cx: &mut TestAppContext) {
+    let media = std::env::temp_dir().join(format!("rushes-walk-media-{}", std::process::id()));
+    std::fs::create_dir_all(&media).unwrap();
+    for name in ["h264-4k24.mkv", "hevc10-4k24.mkv"] {
+        std::fs::write(media.join(name), vec![7; 300_000]).unwrap();
+    }
+    let mut w = Walk::start_with(Options { media_dir: media.clone(), ..Default::default() }, cx);
+    w.until("copies are allowed", |s| s.keeps);
+    let title = w.get(|s| s.library.titles.iter().position(|t| !t.is_series() && !t.here && t.silo.is_some()).unwrap());
+    let id = w.get(|s| s.library.titles[title].silo.clone().unwrap());
+    w.screen.update_in(w.cx, |s, window, cx| s.open_title(title, window, cx));
+    w.until("the page is read", |s| s.page.sheet.id == s.library.titles[title].id);
+    w.click("keep");
+    let copy = |s: &Screen| s.library.kept.iter().find(|k| k.id == id).and_then(|k| k.path.clone());
+    w.until("the copy is whole", |s| copy(s).is_some() && s.library.titles[title].here);
+    let file = w.get(copy).unwrap();
+    assert!(file.starts_with(&w.root));
+    // Without the server the film is still there to play, from its copy.
+    w.screen.update(w.cx, |s, _| s.offline = true);
+    assert!(w.get(|s| s.playable(&s.library.titles[title])));
+    assert_eq!(w.get(|s| s.what(title).unwrap().file), Some(file.clone()));
+    w.screen.update(w.cx, |s, _| s.offline = false);
+    w.click("rail-6");
+    w.click("pc-tabs-1");
+    w.click("copy-0");
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, title));
+    w.click("keep");
+    w.until("the copy is gone", |s| !s.library.kept.iter().any(|k| k.id == id) && !s.library.titles[title].here);
+    assert!(!file.exists());
+    _ = std::fs::remove_dir_all(media);
+}
+
+#[gpui::test]
+fn the_files_of_this_pc_join_the_library(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    let known = w.get(|s| {
+        let film = |t: &&library::Title| !t.is_series() && t.silo.is_some() && t.year > 0 && !t.here;
+        s.library.titles.iter().find(film).map(|t| (t.id.clone(), t.title.clone(), t.year)).unwrap()
+    });
+    let folder = w.root.join("videos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let film = folder.join(format!("{} ({}).mkv", known.1, known.2));
+    let odd = folder.join("VID_20261224_193012.mp4");
+    for path in [&film, &odd] {
+        std::fs::write(path, b"not a video").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+    }
+    w.screen.update_in(w.cx, |s, window, cx| s.open_paths(std::slice::from_ref(&folder), window, cx));
+    w.until("the files are listed", |s| s.local.names().len() == 2 && !s.local.scanning);
+    w.click("rail-6");
+    // The film of the server is the one of this PC.
+    let title = w.get(|s| s.library.find(&known.0).unwrap());
+    assert_eq!(w.get(|s| s.library.titles[title].file.clone()), Some(film.clone()));
+    w.click("file-0");
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, title));
+    w.keys("escape");
+    // The other one is matched by hand, with a title that nobody else knows.
+    assert_eq!(w.get(|s| s.local.names()[1].clone()), None);
+    w.click("match-1");
+    w.cx.simulate_input("Noel chez Mamie");
+    w.pass();
+    w.click("match-hit-0");
+    w.until("the match is kept", |s| s.local.names().contains(&Some("Noel chez Mamie".into())));
+    assert!(w.get(|s| s.library.titles.iter().any(|t| t.title == "Noel chez Mamie" && t.here)));
+    // Forgetting the folder leaves the files where they are.
+    w.screen.update_in(w.cx, |s, window, cx| s.set(|s| s.folders.clear(), window, cx));
+    w.get(|s| s.backend.as_ref().unwrap().ask_pc(Ask::Folders(Vec::new())));
+    w.until("the list is empty", |s| s.local.names().is_empty());
+    assert!(film.exists() && odd.exists());
 }

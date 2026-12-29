@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use library::{Db, sync};
-use silo::playback::{self, Again, Attempt, Machine, Opened, Wanted};
+use silo::playback::{self, AUTO, Again, Attempt, Machine, Opened, Wanted};
 use silo::types::{
-    AudioPreferenceUpdate, PlaybackSource, SelectedTracksV3, SubtitleInventoryItemV3, SubtitlePreferenceUpdate,
-    SubtitleSearchResult, TrackIdentityV3, WatchDetail,
+    AudioPreferenceUpdate, AvailableQualityV3, EffectiveRecipeV3, PlaybackSource, SelectedTracksV3,
+    SubtitleInventoryItemV3, SubtitlePreferenceUpdate, SubtitleSearchResult, TrackIdentityV3, WatchDetail,
 };
 use silo::{Client, Error};
 use tokio::sync::{mpsc, oneshot};
@@ -22,6 +22,8 @@ const FIRST_TRY: Duration = Duration::from_secs(1);
 const LAST_TRY: Duration = Duration::from_secs(15);
 /// …until this much time went by.
 const PATIENCE: Duration = Duration::from_secs(120);
+/// The same when the film could go on as it is: the user waits for another quality, not for the film.
+const BRIEF: Duration = Duration::from_secs(15);
 /// A move of more than this between two positions is a seek.
 const JUMP: f64 = 5.;
 
@@ -36,6 +38,8 @@ pub struct Film {
     pub file: Option<PathBuf>,
     /// From the start, whatever is known.
     pub from: Option<f64>,
+    /// See [`Wanted::quality`].
+    pub quality: String,
 }
 
 /// Where the film is, in seconds of the film.
@@ -50,6 +54,10 @@ pub enum Order {
     /// Every second, and at each pause or seek.
     At(Place),
     Again(Again, f64),
+    /// mpv changed the tracks by itself: the next question to the server has to say it.
+    Chose(SelectedTracksV3),
+    /// Another file of the same film, from this second, with the audio track at this place in it.
+    Version(String, f64, Option<i64>),
     /// Fetch the text of a subtitle track.
     Subtitle(Box<SubtitleInventoryItemV3>),
     /// Search subtitles in a language.
@@ -78,6 +86,12 @@ pub struct Load {
     /// The one the server gives with this stream.
     pub subtitle: Option<String>,
     pub source: PlaybackSource,
+    /// What was asked for, what the server offers, and what it sends.
+    pub quality: String,
+    /// The label of the conversion that is sent. None for the file as it is.
+    pub active: Option<String>,
+    pub qualities: Vec<AvailableQualityV3>,
+    pub recipe: EffectiveRecipeV3,
     /// Whether the player may move by itself, and where.
     pub window: Window,
 }
@@ -98,6 +112,10 @@ impl Window {
 pub enum Told {
     Detail(Box<WatchDetail>),
     Load(Box<Load>),
+    /// What was asked for is not possible: the film goes on as it was.
+    Kept,
+    /// The quality or the file that was asked for is not possible, the film starts with another one.
+    Instead,
     /// The connection is lost, and being looked for.
     Waiting,
     /// This film does not play, and nothing more will be tried.
@@ -143,10 +161,19 @@ pub async fn run(
         match (&film.file, &client) {
             (Some(file), _) => local(file, from, &mut written, &told).await,
             (None, Some(client)) => {
-                let scratch = Scratch::default();
-                Server { client: client.clone(), machine, film, keeper: keeper.clone(), told, scratch, series: None }
-                    .play(from, &mut written)
-                    .await;
+                let server = Server {
+                    client: client.clone(),
+                    machine,
+                    quality: film.quality.clone(),
+                    film,
+                    keeper: keeper.clone(),
+                    told,
+                    scratch: Scratch::default(),
+                    series: None,
+                    file: String::new(),
+                    before: None,
+                };
+                server.play(from, &mut written).await;
             }
             (None, None) => _ = told.send(Told::Refused(Refusal::Offline)),
         }
@@ -183,7 +210,8 @@ pub async fn preview(
             return Ok(None);
         }
         let file = version.file_id.clone();
-        let wanted = Wanted { id: playback::uuid()?, file, position, audio: None, subtitle: None };
+        let wanted =
+            Wanted { id: playback::uuid()?, file, position, audio: None, subtitle: None, quality: AUTO.into() };
         match Attempt::preview(&client, machine.clone(), &wanted).await {
             // The answer may be lost and the session open: the same question gives the same session, to close it.
             Err(Error::Offline) => Attempt::preview(&client, machine, &wanted).await.map(Some),
@@ -287,6 +315,10 @@ async fn local(file: &Path, from: f64, orders: &mut Orders, told: &flume::Sender
         subtitles: Vec::new(),
         subtitle: None,
         source: PlaybackSource::default(),
+        quality: AUTO.to_owned(),
+        active: None,
+        qualities: Vec::new(),
+        recipe: EffectiveRecipeV3::default(),
         window: Window { whole: true, known: None },
     })));
     while let Some((order, _)) = orders.recv().await {
@@ -328,6 +360,21 @@ impl Pending {
         Self { id: None, why, position, wait: FIRST_TRY, next: now, until: now + PATIENCE }
     }
 
+    /// What was asked and is not there yet does not get lost when something else is asked: a seek right after another
+    /// quality, for one.
+    fn then(self, why: Again, position: f64) -> Self {
+        let why = match (self.why, why) {
+            (Again::Quality(quality, _), Again::Tracks(tracks)) => Again::Quality(quality, tracks),
+            (before @ (Again::Quality(..) | Again::Tracks(_)), Again::Moved | Again::Lost) => before,
+            (_, why) => why,
+        };
+        Self::new(why, position)
+    }
+
+    fn since(&self) -> Duration {
+        (Instant::now() + PATIENCE).saturating_duration_since(self.until)
+    }
+
     /// Later. False when it lasted long enough.
     fn later(&mut self) -> bool {
         let now = Instant::now();
@@ -339,6 +386,7 @@ impl Pending {
 /// What an answer to a new plan means.
 enum Turn {
     Done,
+    Now,
     Later,
     Over,
 }
@@ -352,6 +400,11 @@ struct Server {
     scratch: Scratch,
     /// Whose habits a choice of track changes. None for a film.
     series: Option<String>,
+    /// The version of the film that plays.
+    file: String,
+    quality: String,
+    /// The version that played before the user asked for this one, with its tracks.
+    before: Option<(String, SelectedTracksV3)>,
 }
 
 impl Server {
@@ -360,7 +413,6 @@ impl Server {
     }
 
     async fn play(mut self, from: f64, orders: &mut Orders) {
-        let mut file = String::new();
         let mut attempt: Option<Box<Attempt>> = None;
         let mut pending = Some(Pending::new(Again::Lost, from));
         let mut last: Option<Place> = None;
@@ -391,9 +443,30 @@ impl Server {
                         last = Some(place);
                         kept = date.or(kept);
                     }
-                    Some((Order::Again(why, position), _)) => pending = Some(Pending::new(why, position)),
+                    Some((Order::Again(why, position), _)) => {
+                        pending = Some(match pending.take() {
+                            Some(before) => before.then(why, position),
+                            None => Pending::new(why, position),
+                        });
+                    }
+                    Some((Order::Chose(tracks), _)) => {
+                        if let Some(running) = &mut attempt {
+                            running.chose(tracks);
+                        }
+                    }
+                    Some((Order::Version(file, position, audio), _)) => {
+                        // Closed first: the account may only have the right to a few at a time.
+                        let tracks = match self.leave(attempt.take(), position, Again::Lost).await {
+                            Again::Tracks(tracks) => tracks,
+                            _ => SelectedTracksV3::default(),
+                        };
+                        let last = std::mem::replace(&mut self.file, file);
+                        // One that never played is not worth coming back to.
+                        self.before.get_or_insert((last, tracks));
+                        pending = Some(Pending::new(Again::Tracks(heard(audio)), position));
+                    }
                     Some((order, _)) => {
-                        if let Some(why) = self.aside(order, &file, attempt.as_deref()).await {
+                        if let Some(why) = self.aside(order, attempt.as_deref()).await {
                             pending = Some(Pending::new(why, last.map_or(from, |l| l.position)));
                         }
                     }
@@ -411,7 +484,7 @@ impl Server {
                             }
                             Some(turn) => turn,
                         },
-                        none => match self.start(&mut file, &mut asked).await {
+                        none => match self.start(&mut asked).await {
                             Ok(started) => {
                                 *none = Some(started);
                                 Turn::Done
@@ -422,6 +495,13 @@ impl Server {
                     match turn {
                         Turn::Done => {}
                         Turn::Over => break last,
+                        Turn::Now => {
+                            asked.next = Instant::now();
+                            pending = Some(asked);
+                        }
+                        Turn::Later if chosen(&asked.why) && attempt.is_some() && asked.since() > BRIEF => {
+                            self.tell(Told::Kept);
+                        }
                         Turn::Later if asked.later() => {
                             self.tell(Told::Waiting);
                             pending = Some(asked);
@@ -444,7 +524,7 @@ impl Server {
                 Ok(false) => {}
                 // Forgotten by the server, after a sleep of this PC for one.
                 Err(Error::Refused { status: 404, .. }) => {
-                    let why = Again::Tracks(running.plan.selected_tracks.clone());
+                    let why = Again::Tracks(running.tracks().clone());
                     attempt = None;
                     pending = Some(Pending::new(why, place.position));
                 }
@@ -471,11 +551,15 @@ impl Server {
 
     /// Gives up a session the server no longer agrees about, for a new one with the same tracks. Closed first: the
     /// account may only have the right to a few at a time.
-    async fn leave(&self, attempt: Option<Box<Attempt>>, position: f64, why: Again) -> Again {
+    async fn leave(&mut self, attempt: Option<Box<Attempt>>, position: f64, why: Again) -> Again {
         let Some(attempt) = attempt else { return why };
         let tracks = match why {
             Again::Tracks(tracks) => tracks,
-            _ => attempt.plan.selected_tracks.clone(),
+            Again::Quality(quality, tracks) => {
+                self.quality = quality;
+                tracks
+            }
+            _ => attempt.tracks().clone(),
         };
         if let Ok(Err(error)) = tokio::time::timeout(LEAVE, attempt.stop(position)).await {
             log::debug!("a session was not closed: {error}");
@@ -483,35 +567,64 @@ impl Server {
         Again::Tracks(tracks)
     }
 
-    async fn start(&mut self, file: &mut String, asked: &mut Pending) -> Result<Box<Attempt>, Turn> {
-        if file.is_empty() {
+    async fn start(&mut self, asked: &mut Pending) -> Result<Box<Attempt>, Turn> {
+        if self.file.is_empty() {
             let detail = self.client.watch(&self.film.id).await.map_err(|error| self.failed(error))?;
             let Some(version) = detail.versions.first() else {
                 self.tell(Told::Refused(Refusal::Server("source_unavailable".into())));
                 return Err(Turn::Over);
             };
-            *file = version.file_id.clone();
+            self.file = version.file_id.clone();
             self.series = detail.series_id.clone();
             self.tell(Told::Detail(Box::new(detail)));
         }
         let tracks = match &asked.why {
             Again::Tracks(tracks) => tracks.clone(),
+            Again::Quality(quality, tracks) => {
+                self.quality = quality.clone();
+                tracks.clone()
+            }
             _ => SelectedTracksV3::default(),
         };
         let audio = tracks.audio.and_then(|t| t.index);
         let id = asked.id.take().map_or_else(playback::uuid, Ok).map_err(|error| self.failed(error))?;
-        let (file, position) = (file.clone(), asked.position);
-        let wanted = Wanted { id: id.clone(), file, position, audio, subtitle: tracks.subtitle };
+        let (file, position, quality) = (self.file.clone(), asked.position, self.quality.clone());
+        let wanted = Wanted { id: id.clone(), file, position, audio, subtitle: tracks.subtitle.clone(), quality };
         match Attempt::start(&self.client, self.machine.clone(), &wanted).await {
             Ok(Opened::Ready(attempt)) => {
                 log::info!("playing through {}", attempt.plan.delivery);
+                self.before = None;
                 self.load(&attempt, None)?;
                 Ok(attempt)
             }
+            // The film before this one may still be closing, for an account with the right to one at a time.
+            Ok(Opened::Refused(terminal)) if terminal.retryable && asked.since() < BRIEF => {
+                log::info!("not yet: {} {}", terminal.reason, terminal.message);
+                Err(Turn::Later)
+            }
             Ok(Opened::Refused(terminal)) => {
                 log::warn!("refused: {} {}", terminal.reason, terminal.message);
-                self.tell(Told::Refused(Refusal::Server(terminal.reason)));
-                Err(Turn::Over)
+                // Better the film as it can be than no film.
+                let mut tracks = SelectedTracksV3 { subtitle: tracks.subtitle, ..heard(audio) };
+                if let Some(before) = self.before.take() {
+                    (self.file, tracks) = before;
+                } else if self.quality != AUTO {
+                    self.quality = AUTO.to_owned();
+                } else {
+                    self.tell(Told::Refused(Refusal::Server(terminal.reason)));
+                    return Err(Turn::Over);
+                }
+                self.tell(Told::Instead);
+                asked.why = Again::Tracks(tracks);
+                Err(Turn::Now)
+            }
+            Err(Error::Refused { status: 404, detail, .. }) if self.before.is_some() => {
+                log::warn!("this version is gone: {detail}");
+                if let Some((file, tracks)) = self.before.take() {
+                    (self.file, asked.why) = (file, Again::Tracks(tracks));
+                }
+                self.tell(Told::Instead);
+                Err(Turn::Now)
             }
             Err(error) => {
                 asked.id = error.is_offline().then_some(id);
@@ -521,13 +634,23 @@ impl Server {
     }
 
     /// None when the session no longer exists.
-    async fn ask_again(&self, running: &mut Attempt, asked: &Pending) -> Option<Turn> {
-        let before = running.plan.stream.url.clone();
+    async fn ask_again(&mut self, running: &mut Attempt, asked: &Pending) -> Option<Turn> {
+        let before = running.is_original().then(|| running.plan.stream.url.clone());
         Some(match running.again(&asked.why, asked.position).await {
             Ok(None) => {
                 log::info!("playing through {}", running.plan.delivery);
-                let kept = matches!(asked.why, Again::Tracks(_)).then_some(before);
+                self.quality = running.quality().to_owned();
+                let kept = before.filter(|_| chosen(&asked.why));
                 self.load(running, kept).map_or_else(|turn| turn, |()| Turn::Done)
+            }
+            Ok(Some(terminal)) if terminal.retryable && asked.since() < BRIEF => {
+                log::info!("not yet: {} {}", terminal.reason, terminal.message);
+                Turn::Later
+            }
+            Ok(Some(terminal)) if chosen(&asked.why) => {
+                log::info!("kept as it was: {} {}", terminal.reason, terminal.message);
+                self.tell(Told::Kept);
+                Turn::Done
             }
             Ok(Some(terminal)) => {
                 log::warn!("refused: {} {}", terminal.reason, terminal.message);
@@ -575,6 +698,10 @@ impl Server {
             subtitles: plan.subtitle.inventory.clone(),
             subtitle: plan.subtitle.track_id.clone().filter(|_| plan.subtitle.mode != "off"),
             source: plan.source.clone(),
+            quality: attempt.quality().to_owned(),
+            active: plan.active_quality.clone(),
+            qualities: plan.available_qualities.iter().filter(|q| !q.preserves_source).cloned().collect(),
+            recipe: plan.effective_recipe.clone(),
             window: Window {
                 whole: line.can_seek_anywhere,
                 known: line.seek_window_start_seconds.zip(line.seek_window_end_seconds),
@@ -584,7 +711,8 @@ impl Server {
     }
 
     /// What does not touch the film. Returns what the server has to be asked after it.
-    async fn aside(&mut self, order: Order, file: &str, attempt: Option<&Attempt>) -> Option<Again> {
+    async fn aside(&mut self, order: Order, attempt: Option<&Attempt>) -> Option<Again> {
+        let file = &self.file;
         match order {
             Order::Subtitle(track) => {
                 let text = match (attempt, &track.url) {
@@ -612,7 +740,7 @@ impl Server {
             Order::Keep(found) => match self.client.keep_subtitle(file, *found).await {
                 // It is in the list of the next plan.
                 Ok(()) => {
-                    let tracks = attempt.map(|a| a.plan.selected_tracks.clone()).unwrap_or_default();
+                    let tracks = attempt.map(|a| a.tracks().clone()).unwrap_or_default();
                     return Some(Again::Tracks(tracks));
                 }
                 Err(error) => {
@@ -634,7 +762,7 @@ impl Server {
                     log::warn!("the subtitles are not remembered: {error}");
                 }
             }
-            Order::At(_) | Order::Again(..) | Order::Stop(_) => {}
+            Order::At(_) | Order::Again(..) | Order::Chose(_) | Order::Version(..) | Order::Stop(_) => {}
         }
         None
     }
@@ -651,7 +779,159 @@ impl Scratch {
     }
 }
 
+/// Whether the user asked for it, and the film could do without.
+fn chosen(why: &Again) -> bool {
+    matches!(why, Again::Tracks(_) | Again::Quality(..))
+}
+
+/// The audio track at this place, for a file whose tracks have no name yet.
+fn heard(place: Option<i64>) -> SelectedTracksV3 {
+    let audio = place.map(|k| TrackIdentityV3 { id: String::new(), index: Some(k) });
+    SelectedTracksV3 { audio, subtitle: None }
+}
+
 /// How a track is named to the server.
 pub fn identity(track: &SubtitleInventoryItemV3) -> TrackIdentityV3 {
     TrackIdentityV3 { id: track.track_id.clone(), index: Some(track.combined_index) }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use mock_silo::{Mock, Options, PlaybackMode};
+    use silo::{Proof, Url};
+
+    use super::*;
+
+    struct Run {
+        mock: Mock,
+        orders: mpsc::UnboundedSender<Order>,
+        told: flume::Receiver<Told>,
+        work: tokio::task::JoinHandle<()>,
+    }
+
+    impl Run {
+        async fn start(mode: PlaybackMode, title: &str, quality: &str) -> Self {
+            let mock = Mock::start(Options::default()).unwrap();
+            mock.set_playback(mode);
+            let client = Client::new(Url::parse(&mock.url()).unwrap(), None, None, || {}).unwrap();
+            client.sign_in(mock_silo::USERNAME, mock_silo::PASSWORD).await.unwrap();
+            let client = client.acting_as(Some(Proof { id: "pr-camille".into(), token: None }));
+            let (orders, receive) = mpsc::unbounded_channel();
+            let (tell, told) = flume::unbounded();
+            let film = Film { id: title.into(), file: None, from: Some(20.), quality: quality.into() };
+            let work = tokio::spawn(run(Some(client), None, Arc::default(), film, receive, tell));
+            Self { mock, orders, told, work }
+        }
+
+        async fn hear(&self) -> Told {
+            tokio::time::timeout(Duration::from_secs(20), self.told.recv_async()).await.unwrap().unwrap()
+        }
+
+        /// The next stream, with what was said before it.
+        async fn load(&self) -> (Box<Load>, Vec<Told>) {
+            let mut before = Vec::new();
+            loop {
+                match self.hear().await {
+                    Told::Load(load) => return (load, before),
+                    told => before.push(told),
+                }
+            }
+        }
+
+        fn again(&self, why: Again, at: f64) {
+            self.orders.send(Order::Again(why, at)).unwrap();
+        }
+
+        async fn stop(self) {
+            let place = Place { position: 60., duration: 700., paused: false };
+            self.orders.send(Order::Stop(place)).unwrap();
+            self.work.await.unwrap();
+        }
+    }
+
+    fn what(load: &Load) -> (&str, Option<&str>, f64) {
+        (&load.quality, load.active.as_deref(), load.start + load.offset)
+    }
+
+    #[tokio::test]
+    async fn a_seek_and_a_cut_keep_the_quality() {
+        let run = Run::start(PlaybackMode::Direct, "aiguilles", AUTO).await;
+        let (first, _) = run.load().await;
+        assert_eq!(what(&first), (AUTO, None, 20.));
+        let label = "480p".to_owned();
+        assert!(first.qualities.iter().any(|q| q.label == label));
+        run.again(Again::Quality(label.clone(), SelectedTracksV3::default()), 33.);
+        assert_eq!(what(&run.load().await.0), ("480p", Some("480p"), 33.));
+        // A seek that comes before the answer does not take its place.
+        run.again(Again::Quality("720p-medium".into(), SelectedTracksV3::default()), 34.);
+        run.again(Again::Moved, 50.);
+        let mut last = run.load().await.0;
+        while last.start + last.offset != 50. {
+            last = run.load().await.0;
+        }
+        assert_eq!(what(&last), ("720p-medium", Some("720p-medium"), 50.));
+
+        run.mock.set_offline(true);
+        run.again(Again::Lost, 55.);
+        assert!(matches!(run.hear().await, Told::Waiting));
+        run.mock.set_offline(false);
+        assert_eq!(what(&run.load().await.0), ("720p-medium", Some("720p-medium"), 55.));
+        run.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_quality_changes_nothing() {
+        let run = Run::start(PlaybackMode::Direct, "aiguilles", AUTO).await;
+        run.load().await;
+        run.mock.set_playback(PlaybackMode::RefuseQuality);
+        run.again(Again::Quality("480p".into(), SelectedTracksV3::default()), 33.);
+        assert!(matches!(run.hear().await, Told::Kept));
+        // Still the file as it is, in the same session.
+        run.again(Again::Moved, 40.);
+        assert_eq!(what(&run.load().await.0), (AUTO, None, 40.));
+        run.stop().await;
+    }
+
+    #[tokio::test]
+    async fn another_file_of_the_film_starts_where_the_first_one_was() {
+        let run = Run::start(PlaybackMode::Direct, "orbite-basse", "480p").await;
+        let (first, before) = run.load().await;
+        let Some(Told::Detail(detail)) = before.into_iter().next() else { panic!("no detail") };
+        let other = detail.versions[1].file_id.clone();
+        assert_ne!(first.source.media_file_id, other);
+        run.orders.send(Order::Version(other.clone(), 70., Some(0))).unwrap();
+        let (second, _) = run.load().await;
+        assert_eq!(second.source.media_file_id, other);
+        assert_eq!(what(&second), ("480p", Some("480p"), 70.));
+        assert_eq!(run.mock.state()["playback_sessions"].as_array().unwrap().len(), 1, "the first one is closed");
+        run.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_that_does_not_come_leaves_the_first_one_as_it_was() {
+        let run = Run::start(PlaybackMode::Direct, "orbite-basse", AUTO).await;
+        let (first, before) = run.load().await;
+        let Some(Told::Detail(detail)) = before.into_iter().next() else { panic!("no detail") };
+        run.orders.send(Order::Chose(heard(Some(1)))).unwrap();
+        run.mock.fail("/playback/start", 404, 1);
+        run.orders.send(Order::Version(detail.versions[1].file_id.clone(), 70., Some(0))).unwrap();
+        let (back, said) = run.load().await;
+        assert!(matches!(said[..], [Told::Instead]));
+        assert_eq!(back.source.media_file_id, first.source.media_file_id);
+        assert_eq!((back.audio, what(&back)), (Some(1), (AUTO, None, 70.)));
+        run.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_for_now_is_asked_again() {
+        let run = Run::start(PlaybackMode::Busy, "aiguilles", "480p").await;
+        while !matches!(run.hear().await, Told::Waiting) {}
+        run.mock.set_playback(PlaybackMode::Direct);
+        let (load, said) = run.load().await;
+        assert!(!said.iter().any(|t| matches!(t, Told::Instead)));
+        assert_eq!(what(&load), ("480p", Some("480p"), 20.));
+        run.stop().await;
+    }
 }

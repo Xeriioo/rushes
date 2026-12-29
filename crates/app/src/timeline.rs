@@ -16,6 +16,8 @@ const SEEK: Duration = Duration::from_millis(140);
 /// How far the line bends, and the spread of the bend.
 const DEPTH: f32 = 13.;
 const SPREAD: f32 = 5200.;
+/// Where a chapter starts.
+const MARK_W: f32 = 2.;
 /// Images on each side of the one under the pointer.
 const SIDE: i32 = 3;
 
@@ -117,8 +119,7 @@ impl Timeline {
     }
 
     /// Advances to now. Returns whether something still moves.
-    pub fn step(&mut self, reduced: bool) -> bool {
-        let now = Instant::now();
+    pub fn step(&mut self, now: Instant, reduced: bool) -> bool {
         let dt = self.last.map_or(0., |last| (now - last).as_secs_f32()).min(ui::anim::MAX_STEP);
         let moving = [&mut self.amount, &mut self.at, &mut self.bend, &mut self.fan]
             .into_iter()
@@ -162,8 +163,8 @@ impl Timeline {
         frames
     }
 
-    /// The line itself. `share` is how much was watched.
-    pub fn line(&self, b: Box2, share: f32, reduced: bool) -> impl IntoElement + Styled + use<> {
+    /// The line itself. `share` is how much was watched, `marks` are where the chapters start.
+    pub fn line(&self, b: Box2, share: f32, marks: Vec<f32>, reduced: bool) -> impl IntoElement + Styled + use<> {
         let grown = self.born.elapsed().as_secs_f32() / GROW.as_secs_f32();
         let grown = if reduced { 1. } else { 1. - (1. - grown.min(1.)).powi(3) };
         let (share, amount) = (self.held.unwrap_or(share).clamp(0., 1.), self.amount.get());
@@ -191,6 +192,12 @@ impl Timeline {
             };
             draw((w - 3.) * grown, alpha(over::text(), 0.3));
             draw(share * w * grown, over::text());
+            // A chapter starts at a cut in the line: a dark notch on the part that was seen, a light one on the rest.
+            for x in marks.iter().map(|mark| mark * w).filter(|x| *x < w * grown) {
+                let color = if x < share * w { over::panel() } else { over::text() };
+                let notch = Bounds::new(on(x - MARK_W / 2., y(x) - width / 2.), size(px(MARK_W), px(width)));
+                window.paint_quad(fill(notch, alpha(color, 0.8)));
+            }
             let knob = (share * w * grown).clamp(6., w - 6.);
             let r = 3. + 5. * amount.clamp(0., 1.15);
             let round = Bounds::new(on(knob - r, y(knob) - r), size(px(2. * r), px(2. * r)));

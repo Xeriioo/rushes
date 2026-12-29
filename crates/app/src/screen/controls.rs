@@ -1,48 +1,36 @@
 //! What is drawn over a film: bars, line of time, menus, what comes next.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, IntoElement, MouseButton, SharedString, Window, div, px};
+use gpui::{AnyElement, Context, IntoElement, MouseButton, Window, div, px};
 use library::sheet;
 use library::text::clock;
-use player::TrackKind;
 use ui::anim::use_spring;
 use ui::spring::Tune;
 use ui::theme::{Type, over};
-use ui::{Button, Look, Segments, art, icon};
+use ui::{Button, Look, Slider, art, icon};
 
 use super::Screen;
-use super::film::{JUMP, Menu, Playing, SPEEDS, Search, Subtitle, heading};
-use crate::data::language;
+use super::film::{FLASH, JUMP, Playing, chapter_name, heading};
+use super::knobs::tip;
+use super::player_menu::Panel;
+use super::settings::{FILM_KEYS, key_cap};
 use crate::i18n::tr;
-use crate::layout::{self, FRAME_W, PLAYER_BOTTOM, PLAYER_MENU, PLAYER_SIDE, PLAYER_SKIP, PLAYER_TOP};
+use crate::knob::Knob;
+use crate::layout::{self, FRAME_W, PLAYER_BOTTOM, PLAYER_SIDE, PLAYER_SKIP, PLAYER_TOP};
 use crate::state::View;
 
-/// Tallest list of tracks, from the bottom of the window.
-/// Row of the menu of the tracks.
-const ROW_H: f32 = 38.;
-const MENU_ROOM: f32 = 120.;
-
-/// Subtitles offered at most after a search: the best ones come first.
-const FOUND: usize = 6;
+/// The slider of the volume, next to its button.
+const VOLUME_W: f32 = 84.;
+/// What a key did: from the top of the window, and its height.
+const FLASH_TOP: f32 = 92.;
+const FLASH_H: f32 = 46.;
+/// The list of the keys.
+const KEYS_W: f32 = 760.;
+const KEYS_ROW: f32 = 38.;
+/// Longest name of a chapter over the line of time.
+const CHAPTER_W: f32 = 200.;
 
 type Click = fn(&mut Screen, &mut Window, &mut Context<Screen>);
-
-/// A line of the menu of tracks.
-struct Row {
-    name: String,
-    on: bool,
-    pick: Pick,
-}
-
-#[derive(Clone)]
-enum Pick {
-    Audio(usize),
-    Subtitle(Subtitle),
-    /// Look for others, or take one that was found.
-    Search,
-    Take(usize),
-    Nothing,
-}
 
 impl Screen {
     pub(super) fn player_controls(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -50,7 +38,8 @@ impl Screen {
         let f = self.motion.frame;
         let shown = p.controls.alpha();
         let notice = self.waiting_text(p);
-        if shown < 0.01 && notice.is_none() {
+        let flash = self.flash_panel(p, cx);
+        if shown < 0.01 && notice.is_none() && flash.is_none() {
             return None;
         }
         let whole = || div().absolute().inset_0().text_color(over::text());
@@ -60,7 +49,7 @@ impl Screen {
             whole().child(div().absolute().right(px(PLAYER_SIDE + 13.)).top(px(top)).medium(16.).child(text))
         });
         if shown < 0.01 {
-            return notice.map(IntoElement::into_any_element);
+            return Some(div().absolute().inset_0().children(notice).children(flash).into_any_element());
         }
         // They come in once the picture is nearly there.
         let enter = if cx.reduce_motion() { 1. } else { p.born.at(1, 900, 900) };
@@ -75,11 +64,18 @@ impl Screen {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(self.control("close", "left", tr("Retour", "Back"), false, |s, w, cx| s.quit_film(w, cx), cx))
+            .child(self.control(
+                "close",
+                "left",
+                (tr("Retour", "Back"), tr("Échap", "Esc")),
+                false,
+                |s, w, cx| s.quit_film(w, cx),
+                cx,
+            ))
             .child(div().medium(16.).max_w(px(f.w * 0.6)).truncate().child(heading(&p.what)));
         let low = whole()
             .opacity(enter)
-            .child(p.line.line(line, p.share(), cx.reduce_motion()))
+            .child(p.line.line(line, p.share(), p.marks(), cx.reduce_motion()))
             .child(self.bar_of_player(p, rise, window, cx));
         let reel = (self.state.view == View::Play).then(|| self.reel(p, window, cx)).flatten();
         let all = whole()
@@ -88,8 +84,10 @@ impl Screen {
             .child(low)
             .children(reel)
             .children(self.skip(p, cx))
-            .children(self.menu(p, window, cx));
-        Some(div().absolute().inset_0().children(notice).child(all).into_any_element())
+            .children(self.sample_over_film(p, window, cx))
+            .children(self.menu(p, window, cx))
+            .children(self.keys_panel(p, window, cx));
+        Some(div().absolute().inset_0().children(notice).child(all).children(flash).into_any_element())
     }
 
     fn waiting_text(&self, p: &Playing) -> Option<&'static str> {
@@ -103,18 +101,17 @@ impl Screen {
         &self,
         id: &'static str,
         icon: &'static str,
-        name: &str,
+        (name, key): (&str, &'static str),
         on: bool,
         run: Click,
         cx: &mut Context<Self>,
     ) -> Button {
-        Button::new(id, Look::Clear).icon(icon).name(name.to_owned()).on(on).on_click(cx.listener(
-            move |this, _, window, cx| {
-                // Space is for the film, not for the last button.
-                window.focus(&this.focus, cx);
-                run(this, window, cx);
-            },
-        ))
+        let tip = if id == "close" { tip(name, key).below() } else { tip(name, key) };
+        Button::new(id, Look::Clear).icon(icon).tip(tip).on(on).on_click(cx.listener(move |this, _, window, cx| {
+            // Space is for the film, not for the last button.
+            window.focus(&this.focus, cx);
+            run(this, window, cx);
+        }))
     }
 
     fn bar_of_player(
@@ -124,17 +121,37 @@ impl Screen {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let position = p.line.held().map_or(p.position(), |share| f64::from(share) * p.duration());
-        let time = format!("{} / {}", clock(position as f32), clock(p.duration() as f32));
         let (play, name) = if p.on { ("pause", tr("Pause", "Pause")) } else { ("play", tr("Lecture", "Play")) };
         let strip = match self.state.strip {
             s if s.count == 0 || s.people => None,
             _ if p.what.episode.is_some() => Some(tr("Épisodes", "Episodes")),
             _ => Some(tr("Scènes", "Scenes")),
         };
-        let sound = if p.mute { "mute" } else { "vol" };
-        let full = if window.is_fullscreen() { tr("Fenêtre", "Window") } else { tr("Plein écran", "Full screen") };
+        let full = window.is_fullscreen();
+        let whole = if full { tr("Fenêtre", "Window") } else { tr("Plein écran", "Full screen") };
         let tracks = tr("Audio et sous-titres", "Audio and subtitles");
+        let settings = p.menu.is_some() && !self.in_tracks(p);
+        // Without episodes or chapters, there is nothing to go to.
+        let series = p.what.episode.is_some();
+        let around = (series || p.chapters.len() > 1).then(|| {
+            let (names, open) = match series {
+                true => (
+                    [(tr("Épisode précédent", "Previous episode"), "P"), (tr("Épisode suivant", "Next episode"), "N")],
+                    [self.beside(false).is_some(), self.beside(true).is_some()],
+                ),
+                false => (
+                    [
+                        (tr("Chapitre précédent", "Previous chapter"), tr("Page ↑", "Page Up")),
+                        (tr("Chapitre suivant", "Next chapter"), tr("Page ↓", "Page Down")),
+                    ],
+                    [true, p.chapter_at(p.position()).is_none_or(|k| k + 1 < p.chapters.len())],
+                ),
+            };
+            let before = self.control("before", "prev", names[0], false, |s, w, cx| s.go_beside(false, w, cx), cx);
+            let after = self.control("after", "next", names[1], false, |s, w, cx| s.go_beside(true, w, cx), cx);
+            [before.disabled(!open[0]), after.disabled(!open[1])]
+        });
+        let [before, after] = around.map_or([None, None], |pair| pair.map(Some));
         div()
             .absolute()
             .left(px(PLAYER_SIDE))
@@ -143,11 +160,19 @@ impl Screen {
             .flex()
             .items_center()
             .gap(px(4.))
-            .child(self.control("toggle", play, name, false, |s, w, cx| s.toggle_play(w, cx), cx))
+            .child(self.control(
+                "toggle",
+                play,
+                (name, tr("Espace", "Space")),
+                false,
+                |s, w, cx| s.toggle_play(w, cx),
+                cx,
+            ))
+            .children(before)
             .child(self.control(
                 "back-10",
                 "back",
-                tr("Reculer de 10 s", "Back 10 s"),
+                (tr("Reculer de 10 s", "Back 10 s"), "←"),
                 false,
                 |s, _, cx| s.jump(-JUMP, cx),
                 cx,
@@ -155,34 +180,193 @@ impl Screen {
             .child(self.control(
                 "on-10",
                 "fwd",
-                tr("Avancer de 10 s", "Forward 10 s"),
+                (tr("Avancer de 10 s", "Forward 10 s"), "→"),
                 false,
                 |s, _, cx| s.jump(JUMP, cx),
                 cx,
             ))
-            .child(div().ml(px(10.)).mono(13.).child(time))
+            .children(after)
+            .child(self.time(p, cx))
             .child(div().flex_1())
             .children(
-                strip.map(|name| self.control("strip", "grid", name, false, |s, _, cx| s.show_scenes(true, cx), cx)),
+                strip.map(|name| {
+                    self.control("strip", "grid", (name, "↓"), false, |s, _, cx| s.show_scenes(true, cx), cx)
+                }),
             )
             .child(self.control(
                 "tracks",
                 "cc",
-                tracks,
-                p.menu == Some(Menu::Tracks),
-                |s, _, cx| s.toggle_menu(Menu::Tracks, cx),
+                (tracks, "C"),
+                self.in_tracks(p),
+                |s, _, cx| s.toggle_menu(Panel::Tracks, cx),
                 cx,
             ))
             .child(self.control(
-                "facts",
-                "info",
-                "Image",
-                p.menu == Some(Menu::Facts),
-                |s, _, cx| s.toggle_menu(Menu::Facts, cx),
+                "options",
+                "gear",
+                (tr("Réglages", "Settings"), "S"),
+                settings,
+                |s, _, cx| s.toggle_menu(Panel::Root, cx),
                 cx,
             ))
-            .child(self.control("sound", sound, tr("Son", "Sound"), false, |s, _, cx| s.toggle_mute(cx), cx))
-            .child(self.control("full", "max", full, false, |s, w, cx| s.toggle_full(w, cx), cx))
+            .child(self.volume(p, cx))
+            .child(self.control(
+                "full",
+                if full { "min" } else { "max" },
+                (whole, "F"),
+                false,
+                |s, w, cx| s.toggle_full(w, cx),
+                cx,
+            ))
+    }
+
+    /// Whether the menu was opened from the button of the tracks.
+    fn in_tracks(&self, p: &Playing) -> bool {
+        p.menu.is_some_and(|open| p.trail.first().copied().unwrap_or(open) == Panel::Tracks)
+    }
+
+    /// Where the film is, and its length or what is left of it: a click goes from one to the other.
+    fn time(&self, p: &Playing, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let position = p.line.held().map_or(p.position(), |share| f64::from(share) * p.duration());
+        let left = self.settings.time_left;
+        let end = match left {
+            true => format!("−{}", clock((p.duration() - position).max(0.) as f32)),
+            false => clock(p.duration() as f32),
+        };
+        let name = if left { tr("Durée", "Length") } else { tr("Temps restant", "Time left") };
+        let id = gpui::ElementId::from("time");
+        div()
+            .id(id)
+            .debug_selector(|| "time".into())
+            .role(gpui::accesskit::Role::Button)
+            .aria_label(name)
+            .ml(px(4.))
+            .px(px(8.))
+            .h(px(34.))
+            .flex()
+            .items_center()
+            .rounded(px(10.))
+            .cursor_pointer()
+            .hover(|s| s.bg(over::hover()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| this.set(|s| s.time_left = !s.time_left, window, cx)))
+            .mono(13.)
+            .child(format!("{} / {end}", clock(position as f32)))
+    }
+
+    fn volume(&self, p: &Playing, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let level = if p.mute { 0 } else { self.settings.volume };
+        let name = if p.mute { tr("Remettre le son", "Unmute") } else { tr("Couper le son", "Mute") };
+        let button = self.control("sound", sound_icon(level), (name, "M"), false, |s, _, cx| s.toggle_mute(cx), cx);
+        let screen = cx.entity().downgrade();
+        let slider =
+            Slider::new("volume-bar", tr("Volume", "Volume"), f32::from(level) / 100., move |to, window, cx| {
+                _ = screen.update(cx, |this, cx| this.set_volume((to * 100.).round() as u8, window, cx));
+            });
+        let slider = slider.width(VOLUME_W).steps(Knob::Volume.count() - 1).over_film();
+        div().flex().flex_none().items_center().mr(px(6.)).child(button).child(slider)
+    }
+
+    pub(super) fn set_volume(&mut self, percent: u8, window: &mut Window, cx: &mut Context<Self>) {
+        if self.playing.as_ref().is_some_and(|p| p.mute) {
+            self.toggle_mute(cx);
+        }
+        self.set(|s| s.volume = percent.min(100), window, cx);
+    }
+
+    /// Louder or softer, with a word about it.
+    pub(super) fn turn_volume(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mute = self.playing.as_ref().is_some_and(|p| p.mute);
+        let mut level = if mute { 0 } else { Knob::Volume.get(&self.settings) };
+        level = if up { (level + 1).min(Knob::Volume.count() - 1) } else { level.saturating_sub(1) };
+        self.set_volume(level as u8 * 5, window, cx);
+        self.flash(sound_icon(self.settings.volume), Knob::Volume.text(level), cx);
+    }
+
+    /// What a key just did.
+    fn flash_panel(&self, p: &Playing, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let flash = p.flash.as_ref()?;
+        let since = flash.since.elapsed();
+        let gone = since.saturating_sub(FLASH).as_secs_f32() / super::film::FADE.as_secs_f32();
+        let opacity = 1. - gone.min(1.);
+        // It is there at once: the hand is on the key.
+        let small = if cx.reduce_motion() { 0. } else { 6. * gone.min(1.) };
+        if opacity < 0.02 {
+            return None;
+        }
+        let panel = div()
+            .debug_selector(|| "flash".into())
+            .h(px(FLASH_H))
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded(px(14.))
+            .bg(over::panel())
+            .border_1()
+            .border_color(over::line())
+            .medium(16.)
+            .text_color(over::text())
+            .child(icon(flash.icon, 19., over::text()))
+            .child(div().max_w(px(420.)).truncate().child(flash.text.clone()));
+        let row = div().absolute().left_0().right_0().top(px(FLASH_TOP - small)).flex().justify_center();
+        Some(row.opacity(opacity).child(panel).into_any_element())
+    }
+
+    /// Every key of the player.
+    fn keys_panel(&self, p: &Playing, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = use_spring("player-keys", if p.keys { 1. } else { 0. }, Tune::PANEL, window, cx);
+        if open < 0.02 {
+            return None;
+        }
+        let f = self.motion.frame;
+        let half = FILM_KEYS.len().div_ceil(2);
+        let column = |keys: &[super::settings::Shortcut]| {
+            div().flex_1().min_w_0().children(keys.iter().map(|((fr, en), keys)| {
+                div()
+                    .h(px(KEYS_ROW))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .body(14.)
+                    .child(div().min_w_0().truncate().child(tr(fr, en)))
+                    .child(div().flex().flex_none().gap(px(5.)).children(keys.iter().map(|k| key_cap(k, true, cx))))
+            }))
+        };
+        let (first, second) = FILM_KEYS.split_at(half);
+        let (width, height) = (KEYS_W.min(f.w - 48.), KEYS_ROW * half as f32 + 86.);
+        let panel = div()
+            .debug_selector(|| "player-keys".into())
+            .absolute()
+            .left(px((f.w - width) / 2.))
+            .top(px((f.h - height) / 2. + 8. * (1. - open)))
+            .w(px(width))
+            .px(px(26.))
+            .pt(px(18.))
+            .pb(px(18.))
+            .rounded(px(18.))
+            .bg(over::panel())
+            .border_1()
+            .border_color(over::line())
+            .text_color(over::text())
+            .opacity(open.clamp(0., 1.))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().h(px(44.)).flex().items_center().medium(16.).child(tr("Raccourcis", "Shortcuts")))
+            .child(div().flex().gap(px(44.)).child(column(first)).child(column(second)));
+        Some(panel.into_any_element())
+    }
+
+    /// While the look of the subtitles is chosen and nobody speaks, a line to see it on.
+    fn sample_over_film(&self, p: &Playing, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let wanted = p.menu == Some(Panel::Subtitles) && p.quiet;
+        let shown = use_spring("film-sample", wanted as u8 as f32, Tune::FADE, window, cx).clamp(0., 1.);
+        if shown < 0.02 {
+            return None;
+        }
+        let bottom = self.motion.frame.h - self.settings.style.bottom(self.sight());
+        Some(self.letters("film-line", Self::short_sample(), bottom, shown, window, cx))
     }
 
     /// The images of the film around the pointer.
@@ -236,138 +420,30 @@ impl Screen {
                     .child(art::cover(Some(image), 12. * frame.scale, &ui::Theme::dark())),
             );
         }
+        let chapter = p.chapter_at(seconds).filter(|_| p.chapters.len() > 1);
+        let chapter = chapter.map(|k| chapter_name(&p.chapters[k].1, k));
         let time = div()
             .absolute()
-            .left(px(center - FRAME_W / 2.))
-            .w(px(FRAME_W))
+            .left(px(center - FRAME_W / 2. - 40.))
+            .w(px(FRAME_W + 80.))
             .top(px(bottom + 6.))
             .flex()
+            .items_center()
             .justify_center()
-            .mono(13.)
+            .gap(px(8.))
             .opacity(shown)
-            .child(clock(seconds as f32));
+            .children(chapter.map(|name| div().min_w_0().max_w(px(CHAPTER_W)).truncate().medium(13.).child(name)))
+            .child(div().flex_none().mono(13.).child(clock(seconds as f32)));
         Some(div().absolute().inset_0().children(images).child(time).into_any_element())
     }
 
     fn skip(&self, p: &Playing, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (name, to) = p.skippable().filter(|_| p.menu.is_none())?;
+        let (name, to) = p.skippable().filter(|_| p.menu.is_none() && !p.keys)?;
         let button = Button::new("skip", Look::White).label(name).on_click(cx.listener(move |this, _, window, cx| {
             window.focus(&this.focus, cx);
             this.seek(to, cx);
         }));
         Some(div().absolute().right(px(PLAYER_SIDE + 10.)).bottom(px(PLAYER_SKIP)).child(button))
-    }
-
-    fn menu(&self, p: &Playing, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = use_spring("player-menu", if p.menu.is_some() { 1. } else { 0. }, Tune::PANEL, window, cx);
-        if open < 0.02 {
-            return None;
-        }
-        let (width, body) = match p.drawn {
-            Menu::Tracks => (300., self.tracks_menu(p, cx)),
-            Menu::Facts => (380., facts_menu(p)),
-        };
-        let panel = div()
-            .id("player-menu")
-            .absolute()
-            .right(px(PLAYER_SIDE + 2.))
-            .bottom(px(PLAYER_MENU - 8. * (1. - open)))
-            .w(px(width))
-            .max_h(px((self.motion.frame.h - PLAYER_MENU - MENU_ROOM).max(160.)))
-            .overflow_y_scroll()
-            .track_scroll(&p.menu_scroll)
-            .p(px(8.))
-            .rounded(px(18.))
-            .bg(over::panel())
-            .border_1()
-            .border_color(over::line())
-            .opacity(open.clamp(0., 1.))
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(body);
-        Some(panel.into_any_element())
-    }
-
-    fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
-        match pick {
-            Pick::Audio(k) => self.choose_audio(k, cx),
-            Pick::Subtitle(s) => self.choose_subtitle(s, cx),
-            Pick::Search => self.search_subtitles(cx),
-            Pick::Take(k) => self.take_subtitles(k, cx),
-            Pick::Nothing => {}
-        }
-    }
-
-    /// The arrows and Enter in the menu of the tracks. Returns whether it is open.
-    pub(super) fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        let Some(p) = self.playing.as_mut().filter(|p| p.menu == Some(Menu::Tracks)) else { return false };
-        let mut rows = audio_rows(p);
-        rows.append(&mut subtitle_rows(p));
-        let last = rows.len().saturating_sub(1);
-        p.row = match (key, p.row) {
-            ("down", at) => Some(at.map_or(0, |k| (k + 1).min(last))),
-            ("up", at) => Some(at.map_or(last, |k| k.saturating_sub(1))),
-            (_, at) => at,
-        };
-        if let Some(k) = p.row {
-            // In the middle of the menu, as far as it can be.
-            let room = p.menu_scroll.bounds().size.height;
-            let most = p.menu_scroll.max_offset().y;
-            let to = (px(ROW_H) * (k as f32 + 1.) - room / 2.).clamp(px(0.), most.max(px(0.)));
-            p.menu_scroll.set_offset(gpui::point(px(0.), -to));
-            if key == "enter"
-                && let Some(row) = rows.into_iter().nth(k)
-            {
-                self.pick(row.pick, cx);
-            }
-        }
-        cx.notify();
-        true
-    }
-
-    fn tracks_menu(&self, p: &Playing, cx: &mut Context<Self>) -> AnyElement {
-        let head = |text: &str| {
-            div().pt(px(8.)).pb(px(2.)).px(px(12.)).body(13.).text_color(over::muted()).child(text.to_owned())
-        };
-        let hot = p.row;
-        let rows = |id: &'static str, first: usize, rows: Vec<Row>, cx: &mut Context<Self>| {
-            let lines = rows.into_iter().enumerate().map(move |(i, row)| {
-                let pick = row.pick;
-                div()
-                    .id((id, i))
-                    .role(gpui::accesskit::Role::RadioButton)
-                    .aria_label(row.name.clone())
-                    .h(px(ROW_H))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded(px(10.))
-                    .medium(14.5)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(over::row_hover()))
-                    .when(hot == Some(first + i), |d| d.bg(over::row_hover()))
-                    .child(div().flex_1().min_w_0().truncate().child(row.name))
-                    .children(row.on.then(|| icon("check", 16., over::text())))
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick(pick.clone(), cx)))
-            });
-            div().children(lines.collect::<Vec<_>>())
-        };
-        let (audio, subtitles) = (audio_rows(p), subtitle_rows(p));
-        let heard = audio.len();
-        let screen = cx.entity().downgrade();
-        let speeds = SPEEDS.map(|(_, fr, en)| SharedString::from(tr(fr, en).to_owned()));
-        let speeds = Segments::new("speed", speeds, p.speed, move |k, _, cx| {
-            _ = screen.update(cx, |this, cx| this.set_speed(k, cx));
-        });
-        div()
-            .when(!audio.is_empty(), |d| d.child(head("Audio")).child(rows("audio", 0, audio, cx)))
-            .child(head(tr("Sous-titres", "Subtitles")))
-            .child(rows("subtitle", heard, subtitles, cx))
-            .child(head(tr("Vitesse", "Speed")))
-            .child(div().flex().mt(px(4.)).mx(px(8.)).mb(px(8.)).child(speeds.over_film()))
-            .into_any_element()
     }
 
     /// Next to the end of a film: what comes after it.
@@ -440,204 +516,11 @@ impl Screen {
     }
 }
 
-/// `Français, forcés`. Two tracks with the same name also say their title, or their number.
-fn names(tracks: Vec<(Option<&str>, Option<&str>, Vec<&str>)>) -> Vec<String> {
-    let known = |text: &Option<&str>| text.filter(|t| !t.is_empty() && *t != "und").map(str::to_owned);
-    let base = |(spoken, title, flags): &(Option<&str>, Option<&str>, Vec<&str>)| {
-        let name = known(spoken).map(|l| language(&l)).or_else(|| known(title));
-        name.map(|name| {
-            capital(&[name].into_iter().chain(flags.iter().map(|f| (*f).to_owned())).collect::<Vec<_>>().join(", "))
-        })
-    };
-    let bases: Vec<Option<String>> = tracks.iter().map(base).collect();
-    let mut found: Vec<String> = Vec::new();
-    for (i, (track, name)) in tracks.iter().zip(&bases).enumerate() {
-        let twice = bases.iter().filter(|b| *b == name).count() > 1;
-        let title = known(&track.1).filter(|t| twice && name.as_ref() != Some(t));
-        let mut text = match (name, title) {
-            (Some(name), Some(title)) => format!("{name}, {title}"),
-            (Some(name), None) => name.clone(),
-            (None, _) => format!("{} {}", tr("Piste", "Track"), i + 1),
-        };
-        if found.contains(&text) {
-            text = format!("{text} {}", i + 1);
-        }
-        found.push(text);
-    }
-    found
-}
-
-fn capital(text: &str) -> String {
-    let mut letters = text.chars();
-    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
-}
-
-fn audio_rows(p: &Playing) -> Vec<Row> {
-    let silo = p.detail.as_ref().and_then(|d| d.versions.first()).map(|v| &v.audio_tracks).filter(|t| !t.is_empty());
-    let tracks = match silo {
-        Some(tracks) => tracks
-            .iter()
-            .map(|t| (t.language.as_deref(), t.title.as_deref().or(t.embedded_title.as_deref()), vec![]))
-            .collect(),
-        None => p.tracks_of(TrackKind::Audio).map(|t| (t.lang.as_deref(), t.title.as_deref(), vec![])).collect(),
-    };
-    let current = p.audio.unwrap_or(0);
-    let row = |(k, name)| Row { name, on: k == current, pick: Pick::Audio(k) };
-    names(tracks).into_iter().enumerate().map(row).collect()
-}
-
-fn subtitle_rows(p: &Playing) -> Vec<Row> {
-    let flags = |forced: bool, impaired: bool| {
-        let forced = forced.then(|| tr("forcés", "forced"));
-        forced.into_iter().chain(impaired.then(|| tr("malentendants", "SDH"))).collect::<Vec<_>>()
-    };
-    let (tracks, picks): (Vec<_>, Vec<Subtitle>) = if p.local() {
-        let tracks = p.tracks_of(TrackKind::Subtitle);
-        let row = |t: &'_ player::Track| Subtitle::File(t.id);
-        let named = p.tracks_of(TrackKind::Subtitle);
-        (
-            named.map(|t| (t.lang.as_deref(), t.title.as_deref(), flags(t.forced, false))).collect(),
-            tracks.map(row).collect(),
-        )
-    } else {
-        let playable = || p.inventory().iter().filter(|t| !t.unplayable);
-        (
-            playable()
-                .map(|t| (t.language.as_deref(), t.label.as_deref(), flags(t.forced, t.hearing_impaired)))
-                .collect(),
-            playable().map(|t| Subtitle::Silo(t.track_id.clone())).collect(),
-        )
-    };
-    let mut rows = vec![Row {
-        name: tr("Aucun", "None").to_owned(),
-        on: p.subtitle == Subtitle::Nothing,
-        pick: Pick::Subtitle(Subtitle::Nothing),
-    }];
-    let line = |(name, pick): (String, Subtitle)| Row { name, on: pick == p.subtitle, pick: Pick::Subtitle(pick) };
-    rows.extend(names(tracks).into_iter().zip(picks).map(line));
-    if !p.local() && p.load.is_some() {
-        rows.extend(search_rows(&p.search));
-    }
-    rows
-}
-
-/// Not drawn in the design: not approved yet.
-fn search_rows(search: &Search) -> Vec<Row> {
-    let row = |name: &str, pick| Row { name: name.to_owned(), on: false, pick };
-    match search {
-        Search::No => vec![row(tr("En chercher d’autres", "Find more"), Pick::Search)],
-        Search::Asked | Search::Taken(_) => vec![row(tr("Recherche…", "Searching…"), Pick::Nothing)],
-        Search::Found(found) if found.is_empty() => vec![row(tr("Rien trouvé", "Nothing found"), Pick::Nothing)],
-        Search::Found(found) => {
-            found.iter().take(FOUND).enumerate().map(|(k, s)| row(&s.release_name, Pick::Take(k))).collect()
-        }
-    }
-}
-
-/// What is really displayed, and where it comes from.
-fn facts_menu(p: &Playing) -> AnyElement {
-    let s = &p.stats;
-    let video = p.tracks_of(TrackKind::Video).next();
-    let source = p.load.as_ref().map(|l| &l.source);
-    let width = source.and_then(|s| s.width).or(s.width.and_then(|w| u32::try_from(w).ok()));
-    let height = source.and_then(|s| s.height).or(s.height.and_then(|h| u32::try_from(h).ok()));
-    let codec = source.and_then(|s| s.video_codec.clone()).or_else(|| video?.codec.clone());
-    let range = source.and_then(|s| s.dynamic_range.as_deref()).or(match s.gamma.as_deref() {
-        Some("pq") => Some("hdr10"),
-        Some("hlg") => Some("hlg"),
-        _ => None,
-    });
-    let file = [
-        width.zip(height).map(|(w, h)| resolution(w, h)),
-        codec.map(|c| codec_name(&c)),
-        range.and_then(range_name).map(str::to_owned),
-    ];
-    let file = file.into_iter().flatten().collect::<Vec<_>>().join(", ");
-    let rate = s.container_fps.filter(|f| *f > 0.).map(|f| {
-        let near = if (f - f.round()).abs() < 0.03 { format!("{f:.0}") } else { format!("{f:.2}") };
-        let near = if crate::i18n::french() { near.replace('.', ",") } else { near };
-        format!("{near} {}", tr("images/s", "fps"))
-    });
-    let lost = s.dropped_output.unwrap_or(0) + s.dropped_decoder.unwrap_or(0);
-    let from = match (p.local(), p.converted()) {
-        (true, _) => tr("Ce PC", "This PC"),
-        (_, false) => tr("Silo, sans conversion", "Silo, original"),
-        (_, true) => tr("Silo, converti", "Silo, converted"),
-    };
-    let rows = [
-        (tr("Fichier", "File"), file),
-        // Rushes gives the screen a standard picture: wider ones are brought back to it.
-        (tr("À l’écran", "On screen"), "SDR".to_owned()),
-        (tr("Cadence", "Frame rate"), rate.unwrap_or_default()),
-        (tr("Images perdues", "Lost frames"), lost.to_string()),
-        (tr("Vient de", "Source"), from.to_owned()),
-    ];
-    let line = |(name, value): (&str, String)| {
-        div()
-            .px(px(12.))
-            .py(px(9.))
-            .flex()
-            .justify_between()
-            .gap(px(20.))
-            .body(14.)
-            .child(div().flex_none().text_color(over::muted()).child(name.to_owned()))
-            .child(div().min_w_0().truncate().child(value))
-    };
-    div().children(rows.into_iter().filter(|(_, value)| !value.is_empty()).map(line)).into_any_element()
-}
-
-fn resolution(width: u32, height: u32) -> String {
-    match (width, height) {
-        (w, h) if w > 3000 || h > 1600 => "4K".into(),
-        (w, h) if w > 2200 || h > 1200 => "1440p".into(),
-        (w, h) if w > 1500 || h > 800 => "1080p".into(),
-        (w, h) if w > 1000 || h > 600 => "720p".into(),
-        (_, h) => format!("{h}p"),
-    }
-}
-
-fn codec_name(codec: &str) -> String {
-    match codec.to_ascii_lowercase().as_str() {
-        "h264" | "avc" => "H.264".into(),
-        "hevc" | "h265" => "HEVC".into(),
-        "mpeg2video" => "MPEG-2".into(),
-        "mpeg4" => "MPEG-4".into(),
-        other => other.to_uppercase(),
-    }
-}
-
-fn range_name(range: &str) -> Option<&'static str> {
-    match range.to_ascii_lowercase().as_str() {
-        "hdr10" | "hdr" => Some("HDR10"),
-        "hdr10_plus" | "hdr10+" | "hdr10plus" => Some("HDR10+"),
-        "hlg" => Some("HLG"),
-        r if r.starts_with("dolby_vision") || r.starts_with("dv") => Some("Dolby Vision"),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tracks_are_told_apart() {
-        crate::i18n::set_french(true);
-        let named = names(vec![
-            (Some("fre"), Some("VFF"), vec![]),
-            (Some("fra"), Some("VFQ"), vec![]),
-            (Some("eng"), Some("Original"), vec![]),
-            (Some("und"), None, vec![]),
-            (Some("eng"), None, vec!["forcés"]),
-        ]);
-        assert_eq!(named, ["Français, VFF", "Français, VFQ", "Anglais", "Piste 4", "Anglais, forcés"]);
-    }
-
-    #[test]
-    fn a_wide_film_keeps_the_name_of_its_format() {
-        assert_eq!(
-            (resolution(3840, 1600), resolution(1920, 800), resolution(1280, 534)),
-            ("4K".into(), "1080p".into(), "720p".into())
-        );
+/// The sound as loud as it is.
+pub(super) fn sound_icon(level: u8) -> &'static str {
+    match level {
+        0 => "mute",
+        1..50 => "quiet",
+        _ => "vol",
     }
 }

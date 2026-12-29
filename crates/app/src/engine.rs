@@ -1,5 +1,6 @@
 //! mpv and the frames it makes, built and closed away from the window: both take a tenth of a second or more.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -21,14 +22,21 @@ impl Engine {
     /// Not on the UI thread.
     pub fn new() -> player::Result<Self> {
         let option = |name: &str, value: &str| (name.to_owned(), value.to_owned());
-        let config = PlayerConfig {
-            extra_options: vec![
-                option("audio-client-name", crate::NAME),
-                // The server is asked again after ten seconds without a picture: mpv must have given up by then.
-                option("network-timeout", "10"),
-            ],
-            ..PlayerConfig::default()
-        };
+        let mut extra_options = vec![
+            option("audio-client-name", crate::NAME),
+            // The server is asked again after ten seconds without a picture: mpv must have given up by then.
+            option("network-timeout", "10"),
+        ];
+        match fonts() {
+            Ok(dir) => extra_options.push(option("sub-fonts-dir", &dir.to_string_lossy())),
+            Err(error) => log::warn!("the subtitles have the fonts of this PC only: {error}"),
+        }
+        // It holds the addresses of the streams, which open them: for a developer only.
+        #[cfg(debug_assertions)]
+        if let Ok(file) = std::env::var("RUSHES_MPV_LOG") {
+            extra_options.push(option("log-file", &file));
+        }
+        let config = PlayerConfig { extra_options, ..PlayerConfig::default() };
         let (player, events) = Player::new(config, Backend::Embedded)?;
         let (film, frames) = stage::Film::new(&player)?;
         let machine = MACHINE.get_or_init(|| Arc::new(machine(player::decoders(&player, film.device())))).clone();
@@ -51,6 +59,26 @@ impl Engine {
     pub fn player(&self) -> Option<&Player> {
         self.parts.as_ref().map(|(_, player)| player)
     }
+}
+
+/// The fonts of the subtitles as files: mpv does not take them from memory.
+fn fonts() -> std::io::Result<PathBuf> {
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) => PathBuf::from(dir).join("rushes-fonts"),
+        // Shared with other users: a folder of that name may be somebody else's.
+        None => std::env::temp_dir().join(format!("rushes-fonts-{}", std::process::id())),
+    };
+    std::fs::create_dir_all(&dir)?;
+    for (name, bytes) in ui::assets::SUBTITLE_FONTS {
+        let file = dir.join(name);
+        if std::fs::metadata(&file).map(|m| m.len()).ok() != Some(bytes.len() as u64) {
+            // Another window may be reading it.
+            let part = dir.join(format!("{name}.{}", std::process::id()));
+            std::fs::write(&part, bytes)?;
+            std::fs::rename(&part, &file)?;
+        }
+    }
+    Ok(dir)
 }
 
 /// Players that are being closed on their own thread.

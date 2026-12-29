@@ -28,6 +28,10 @@ pub enum PlaybackMode {
     Transcode,
     /// A plan whose stream fails until the client replans.
     FailThenRepair,
+    /// The file as it is, and a refusal for any other quality.
+    RefuseQuality,
+    /// A refusal for now: the account already watches as many films as it may.
+    Busy,
 }
 
 /// One received request.
@@ -96,6 +100,8 @@ pub(crate) struct ProfileData {
     pub progress: BTreeMap<String, Progress>,
     pub watchlist: BTreeMap<String, Timestamp>,
     pub favorites: BTreeMap<String, Timestamp>,
+    /// From 1 to 10.
+    pub ratings: BTreeMap<String, (u8, Timestamp)>,
     pub settings: BTreeMap<String, Value>,
 }
 
@@ -157,6 +163,8 @@ pub(crate) struct PlaySession {
     pub stopped: Option<Value>,
     /// The stream answers an error until the client replans.
     pub broken: bool,
+    /// Lines of the picture that is sent, when they are not those of the file.
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

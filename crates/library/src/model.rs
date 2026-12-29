@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use silo::types::WatchTrickplay;
 
+use crate::offline::Kept;
 use crate::sheet::{Person, Sheet};
 use crate::text::fold;
 
@@ -10,6 +11,8 @@ use crate::text::fold;
 pub enum Kind {
     Film,
     Series,
+    /// A file of this PC that nobody knows: a video of a holiday, or a name that says nothing. In no wall.
+    Video,
 }
 
 /// Where an image is.
@@ -75,6 +78,8 @@ pub struct Title {
     pub scenes: Vec<Scene>,
     /// A video file on this PC.
     pub file: Option<PathBuf>,
+    /// Something of it plays without the server: the film, or an episode at least.
+    pub here: bool,
     /// Its identifier on the Silo server.
     pub silo: Option<String>,
     /// The episode to go on with, for a series.
@@ -83,6 +88,16 @@ pub struct Title {
     pub wanted: bool,
     pub liked: bool,
     pub seen: bool,
+    /// In the language of the server.
+    pub genres: Vec<String>,
+    /// What people think of it, out of 10. 0 when nobody said.
+    pub rating: f32,
+    /// From which age, as it is written: `12`, `PG-13`.
+    pub age: String,
+    /// What the user thinks of it, from 1 to 10. 0 when they did not say.
+    pub rated: u8,
+    /// RFC 3339, UTC.
+    pub added: String,
     /// Title and director without case nor accents, for the live filter.
     pub folded: String,
 }
@@ -100,6 +115,11 @@ impl Title {
         self.kind == Kind::Series
     }
 
+    /// Directors or creators, one by one.
+    pub fn makers(&self) -> impl Iterator<Item = &str> {
+        self.by.split(", ").filter(|name| !name.is_empty())
+    }
+
     pub fn fold(title: &str, by: &str) -> String {
         fold(&format!("{title} {by}"))
     }
@@ -115,6 +135,12 @@ pub struct Library {
     pub tiles: HashMap<String, WatchTrickplay>,
     /// Started and not finished, last watched first.
     pub resume: Vec<usize>,
+    /// The copies kept on this PC, whole or on their way.
+    pub kept: Vec<Kept>,
+    /// The files of the films and episodes that are on this PC, by the identifier they are played under.
+    pub files: HashMap<String, PathBuf>,
+    /// The title of each video file of this PC, by key.
+    pub paths: HashMap<PathBuf, String>,
     index: HashMap<String, usize>,
     copies: HashMap<String, usize>,
 }
@@ -126,6 +152,25 @@ pub enum Sort {
     Recent,
     Name,
     Year,
+    Rating,
+}
+
+/// What a wall is narrowed to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Only {
+    pub genre: Option<String>,
+    pub maker: Option<String>,
+    pub unseen: bool,
+    pub wanted: bool,
+}
+
+impl Only {
+    fn keeps(&self, title: &Title) -> bool {
+        self.genre.as_ref().is_none_or(|genre| title.genres.contains(genre))
+            && self.maker.as_ref().is_none_or(|maker| title.makers().any(|name| name == maker))
+            && !(self.unseen && (title.seen || title.progress > 0.))
+            && !(self.wanted && !title.wanted)
+    }
 }
 
 impl Library {
@@ -152,16 +197,46 @@ impl Library {
     }
 
     /// The titles of one kind whose title or director contains `query`. Titles are stored most recent first.
-    pub fn wall(&self, kind: Kind, query: &str, sort: Sort) -> Vec<usize> {
+    pub fn wall(&self, kind: Kind, query: &str, only: &Only, sort: Sort) -> Vec<usize> {
         let query = fold(query.trim());
         let mut found: Vec<usize> = (0..self.titles.len())
-            .filter(|&i| self.titles[i].kind == kind && self.titles[i].folded.contains(&query))
+            .filter(|&i| {
+                let title = &self.titles[i];
+                title.kind == kind && title.folded.contains(&query) && only.keeps(title)
+            })
             .collect();
         match sort {
             Sort::Recent => {}
             Sort::Name => found.sort_by(|&a, &b| self.titles[a].folded.cmp(&self.titles[b].folded)),
             Sort::Year => found.sort_by_key(|&i| std::cmp::Reverse(self.titles[i].year)),
+            Sort::Rating => found.sort_by(|&a, &b| self.titles[b].rating.total_cmp(&self.titles[a].rating)),
         }
+        found
+    }
+
+    /// The genres of one kind and their titles, those with the most titles first.
+    pub fn genres(&self, kind: Kind) -> Vec<(String, Vec<usize>)> {
+        self.gathered(kind, |title| title.genres.iter().map(String::as_str).collect())
+    }
+
+    /// The directors, or creators, of one kind and their titles. Same order.
+    pub fn makers(&self, kind: Kind) -> Vec<(String, Vec<usize>)> {
+        self.gathered(kind, |title| title.makers().collect())
+    }
+
+    fn gathered<'a>(&'a self, kind: Kind, names: impl Fn(&'a Title) -> Vec<&'a str>) -> Vec<(String, Vec<usize>)> {
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        let mut found: Vec<(String, Vec<usize>)> = Vec::new();
+        for (i, title) in self.titles.iter().enumerate().filter(|(_, t)| t.kind == kind) {
+            for name in names(title) {
+                let place = *places.entry(name).or_insert_with(|| {
+                    found.push((name.to_owned(), Vec::new()));
+                    found.len() - 1
+                });
+                found[place].1.push(i);
+            }
+        }
+        found.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
         found
     }
 

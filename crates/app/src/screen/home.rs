@@ -2,14 +2,13 @@
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, Window, div, px};
-use library::{Art, Title};
-use ui::anim::use_spring;
+use library::Art;
 use ui::art;
-use ui::spring::Tune;
-use ui::theme::{Type, over, theme};
+use ui::theme::{Type, theme};
 
 use super::Screen;
-use crate::data::{self, Home, Request, Soon};
+use super::shelves::{Line, Size};
+use crate::data::{Home, Request, Soon};
 use crate::i18n::{count, tr};
 use crate::layout::{Frame, LEFT};
 
@@ -20,6 +19,7 @@ pub struct Sections {
     pub recent: Option<f32>,
     pub lists: Option<f32>,
     pub short: Option<f32>,
+    pub wanted: Option<f32>,
     pub collections: Option<f32>,
     /// Top of the posters of `recent`.
     pub recent_top: f32,
@@ -31,7 +31,8 @@ const ROW: f32 = 68.;
 const LISTED: usize = 3;
 /// Cards: distance between two, and width.
 const WIDE: (f32, f32) = (329., 313.);
-const SMALL: (f32, f32) = (263., 248.);
+const SMALL: f32 = 248.;
+const WANTED: f32 = 144.;
 
 pub fn sections(home: &Home, _: Frame) -> Sections {
     let mut y = FIRST;
@@ -46,9 +47,10 @@ pub fn sections(home: &Home, _: Frame) -> Sections {
     let resume = take(!home.resume.is_empty(), 292.);
     let recent = take(!home.recent.is_empty(), 306.);
     let lists = take(rows > 0, 80. + ROW * rows as f32);
-    let short = take(!home.short.is_empty(), 266.);
+    let short = take(!home.short.is_empty(), 272.);
+    let wanted = take(!home.wanted.is_empty(), 38. + Size::Poster(WANTED).height() + 34.);
     let collections = take(!home.collections.is_empty(), 282.);
-    Sections { resume, recent, lists, short, collections, recent_top: recent.unwrap_or(0.) + 36., height: y }
+    Sections { resume, recent, lists, short, wanted, collections, recent_top: recent.unwrap_or(0.) + 36., height: y }
 }
 
 impl Screen {
@@ -73,16 +75,9 @@ impl Screen {
             |text: &str| div().section().text_color(fg).whitespace_nowrap().child(text.to_owned()).into_any_element();
         let mut out = Vec::new();
         if let Some(y) = s.resume {
-            out.push(block(0., y, heading(tr("Reprendre", "Continue"))));
-            for (i, &title) in self.home.resume.iter().take(f.cards(WIDE.0)).enumerate() {
-                let film = &self.library.titles[title];
-                let note = match film.is_series() && film.next.is_none() {
-                    true => tr("Épisode en cours", "Episode in progress").into(),
-                    false => data::left(film),
-                };
-                let card = self.card("resume", title, WIDE.1, note, true, window, cx);
-                out.push(block(i as f32 * WIDE.0, y + 38., card));
-            }
+            let name = tr("Reprendre", "Continue").to_owned();
+            let line = Line { id: "resume", name, titles: &self.home.resume, size: Size::Scene(WIDE.1), all: None };
+            out.push(block(0., y - 6., self.line(line, window, cx)));
         }
         if let Some(y) = s.recent {
             out.push(block(0., y, heading(tr("Ajoutés récemment", "Recently added"))));
@@ -111,12 +106,14 @@ impl Screen {
             }
         }
         if let Some(y) = s.short {
-            out.push(block(0., y, heading(tr("Moins de 1 h 45, pour ce soir", "Under 1h 45m, for tonight"))));
-            for (i, &title) in self.home.short.iter().take(f.cards(SMALL.0)).enumerate() {
-                let note = data::ends(self.library.titles[title].minutes);
-                let card = self.card("short", title, SMALL.1, note, false, window, cx);
-                out.push(block(i as f32 * SMALL.0, y + 38., card));
-            }
+            let name = tr("Moins de 1 h 45, pour ce soir", "Under 1h 45m, for tonight").to_owned();
+            let line = Line { id: "short", name, titles: &self.home.short, size: Size::Scene(SMALL), all: None };
+            out.push(block(0., y - 6., self.line(line, window, cx)));
+        }
+        if let Some(y) = s.wanted {
+            let name = tr("À voir", "Watchlist").to_owned();
+            let line = Line { id: "to-see", name, titles: &self.home.wanted, size: Size::Poster(WANTED), all: None };
+            out.push(block(0., y - 6., self.line(line, window, cx)));
         }
         if let Some(y) = s.collections {
             out.push(block(0., y, heading(tr("Collections", "Collections"))));
@@ -153,84 +150,11 @@ impl Screen {
         div()
             .absolute()
             .left(px(LEFT))
-            .top(px(-self.motion.sy.get()))
+            .top(px(-self.motion.scroll()))
             .w(px(f.content()))
             .h(px(s.height))
             .opacity(opacity)
             .children(out)
-    }
-
-    /// A still with the name of the title under it.
-    #[allow(clippy::too_many_arguments)]
-    fn card(
-        &self,
-        group: &'static str,
-        title: usize,
-        width: f32,
-        note: String,
-        bar: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let t = theme(cx);
-        let film = &self.library.titles[title];
-        let height = (width * 0.5625).round();
-        let image = still(film).and_then(|a| art::get(a, width, height, window, cx));
-        let hovered = window.use_keyed_state((group, title * 2), cx, |_, _| false);
-        let goal = if *hovered.read(cx) { 1.025 } else { 1. };
-        let grow = use_spring((group, title * 2 + 1), goal, Tune::PANEL, window, cx);
-        let (dx, dy) = (width * (grow - 1.) / 2., height * (grow - 1.) / 2.);
-        div()
-            .id((group, title))
-            .debug_selector(|| format!("{group}-{title}"))
-            .role(gpui::accesskit::Role::Button)
-            .aria_label(film.title.clone())
-            .w(px(width))
-            .cursor_pointer()
-            .on_hover(move |on, _, cx| {
-                hovered.update(cx, |hovered, cx| {
-                    *hovered = *on;
-                    cx.notify();
-                })
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if !this.dragged() {
-                    this.open_title(title, window, cx);
-                }
-            }))
-            .child(
-                div().relative().w(px(width)).h(px(height)).child(
-                    div()
-                        .absolute()
-                        .left(px(-dx))
-                        .top(px(-dy))
-                        .w(px(width + 2. * dx))
-                        .h(px(height + 2. * dy))
-                        .child(art::cover(image, 14., &t))
-                        .when(bar, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .left(px(12.))
-                                    .right(px(12.))
-                                    .bottom(px(12.))
-                                    .h(px(4.))
-                                    .rounded(px(2.))
-                                    .bg(over::track())
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(gpui::relative(film.progress))
-                                            .rounded(px(2.))
-                                            .bg(over::text()),
-                                    ),
-                            )
-                        }),
-                ),
-            )
-            .child(div().mt(px(10.)).medium(14.5).text_color(t.fg).truncate().child(film.title.clone()))
-            .child(div().body(13.5).text_color(t.muted).truncate().child(note))
-            .into_any_element()
     }
 
     fn row_of(&self, art: Option<&Art>, last: bool, window: &Window, cx: &Context<Self>) -> gpui::Div {
@@ -305,11 +229,4 @@ pub(super) fn opens(
             }
         }))
         .into_any_element()
-}
-
-/// The scene where the film was left, or one from its middle.
-fn still(film: &Title) -> Option<&Art> {
-    let at = if film.progress > 0. { film.progress } else { 0.45 };
-    let near = |s: &&library::Scene| ((s.at - at).abs() * 1000.) as u32;
-    film.scenes.iter().min_by_key(near).map(|s| &s.image).or(film.backdrop.as_ref())
 }

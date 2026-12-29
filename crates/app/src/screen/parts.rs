@@ -3,16 +3,15 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, IntoElement, MouseButton, Window, div, px};
 use library::db::Mark;
-use library::model::Sort;
 use ui::anim::use_spring;
 use ui::spring::Tune;
 use ui::theme::{Type, over, theme};
-use ui::{Button, Look, Segments, art, icon};
+use ui::{Button, Look, Stars, art, icon};
 
 use super::Screen;
 use crate::data;
 use crate::i18n::tr;
-use crate::layout::{LEFT, RIGHT};
+use crate::layout::{self, LEFT, RIGHT};
 use crate::state::{Page, View};
 
 pub(super) const RAIL: [(&str, &str, &str); 8] = [
@@ -44,10 +43,18 @@ impl Screen {
         });
         let title = match logo {
             Some(logo) => logo,
-            None => div().w(px(760.)).display().line_clamp(3).child(film.title.clone()),
+            // Over the open page there is room for one line.
+            None => {
+                let lines = if self.state.view == View::Title && self.state.open { 1 } else { 3 };
+                div().w(px(760.)).display().line_clamp(lines).child(film.title.clone())
+            }
         };
         let at_home = !matches!(self.state.view, View::Title | View::Play | View::End);
-        let meta = if at_home && film.progress > 0. { data::left(film) } else { data::facts(film) };
+        let meta = match at_home {
+            true if film.progress > 0. => data::left(film),
+            true => data::facts(film),
+            false => data::page_facts(film),
+        };
         let play = match film.progress {
             p if p <= 0. || !self.settings.resume => tr("Regarder", "Watch").to_owned(),
             _ if film.is_series() => match &film.next {
@@ -57,10 +64,15 @@ impl Screen {
             p => format!("{} {}", tr("Reprendre à", "Resume at"), library::text::clock(p * film.minutes * 60.)),
         };
         let current = self.state.current;
+        let around = m.around.alpha();
+        let here = self.page.sheet.id == film.id;
+        let trailer = self.page.sheet.trailer.clone().filter(|_| !at_home && here);
+        let ratings = (!at_home && around > 0.5).then(|| self.ratings(film, cx));
         let actions = div()
             .absolute()
             .left_0()
             .top(px(m.actions_y.get()))
+            .opacity((2. * around - 1.).max(0.))
             .flex()
             .gap(px(8.))
             .child(
@@ -89,7 +101,12 @@ impl Screen {
                 d.child(mark("later", "book", tr("À voir", "Watchlist"), film.wanted, Mark::Wanted))
                     .child(mark("seen", "check", tr("Vu", "Watched"), film.seen, Mark::Seen))
                     .child(mark("liked", "heart", tr("Favori", "Favourite"), film.liked, Mark::Liked))
-                    .child(Button::new("keep", Look::Dark).icon("down").name(tr("Garder hors ligne", "Keep offline")))
+                    .children(trailer.map(|address| {
+                        Button::new("trailer", Look::Dark)
+                            .label(tr("Bande-annonce", "Trailer"))
+                            .on_click(move |_, _, cx| cx.open_url(&address))
+                    }))
+                    .children(self.keep_button(film, cx))
             });
         div()
             .absolute()
@@ -103,7 +120,7 @@ impl Screen {
                     .absolute()
                     .left_0()
                     .top(px(14.))
-                    .w(px(560.))
+                    .w(px(720.))
                     .text_color(over::soft())
                     .child(
                         div()
@@ -118,8 +135,8 @@ impl Screen {
                     .child(
                         div()
                             .absolute()
-                            .top(px(32.))
-                            .w(px(520.))
+                            .top(px(32. + 32. * m.overview.alpha()))
+                            .w(px(560.))
                             .opacity(m.overview.alpha())
                             .body(15.5)
                             .line_height(px(23.25))
@@ -127,9 +144,66 @@ impl Screen {
                             .text_ellipsis()
                             .child(film.overview.clone()),
                     )
-                    .child(actions),
+                    .children(ratings.map(|ratings| {
+                        div().absolute().top(px(31.)).opacity(second * (2. * around - 1.).max(0.)).child(ratings)
+                    }))
+                    // What does not show does not answer.
+                    .when(around > 0.5, |d| d.child(actions)),
             )
             .into_any_element()
+    }
+
+    /// Next to the title of an open page: what was around it when it was closed, on one line.
+    pub(super) fn open_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let around = self.motion.around.alpha();
+        let film = self.film().filter(|_| self.state.view == View::Title && around <= 0.5)?;
+        let play = if film.progress > 0. && self.settings.resume {
+            tr("Reprendre", "Resume")
+        } else {
+            tr("Regarder", "Watch")
+        };
+        let row = div()
+            .absolute()
+            .right(px(RIGHT))
+            .top(px(layout::TITLE_TOP - 24. - 44.))
+            .h(px(44.))
+            .flex()
+            .items_center()
+            .gap(px(24.))
+            .opacity(1. - 2. * around)
+            .child(self.ratings(film, cx))
+            .child(
+                Button::new("play-open", Look::White)
+                    .icon("play")
+                    .label(play)
+                    .disabled(!self.playable(film))
+                    .on_click(cx.listener(|this, _, window, cx| this.watch(window, cx))),
+            );
+        Some(row.into_any_element())
+    }
+
+    /// What sites say of a title, and what the user does.
+    fn ratings(&self, film: &library::Title, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let known = (self.page.sheet.id == film.id).then_some(&self.page.sheet.ratings);
+        let sites = known.into_iter().flatten().map(|(name, display)| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .whitespace_nowrap()
+                .child(div().body(14.5).text_color(over::faint()).child(name.clone()))
+                .child(div().medium(14.5).text_color(over::text()).child(data::score(display)))
+        });
+        let screen = cx.entity().downgrade();
+        let own = Stars::new("own", tr("Ta note", "Your rating"), film.rated, move |rated, _, cx| {
+            _ = screen.update(cx, |this, cx| this.rate(rated, cx));
+        });
+        div()
+            .flex()
+            .items_center()
+            .h(px(24.))
+            .gap(px(20.))
+            .children(sites.collect::<Vec<_>>())
+            .child(own.over_picture().disabled(self.offline))
     }
 
     pub(super) fn drawer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -140,28 +214,32 @@ impl Screen {
             Page::Home if page > 0.02 => Some(self.home_page(page, window, cx).into_any_element()),
             Page::Settings if page > 0.02 => Some(self.settings(page, window, cx)),
             Page::Collections if page > 0.02 => Some(self.collections_page(page, window, cx)),
+            Page::ThisPc if page > 0.02 => Some(self.pc_page(page, window, cx)),
             Page::Requests if page > 0.02 => Some(self.requests_page(page, window, cx)),
+            Page::Films | Page::Series if page > 0.02 => Some(self.browse_page(page, window, cx)),
             Page::Person if page > 0.02 => Some(self.person_page(page, window, cx)),
             _ => None,
         };
         let low = self.title_low(cx);
-        let nothing = (self.library.titles.is_empty() && self.state.view == View::Home).then(|| {
-            let text = match self.whole {
-                true => tr("Ta bibliothèque est vide", "Your library is empty"),
-                false if self.offline => "",
-                false => tr("Lecture de ta bibliothèque…", "Reading your library…"),
-            };
-            div().absolute().left(px(LEFT)).top(px(98.)).body(16.).text_color(t.muted).child(text)
-        });
+        let below = self.low_page(window, cx);
+        let nothing = (self.library.titles.is_empty() && self.state.view == View::Home && self.shown != Page::ThisPc)
+            .then(|| {
+                let text = match self.whole {
+                    true => tr("Ta bibliothèque est vide", "Your library is empty"),
+                    false if self.offline => "",
+                    false => tr("Lecture de ta bibliothèque…", "Reading your library…"),
+                };
+                div().absolute().left(px(LEFT)).top(px(98.)).body(16.).text_color(t.muted).child(text)
+            });
         let head = m.wall_head.alpha();
-        let head = (head > 0.02).then(|| self.wall_head(head, cx));
+        let head = (head > 0.02).then(|| self.browse_head(head, cx));
         let hovered = window.use_keyed_state("grip-hover", cx, |_, _| false);
         let wide = use_spring("grip-width", if *hovered.read(cx) { 60. } else { 40. }, Tune::PANEL, window, cx);
         let grip = m.grip.alpha();
         div()
             .absolute()
             .left_0()
-            .top(px(m.drawer.get()))
+            .top(px(m.drawer_top()))
             .w_full()
             // Deep enough to never show its lower edge when the spring overshoots.
             .h(px(m.frame.h + 60.))
@@ -171,7 +249,17 @@ impl Screen {
             .children(content)
             .children(nothing)
             .children(head)
-            .children(low)
+            .child(
+                // Under the handle, not behind it.
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(layout::GRIP))
+                    .bottom_0()
+                    .overflow_hidden()
+                    .child(div().absolute().inset_0().top(px(-layout::GRIP)).children(low).children(below)),
+            )
             .when(grip > 0.02, |d| {
                 d.child(
                     div()
@@ -190,7 +278,9 @@ impl Screen {
                             })
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if this.state.view != View::Home {
+                            if this.state.view == View::Title {
+                                this.unfold(!this.state.open, cx);
+                            } else if this.state.view != View::Home {
                             } else if this.state.open {
                                 this.close(window, cx);
                             } else {
@@ -209,48 +299,6 @@ impl Screen {
                         ),
                 )
             })
-    }
-
-    fn wall_head(&self, opacity: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let t = theme(cx);
-        let name = match self.shown {
-            _ if self.state.list.is_empty() && !self.state.query.is_empty() => {
-                format!("{} « {} »", tr("Aucun résultat pour", "Nothing for"), self.state.query)
-            }
-            Page::Series => tr("Séries", "Series").to_owned(),
-            _ => tr("Films", "Movies").to_owned(),
-        };
-        let screen = cx.entity().downgrade();
-        let sorts = [tr("Récents", "Recent"), tr("A à Z", "A to Z"), tr("Année", "Year")];
-        div()
-            .absolute()
-            .left(px(LEFT))
-            .right(px(RIGHT))
-            .top(px(26.))
-            .h(px(40.))
-            .opacity(opacity)
-            .flex()
-            .items_center()
-            .gap(px(20.))
-            .child(div().flex_1().min_w_0().page().truncate().text_color(t.fg).child(name))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(340.))
-                    .h(px(38.))
-                    .px(px(14.))
-                    .rounded(px(11.))
-                    .bg(t.raised)
-                    .border_1()
-                    .border_color(t.line)
-                    .body(14.)
-                    .text_color(t.fg)
-                    .child(self.filter.clone()),
-            )
-            .child(Segments::new("sort", sorts, self.state.sort as usize, move |i, _, cx| {
-                let sort = [Sort::Recent, Sort::Name, Sort::Year][i.min(2)];
-                _ = screen.update(cx, |this, cx| this.sort(sort, cx));
-            }))
     }
 
     pub(super) fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -344,7 +392,7 @@ impl Screen {
         if opacity < 0.02 {
             return None;
         }
-        let here = self.library.titles.iter().filter(|t| t.file.is_some()).count();
+        let here = self.library.titles.iter().filter(|t| t.here).count();
         let text = match here {
             0 => tr("Silo ne répond pas.", "Silo does not answer.").to_owned(),
             1 => tr("Silo ne répond pas. Un titre est sur ce PC.", "Silo does not answer. One title is on this PC.")

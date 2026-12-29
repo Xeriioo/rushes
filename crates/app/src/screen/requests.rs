@@ -151,11 +151,8 @@ pub(super) fn refusal(error: &silo::Error) -> &'static str {
     }
 }
 
-/// Where the posters of titles that the library does not have come from. The server only gives their names.
 fn poster(path: Option<&str>) -> Option<Art> {
-    let path = path.filter(|p| !p.is_empty())?;
-    let host = std::env::var("RUSHES_TMDB").unwrap_or_else(|_| "https://image.tmdb.org".into());
-    Some(Art::Silo(Remote(format!("{host}/t/p/w342{path}"))))
+    silo::requests::poster(path?).map(|address| Art::Silo(Remote(address)))
 }
 
 impl Screen {
@@ -368,7 +365,7 @@ impl Screen {
         let list = page.list();
         let columns = layout::ask_columns(f);
         let wide = columns as f32 * ASK_PITCH.0 - (ASK_PITCH.0 - ASK_W);
-        let sy = self.motion.sy.get();
+        let sy = self.motion.scroll();
         let chosen = page.at();
         let mut posters = Vec::new();
         for k in layout::asks_visible(list.len(), sy, f) {
@@ -415,7 +412,7 @@ impl Screen {
         let column = div()
             .absolute()
             .left(px(10.))
-            .top(px(ASK_TOP - ASK_HEAD - self.motion.aside.get()))
+            .top(px(ASK_TOP - ASK_HEAD - self.motion.aside_scroll()))
             .w(px(ASIDE_W))
             .flex()
             .flex_col()

@@ -135,6 +135,17 @@ pub enum SeekTo {
     Near(f64),
 }
 
+/// Which subtitle files next to a local film come with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Beside {
+    #[default]
+    Nothing,
+    /// Those that have its name, with or without a language: `Alien.fr.srt`, and not `Alien 2.srt`.
+    Named,
+    /// All those whose name holds its own, in a folder where nothing else is.
+    Folder,
+}
+
 /// Request to load a URL.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LoadRequest {
@@ -152,6 +163,7 @@ pub struct LoadRequest {
     pub silent: bool,
     /// No subtitles until some are selected, whatever the file says.
     pub without_subtitles: bool,
+    pub beside: Beside,
 }
 
 impl LoadRequest {

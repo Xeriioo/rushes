@@ -13,7 +13,8 @@ use crate::model::{Art, Kind, Library, Next, Remote, Title};
 use crate::text::fold;
 
 /// Each step brings the schema from its index to the next version. Never edit one that was released.
-const STEPS: [&str; 1] = [include_str!("schema.sql")];
+const STEPS: [&str; 4] =
+    [include_str!("schema.sql"), include_str!("kept.sql"), include_str!("facts.sql"), include_str!("local.sql")];
 pub(crate) const SILO: &str = "silo";
 /// Past this share a title is finished: only the credits are left.
 const FINISHED: f64 = 0.95;
@@ -79,7 +80,7 @@ impl Db {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
         let mut sql = self.sql();
         let tx = sql.transaction()?;
         let done = work(&tx)?;
@@ -108,12 +109,13 @@ impl Db {
         self.write(|tx| {
             let mut put = tx.prepare_cached(
                 "INSERT INTO copy (source, id, key, kind, title, year, minutes, overview, added, poster, backdrop, logo,
-                                   wanted, liked, seen, round)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                                   wanted, liked, seen, round, genres, rating, age)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT DO UPDATE SET key = excluded.key, title = excluded.title, year = excluded.year,
                    minutes = excluded.minutes, added = excluded.added, poster = excluded.poster,
                    backdrop = excluded.backdrop, logo = excluded.logo, seen = excluded.seen,
                    wanted = excluded.wanted, liked = excluded.liked, round = max(round, excluded.round),
+                   genres = excluded.genres, rating = excluded.rating, age = excluded.age,
                    overview = CASE excluded.overview WHEN '' THEN overview ELSE excluded.overview END",
             )?;
             for card in cards {
@@ -136,6 +138,9 @@ impl Db {
                     marks.is_favorite,
                     marks.played,
                     round,
+                    card.genres.join("\n"),
+                    card.rating_imdb.or(card.rating_tmdb).unwrap_or(0.),
+                    card.content_rating.as_deref().unwrap_or(""),
                 ])?;
             }
             Ok(())
@@ -181,8 +186,8 @@ impl Db {
         };
         self.write(|tx| {
             tx.execute(
-                "UPDATE copy SET made_by = ?3, detail = ?4 WHERE source = ?1 AND id = ?2",
-                params![SILO, id, made_by, body.to_string()],
+                "UPDATE copy SET made_by = ?3, detail = ?4, rated = ?5 WHERE source = ?1 AND id = ?2",
+                params![SILO, id, made_by, body.to_string(), detail.user_rating.unwrap_or(0)],
             )?;
             tx.execute("DELETE FROM credit WHERE source = ?1 AND title = ?2", [SILO, id])?;
             let mut person = tx.prepare_cached("INSERT OR REPLACE INTO person VALUES (?1, ?2, ?3)")?;
@@ -232,7 +237,7 @@ impl Db {
                     e.air_date,
                 ])?;
             }
-            Ok(())
+            crate::local::settle(tx)
         })
     }
 
@@ -295,14 +300,24 @@ impl Db {
             Mark::Seen => "seen",
         };
         self.write(|tx| {
-            tx.execute(&format!("UPDATE copy SET {column} = ?3 WHERE source = ?1 AND id = ?2"), params![SILO, id, on])?;
+            // The other copies follow: a film is shown with the marks of all of them.
+            let set = format!("UPDATE copy SET {column} = (id = ?1 AND ?2) WHERE {SAME}");
+            tx.execute(&set, params![id, on])?;
             if mark == Mark::Seen {
                 // Seen or not, it is no longer in progress.
-                tx.execute("DELETE FROM progress WHERE id = ?1", [id])?;
-                tx.execute("DELETE FROM resume WHERE title = ?1", [id])?;
+                let copies = format!("(SELECT id FROM copy WHERE {SAME})");
+                tx.execute(&format!("DELETE FROM progress WHERE id = ?1 OR id IN {copies}"), [id])?;
+                tx.execute(&format!("DELETE FROM resume WHERE title = ?1 OR title IN {copies}"), [id])?;
             }
             Ok(())
         })
+    }
+
+    /// What the user thinks of a title, from 1 to 10. 0 takes it back.
+    pub fn rate(&self, id: &str, rated: u8) -> Result<()> {
+        let set = format!("UPDATE copy SET rated = CASE id WHEN ?1 THEN ?2 ELSE 0 END WHERE {SAME}");
+        self.sql().execute(&set, params![id, rated])?;
+        Ok(())
     }
 
     /// Replaces the whole list of a mark. For `Wanted` and `Liked`, which the server can list.
@@ -394,7 +409,7 @@ impl Db {
             if known == 0 {
                 // Watched last: first of the row.
                 tx.execute(
-                    "INSERT INTO resume SELECT coalesce(min(place), 1) - 1, ?1, ?2, ?3, ?4, ?5, ?6 FROM resume",
+                    "INSERT INTO resume SELECT coalesce(min(place), 0) - 1, ?1, ?2, ?3, ?4, ?5, ?6 FROM resume",
                     params![title, episode, season, number, position, duration],
                 )?;
             }
@@ -451,7 +466,8 @@ impl Db {
     /// What to go on with, in the order of the server.
     pub fn put_resume(&self, cards: &[CatalogItem]) -> Result<()> {
         self.write(|tx| {
-            tx.execute("DELETE FROM resume", [])?;
+            // The server knows nothing of what only this PC has.
+            tx.execute("DELETE FROM resume WHERE title NOT IN (SELECT id FROM copy WHERE source = 'pc')", [])?;
             let mut put = tx.prepare_cached("INSERT INTO resume VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
             for (place, card) in cards.iter().enumerate() {
                 let title = card.series_id.as_ref().unwrap_or(&card.content_id);
@@ -474,6 +490,7 @@ impl Db {
 
     /// Everything the walls and the home page show.
     pub fn read(&self) -> Result<Library> {
+        let kept = self.kept()?;
         let sql = self.sql();
         let left = lefts(&sql)?;
         let mut titles: Vec<Title> = Vec::new();
@@ -482,7 +499,7 @@ impl Db {
         // The copy of the server first: it is the one with artwork.
         let mut all = sql.prepare(
             "SELECT key, source, id, kind, title, made_by, year, minutes, overview, poster, backdrop, logo, path, wanted,
-                    liked, seen
+                    liked, seen, genres, rating, age, rated, added
              FROM copy ORDER BY added DESC, source DESC, id",
         )?;
         let mut rows = all.query([])?;
@@ -514,6 +531,37 @@ impl Db {
                 library.resume.push(place);
             }
         }
+        let mut local = sql.prepare("SELECT path, title FROM local")?;
+        for row in local.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
+            let (path, title) = row?;
+            library.paths.insert(path.into(), title);
+        }
+        // An episode plays as the one of the server when there is one: the place where it is left is the same.
+        let mut local = sql.prepare(
+            "SELECT e.series, e.path, coalesce(s.id, e.id) FROM episode e
+             LEFT JOIN copy c ON c.source = 'silo' AND c.key = e.series
+             LEFT JOIN episode s ON s.source = 'silo' AND s.series = c.id AND s.season = e.season AND s.number = e.number
+             WHERE e.source = 'pc' AND e.path IS NOT NULL",
+        )?;
+        let mut rows = local.query([])?;
+        while let Some(row) = rows.next()? {
+            library.files.insert(row.get(2)?, row.get::<_, String>(1)?.into());
+            if let Some(place) = library.find(&row.get::<_, String>(0)?) {
+                library.titles[place].here = true;
+            }
+        }
+        for copy in &kept {
+            let Some(path) = copy.path.as_ref().filter(|path| path.exists()) else { continue };
+            library.files.insert(copy.id.clone(), path.clone());
+            if let Some(&place) = by_copy.get(&copy.title) {
+                let title = &mut library.titles[place];
+                title.here = true;
+                if !title.is_series() {
+                    title.file.get_or_insert_with(|| path.clone());
+                }
+            }
+        }
+        library.kept = kept;
         Ok(library)
     }
 }
@@ -557,7 +605,11 @@ fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
     let on_silo = row.get::<_, String>(1)? == SILO;
     Ok(Title {
         id: key,
-        kind: if row.get::<_, u8>(3)? == 1 { Kind::Series } else { Kind::Film },
+        kind: match row.get::<_, u8>(3)? {
+            1 => Kind::Series,
+            2 => Kind::Video,
+            _ => Kind::Film,
+        },
         folded: Title::fold(&name, &by),
         title: name,
         by,
@@ -570,11 +622,17 @@ fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
         logo: art(row, 11)?,
         scenes: Vec::new(),
         file: row.get::<_, Option<String>>(12)?.map(Into::into),
+        here: row.get::<_, Option<String>>(12)?.is_some(),
         silo: if on_silo { Some(row.get(2)?) } else { None },
         next: None,
         wanted: row.get(13)?,
         liked: row.get(14)?,
         seen: row.get(15)?,
+        genres: crate::text::genres(row.get::<_, String>(16)?.lines()),
+        rating: row.get(17)?,
+        age: row.get(18)?,
+        rated: row.get(19)?,
+        added: row.get(20)?,
     })
 }
 
@@ -582,6 +640,7 @@ fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
 fn merge(title: &mut Title, row: &Row) -> rusqlite::Result<()> {
     let other = self::title(String::new(), row)?;
     title.file = title.file.take().or(other.file);
+    title.here |= other.here;
     title.silo = title.silo.take().or(other.silo);
     title.poster = title.poster.take().or(other.poster);
     title.backdrop = title.backdrop.take().or(other.backdrop);
@@ -589,6 +648,13 @@ fn merge(title: &mut Title, row: &Row) -> rusqlite::Result<()> {
     title.wanted |= other.wanted;
     title.liked |= other.liked;
     title.seen |= other.seen;
+    title.rated = title.rated.max(other.rated);
+    if title.genres.is_empty() {
+        title.genres = other.genres;
+    }
+    if title.rating == 0. {
+        title.rating = other.rating;
+    }
     if title.overview.is_empty() {
         title.overview = other.overview;
     }
@@ -600,6 +666,9 @@ fn merge(title: &mut Title, row: &Row) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+
+/// The copies of the title whose identifier is `?1`.
+const SAME: &str = "key IN (SELECT key FROM copy WHERE id = ?1)";
 
 fn kind(name: &str) -> Option<Kind> {
     match name {

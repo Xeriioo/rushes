@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use player::{Backend, EndReason, LoadRequest, Player, PlayerConfig, PlayerEvent, SeekTo, TrackKind};
+use player::{Backend, Beside, EndReason, LoadRequest, Player, PlayerConfig, PlayerEvent, SeekTo, TrackKind};
 
 /// Generate a 3 s 320x240 clip with audio, once per test run directory.
 fn clip(dir: &Path) -> Option<PathBuf> {
@@ -143,6 +143,26 @@ fn external_subtitle_is_added_and_selected() {
         player.tracks().expect("tracks").into_iter().find(|t| t.kind == TrackKind::Subtitle).expect("subtitle track");
     assert!(sub.external && sub.selected);
     player.set_volume(30.0).expect("volume");
+}
+
+#[test]
+fn the_subtitles_next_to_a_film_come_with_it() {
+    let dir = temp_dir("beside");
+    let Some(file) = clip(&dir) else {
+        return;
+    };
+    for name in ["clip.fr.srt", "clip 2.srt", "clip.1.fre.forced.srt", "other.srt"] {
+        std::fs::write(dir.join(name), "1\n00:00:00,000 --> 00:00:02,000\nhello\n").expect("write srt");
+    }
+    let (player, rx) = Player::new(PlayerConfig::default(), Backend::Headless).expect("player");
+    for (beside, count) in [(Beside::Nothing, 0), (Beside::Named, 1), (Beside::Folder, 3)] {
+        let req = LoadRequest { paused: true, beside, ..LoadRequest::new(file.to_string_lossy()) };
+        player.load(&req).expect("load");
+        collect(&rx, |e| matches!(e, PlayerEvent::Restarted));
+        let tracks = player.tracks().expect("tracks");
+        let found: Vec<_> = tracks.iter().filter(|t| t.kind == TrackKind::Subtitle && t.external).collect();
+        assert_eq!(found.len(), count, "{beside:?}: {found:?}");
+    }
 }
 
 /// Subtitle paths and file names hold commas, spaces, `%`, `;`, `:` and `=`: every one must

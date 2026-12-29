@@ -4,6 +4,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::client::Client;
+use crate::downloads::Device;
 use crate::error::Result;
 use crate::types::{EffectiveSettingValue, List};
 
@@ -15,10 +16,12 @@ pub const SUBTITLE_MODE: &str = "playback.subtitle_mode";
 pub const SUBTITLE_LANGUAGE: &str = "playback.subtitle_language";
 
 impl Client {
-    /// What applies to the profile, by key.
-    pub async fn settings(&self, keys: &[&str]) -> Result<Vec<EffectiveSettingValue>> {
+    /// What applies to the profile on this device, by key. The server refuses to answer without the device.
+    pub async fn settings(&self, device: &Device, keys: &[&str]) -> Result<Vec<EffectiveSettingValue>> {
         let query: Vec<_> = keys.iter().map(|key| ("keys", *key)).collect();
-        Ok(self.get::<List<EffectiveSettingValue>>("/settings/values/effective", &query).await?.items)
+        let found: List<EffectiveSettingValue> =
+            self.device_get("/settings/values/effective", &query, device).await?.json().await?;
+        Ok(found.items)
     }
 
     pub async fn set_setting(&self, key: &str, value: Value) -> Result<()> {
@@ -47,7 +50,8 @@ mod tests {
         let (_mock, client) = ready().await;
         client.set_setting(AUDIO_LANGUAGE, "fr".into()).await.unwrap();
         client.set_setting(SUBTITLE_MODE, "off".into()).await.unwrap();
-        let found = client.settings(&[AUDIO_LANGUAGE, SUBTITLE_MODE]).await.unwrap();
+        let device = Device { id: "test-habits".into(), name: "Test".into() };
+        let found = client.settings(&device, &[AUDIO_LANGUAGE, SUBTITLE_MODE]).await.unwrap();
         let of = |key: &str| found.iter().find(|s| s.key == key).unwrap().value.clone();
         assert_eq!((of(AUDIO_LANGUAGE), of(SUBTITLE_MODE)), ("fr".into(), "off".into()));
     }

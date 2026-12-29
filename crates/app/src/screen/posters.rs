@@ -1,24 +1,24 @@
 //! Posters: in the row, in a page of the drawer or travelling between them.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, IntoElement, Window, div, px};
-use ui::art;
-use ui::line;
-use ui::theme::{Type, over, theme};
+use gpui::{AnyElement, Context, IntoElement, Rgba, Window, div, px};
+use ui::theme::{Type, theme};
+use ui::{Caption, Tile, art};
 
 use super::Screen;
+use crate::data;
 use crate::layout::{self, POSTER_H};
 use crate::motion::Poster;
 use crate::state::{Page, View};
 
 /// Posters are decoded once, at their largest size: the one of the title page.
-const DECODED: (f32, f32) = (200., 300.);
+pub(super) const DECODED: (f32, f32) = (200., 300.);
 
 impl Screen {
     pub(super) fn posters(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let f = self.motion.frame;
         // What goes under the edge of the open drawer is hidden by it.
-        let top = (self.motion.drawer.get() + self.motion.clip.get()).max(0.);
+        let top = self.motion.on_pixels(self.motion.drawer.get() + self.motion.clip.get()).max(0.);
         let mut shown: Vec<(usize, &Poster)> =
             self.motion.posters.iter().map(|(&title, poster)| (title, poster)).collect();
         // The ones that stand out are above, and the order never depends on the map.
@@ -51,50 +51,44 @@ impl Screen {
         let image = film.poster.as_ref().and_then(|a| art::get(a, DECODED.0, DECODED.1, window, cx));
         let missing = image.is_none() && poster.caption.alpha() < 0.5;
         let caption = poster.caption.alpha();
-        let wide =
-            if matches!(self.shown, Page::Person | Page::Collections) { layout::SHELF_W } else { layout::POSTER_W };
-        let bar = (film.progress > 0.).then(|| {
-            let (inset, height) = (8. * s, 4. * s);
-            div()
-                .absolute()
-                .left(px(inset))
-                .bottom(px(inset))
-                .w(px(b.w - 2. * inset))
-                .h(px(height))
-                .rounded(px(height / 2.))
-                .bg(over::track())
-                .child(div().h_full().w(gpui::relative(film.progress)).rounded(px(height / 2.)).bg(over::text()))
-        });
-        let element = div()
-            .absolute()
-            .left(px(b.x))
-            .top(px(b.y - top))
-            .w(px(b.w))
-            .h(px(b.h))
-            .opacity(opacity)
-            .child(
-                div()
-                    .size_full()
-                    // What cannot be played now steps back.
-                    .when(self.offline && film.file.is_none(), |d| d.opacity(0.28))
-                    .child(art::cover(image, b.r, &t)),
-            )
-            // Without artwork the title says what it is.
-            .when(missing, |d| {
-                d.child(div().absolute().inset_0().p(px(12.)).medium(14.).text_color(t.muted).child(film.title.clone()))
-            })
-            .children(bar)
-            .when(caption > 0.02, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(POSTER_H * s + 9.))
-                        .opacity(caption)
-                        // A hair more than the poster: a title that just fits is not cut.
-                        .child(line::medium(film.title.clone().into(), 13., wide + 6., t.fg.into())),
-                )
+        let walled = self.shown.is_wall();
+        let wide = match self.shown {
+            Page::Person | Page::Collections => layout::SHELF_W,
+            _ if walled => self.motion.wall.width(),
+            _ => layout::POSTER_W,
+        };
+        let away = self.offline && !film.here;
+        let mut tile = Tile::new([b.x, b.y, b.w, b.h], b.r, image);
+        tile.progress = film.progress;
+        tile.bar = (8. * s, 4. * s);
+        tile.moving = poster.moving();
+        // What cannot be played now steps back.
+        tile.opacity = opacity * if away { 0.28 } else { 1. };
+        if caption > 0.02 {
+            tile.captions.push(Caption {
+                text: film.title.clone().into(),
+                size: 13.,
+                // A hair more than the poster: a title that just fits is not cut.
+                width: wide + 6.,
+                at: (0., POSTER_H * s + 9.),
+                color: Rgba { a: t.fg.a * caption, ..t.fg }.into(),
             });
+            if walled {
+                tile.captions.push(Caption {
+                    text: data::under(film).into(),
+                    size: 12.5,
+                    width: wide,
+                    at: (0., POSTER_H * s + 28.),
+                    color: Rgba { a: t.muted.a * caption, ..t.muted }.into(),
+                });
+            }
+        }
+        // Without artwork the title says what it is.
+        let name = missing.then(|| {
+            let at = div().absolute().left(px(b.x)).top(px(b.y - top)).w(px(b.w)).h(px(b.h)).p(px(12.));
+            at.opacity(opacity).medium(14.).text_color(t.muted).child(film.title.clone())
+        });
+        let element = div().absolute().inset_0().child(tile.draw(&t)).children(name);
         Some(element.into_any_element())
     }
 }

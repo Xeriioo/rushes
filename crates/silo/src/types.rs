@@ -111,6 +111,11 @@ pub struct CatalogItem {
     pub duration_seconds: Option<f64>,
     pub progress_updated_at: Option<String>,
     pub user_state: Option<UserState>,
+    pub genres: Vec<String>,
+    /// Out of 10.
+    pub rating_imdb: Option<f32>,
+    pub rating_tmdb: Option<f32>,
+    pub content_rating: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,12 +209,48 @@ pub struct SubtitleTrack {
     pub hearing_impaired: bool,
 }
 
+/// What a site says of a title.
+#[derive(Clone, Debug, Deserialize)]
+pub struct CatalogRating {
+    /// `imdb`, `tmdb`, `rt_critic`.
+    pub source: String,
+    pub name: String,
+    /// On the scale of the site.
+    pub display: String,
+}
+
+/// A trailer, on another site.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ItemVideoInfo {
+    pub kind: String,
+    pub site: String,
+    pub site_key: String,
+    pub language: Option<String>,
+    pub is_official: bool,
+}
+
+/// What the profile thinks of a title, from 1 to 10.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct RatingSet {
+    pub rating: u8,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ItemDetail {
     #[serde(flatten)]
     pub card: CatalogItem,
+    /// Those the administrator shows, in their order.
     #[serde(default)]
-    pub genres: Vec<String>,
+    pub ratings: Vec<CatalogRating>,
+    /// Of the profile, from 1 to 10.
+    pub user_rating: Option<u8>,
+    pub tagline: Option<String>,
+    #[serde(default)]
+    pub studios: Vec<String>,
+    #[serde(default)]
+    pub networks: Vec<String>,
+    #[serde(default)]
+    pub videos: Vec<ItemVideoInfo>,
     #[serde(default)]
     pub cast: Vec<CastCredit>,
     #[serde(default)]
@@ -220,7 +261,6 @@ pub struct ItemDetail {
     pub countries: Vec<String>,
     pub original_language: Option<String>,
     pub original_title: Option<String>,
-    pub content_rating: Option<String>,
     pub release_date: Option<String>,
     pub first_air_date: Option<String>,
     #[serde(default)]
@@ -488,6 +528,22 @@ pub struct PlaybackPlan {
     pub effective_recipe: EffectiveRecipeV3,
     pub subtitle: SubtitleDecisionV3,
     pub source: PlaybackSource,
+    /// What the server can make of this file, best first.
+    #[serde(default)]
+    pub available_qualities: Vec<AvailableQualityV3>,
+    /// The label of the one that plays. Absent for the source, and from older servers.
+    pub active_quality: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct AvailableQualityV3 {
+    /// Sent back to choose it.
+    pub label: String,
+    pub display_name: Option<String>,
+    pub height: Option<u32>,
+    pub bitrate_kbps: Option<u32>,
+    /// The file itself, and not a conversion.
+    pub preserves_source: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -525,6 +581,7 @@ pub struct TrackIdentityV3 {
 pub struct EffectiveRecipeV3 {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
+    pub width: Option<u32>,
     pub height: Option<u32>,
     pub bitrate_kbps: Option<u32>,
 }
@@ -616,6 +673,19 @@ pub struct WatchSubtitleSignature {
 pub struct WatchFileVersion {
     pub file_id: String,
     pub resolution: String,
+    #[serde(default)]
+    pub codec_video: String,
+    #[serde(default)]
+    pub hdr: bool,
+    /// Bits per second.
+    #[serde(default)]
+    pub bitrate: u64,
+    /// `Director's Cut`, as the file says it.
+    pub edition_raw: Option<String>,
+    /// A film in several files: this one is that part, from 1.
+    pub presentation_part_index: Option<i64>,
+    #[serde(default)]
+    pub chapters: Vec<WatchChapter>,
     pub duration_seconds: f64,
     #[serde(default)]
     pub audio_tracks: Vec<WatchAudioTrack>,
@@ -636,6 +706,12 @@ pub struct WatchAudioTrack {
     pub embedded_title: Option<String>,
     pub codec: Option<String>,
     pub channels: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct WatchChapter {
+    pub title: String,
+    pub start_seconds: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -708,4 +784,50 @@ pub struct ProgressSyncItem {
     pub position_ms: i64,
     pub duration_ms: i64,
     pub updated_at: String,
+}
+
+// ---- copies kept on this PC ---------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadCapability {
+    pub enabled: bool,
+    pub allowed: bool,
+    pub file_delivery: bool,
+    pub quality_presets: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadCreated {
+    pub items: Vec<DownloadEntry>,
+}
+
+/// What the server knows of one copy on one device.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DownloadEntry {
+    pub id: String,
+    /// The film, or the series.
+    pub content_id: String,
+    pub episode_id: Option<String>,
+    pub file_size: u64,
+    /// preparing, ready, downloading, completed, failed, cancelled or revoked.
+    pub status: String,
+    /// Changes when the file is replaced by another.
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DownloadManifest {
+    pub container: String,
+    pub file_size: u64,
+    #[serde(default)]
+    pub subtitles: Vec<OfflineSubtitle>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct OfflineSubtitle {
+    pub language: String,
+    pub format: String,
+    pub forced: bool,
+    pub hearing_impaired: bool,
+    pub fetch_url: String,
 }

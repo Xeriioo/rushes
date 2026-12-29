@@ -17,6 +17,8 @@ pub enum Kind {
     Bool,
     /// One of these words.
     Word(&'static [&'static str]),
+    /// Letters, digits and spaces: the name of a font.
+    Name,
     /// `#RRGGBB` or `#AARRGGBB`.
     Color,
     /// `-1` (stream aspect), `W:H` or a ratio between 0.2 and 5.
@@ -40,10 +42,12 @@ pub const ALLOWED: &[(&str, Kind)] = &[
     ("sub-delay", num(-60.0, 60.0)),
     ("audio-delay", num(-60.0, 60.0)),
     ("sub-scale", num(0.3, 3.0)),
-    ("sub-pos", int(0.0, 150.0)),
-    ("sub-font-size", int(8.0, 120.0)),
-    ("sub-border-size", num(0.0, 10.0)),
-    ("sub-shadow-offset", num(0.0, 10.0)),
+    ("sub-pos", num(0.0, 150.0)),
+    ("sub-font", Kind::Name),
+    ("sub-font-size", num(8.0, 400.0)),
+    ("sub-border-size", num(0.0, 30.0)),
+    ("sub-shadow-offset", num(0.0, 60.0)),
+    ("sub-margin-y", int(0.0, 600.0)),
     ("sub-color", Kind::Color),
     ("sub-border-color", Kind::Color),
     ("sub-back-color", Kind::Color),
@@ -59,8 +63,14 @@ pub const ALLOWED: &[(&str, Kind)] = &[
     ("panscan", num(0.0, 1.0)),
     ("video-pan-x", num(-1.0, 1.0)),
     ("video-pan-y", num(-1.0, 1.0)),
-    ("deinterlace", Kind::Bool),
+    ("deinterlace", Kind::Word(&["no", "yes", "auto"])),
+    ("keepaspect", Kind::Bool),
+    ("brightness", int(-100.0, 100.0)),
+    ("contrast", int(-100.0, 100.0)),
+    ("saturation", int(-100.0, 100.0)),
+    ("tone-mapping", Kind::Word(&["auto", "clip", "mobius", "reinhard", "hable", "bt.2390", "bt.2446a", "spline"])),
     ("speed", num(0.25, 8.0)),
+    ("volume", num(0.0, 100.0)),
     ("volume-max", int(100.0, 200.0)),
     ("audio-normalize-downmix", Kind::Bool),
     ("audio-channels", Kind::Word(&["auto-safe", "stereo", "5.1"])),
@@ -98,6 +108,11 @@ pub fn sanitize(name: &str, value: &str) -> Result<String> {
             _ => Err(bad("expected yes or no")),
         },
         Kind::Word(words) => words.contains(&value).then(|| value.to_owned()).ok_or_else(|| bad("unknown value")),
+        Kind::Name => {
+            let plain = |c: char| c.is_ascii_alphanumeric() || c == ' ';
+            let named = !value.is_empty() && value.len() < 64 && value.chars().all(plain);
+            named.then(|| value.to_owned()).ok_or_else(|| bad("expected a name"))
+        }
         Kind::Color => {
             let hex = value.strip_prefix('#').ok_or_else(|| bad("expected #RRGGBB"))?;
             if (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -156,9 +171,11 @@ pub fn parse_conf_line(line: &str) -> Result<Option<(String, String)>> {
 pub fn audio_filter(normalize: bool, centre_boost_percent: u8) -> String {
     let mut chain: Vec<String> = Vec::new();
     if centre_boost_percent > 0 {
-        // Down-mix 5.1 to stereo with the dialogue (front centre) raised by up to 6 dB.
-        let c = 0.707 + f64::from(centre_boost_percent.min(100)) / 100.0 * 0.5;
-        chain.push(format!("lavfi=[pan=stereo|FL=FL+{c:.3}*FC+0.5*BL+0.5*SL|FR=FR+{c:.3}*FC+0.5*BR+0.5*SR]"));
+        // Down-mix 5.1 to stereo with the dialogue (front centre) raised by up to 6 dB, then the band that makes
+        // words clear: that is all there is to raise when the film is in stereo.
+        let boost = f64::from(centre_boost_percent.min(100)) / 100.0;
+        let c = 0.707 + boost * 0.5;
+        chain.push(format!("lavfi=[pan=stereo|FL=FL+{c:.3}*FC+0.5*BL+0.5*SL|FR=FR+{c:.3}*FC+0.5*BR+0.5*SR,equalizer=f=2200:t=q:w=0.8:g={:.1},alimiter=level=0]", boost * 8.));
     }
     if normalize {
         // It works at 192 kHz, which many outputs refuse.
@@ -177,7 +194,8 @@ mod tests {
         assert_eq!(sanitize("sub-delay", "999").unwrap(), "60");
         assert_eq!(sanitize("sub-delay", "-0.30000000000000004").unwrap(), "-0.3");
         assert_eq!(sanitize("sub-scale", "0.1").unwrap(), "0.3");
-        assert_eq!(sanitize("sub-pos", "149.6").unwrap(), "150");
+        assert_eq!(sanitize("sub-pos", "93.25").unwrap(), "93.25");
+        assert_eq!(sanitize("sub-margin-y", "34.6").unwrap(), "35");
         assert_eq!(sanitize("volume-max", "250").unwrap(), "200");
         assert_eq!(sanitize("speed", "0.05").unwrap(), "0.25");
         assert_eq!(sanitize("speed", "8.5").unwrap(), "8");
@@ -201,6 +219,9 @@ mod tests {
         assert_eq!(sanitize("sub-color", "#ffee00").unwrap(), "#FFEE00");
         assert_eq!(sanitize("sub-back-color", "#80000000").unwrap(), "#80000000");
         assert!(sanitize("sub-color", "red").is_err());
+        assert_eq!(sanitize("sub-font", "Noto Serif Medium").unwrap(), "Noto Serif Medium");
+        assert!(sanitize("sub-font", "a:b,c").is_err());
+        assert!(sanitize("tone-mapping", "magic").is_err());
         assert!(sanitize("sub-color", "#12345").is_err());
         assert_eq!(sanitize("video-aspect-override", "-1").unwrap(), "-1");
         assert_eq!(sanitize("video-aspect-override", "2.35:1").unwrap(), "2.35:1");

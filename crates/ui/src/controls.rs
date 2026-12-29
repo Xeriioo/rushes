@@ -11,6 +11,7 @@ use gpui::{
 use crate::anim::use_spring;
 use crate::spring::Tune;
 use crate::theme::{Theme, Type, mix, over, theme};
+use crate::tooltip::Tip;
 
 pub type OnClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -33,6 +34,8 @@ pub enum Look {
     Clear,
     /// A panel with a border, over the picture.
     Panel,
+    /// In a page, next to a heading: nothing but its text until the pointer comes.
+    Bare,
 }
 
 #[derive(IntoElement)]
@@ -46,6 +49,7 @@ pub struct Button {
     wide: bool,
     on: bool,
     disabled: bool,
+    tip: Option<Tip>,
     on_click: Option<OnClick>,
 }
 
@@ -61,6 +65,7 @@ impl Button {
             wide: false,
             on: false,
             disabled: false,
+            tip: None,
             on_click: None,
         }
     }
@@ -78,6 +83,12 @@ impl Button {
     /// What a screen reader says for a button without a label.
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Says its name next to it when the pointer rests, and to a screen reader.
+    pub fn tip(mut self, tip: Tip) -> Self {
+        self.tip = Some(tip);
         self
     }
 
@@ -119,20 +130,21 @@ impl Button {
             Look::Clear if self.on => (over::hover(), over::hover(), over::text()),
             Look::Clear => (clear, over::hover(), over::text()),
             Look::Panel => (t.panel, mix(t.panel, t.fg, 0.09), t.fg),
+            Look::Bare => (Rgba { a: 0., ..t.tile }, t.tile, t.muted),
         }
     }
 }
 
 impl RenderOnce for Button {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = theme(cx);
         let (bg, hover, fg) = self.colors(&t);
         let height = if self.small { 34. } else { 44. };
-        let name = self.name.clone().or(self.label.clone()).unwrap_or_default();
+        let name = self.name.clone().or(self.label.clone()).or(self.tip.as_ref().map(Tip::name)).unwrap_or_default();
         let labelled = self.label.is_some();
         let selector = self.id.to_string();
-        div()
-            .id(self.id)
+        let button = div()
+            .id(self.id.clone())
             .debug_selector(|| selector)
             .role(gpui::accesskit::Role::Button)
             .aria_label(name)
@@ -163,7 +175,11 @@ impl RenderOnce for Button {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when_some(self.on_click.filter(|_| !self.disabled), |d, f| {
                 d.on_click(move |event, window, cx| f(event, window, cx))
-            })
+            });
+        match self.tip {
+            Some(tip) => tip.on(&self.id, button, window, cx),
+            None => button,
+        }
     }
 }
 
@@ -198,8 +214,7 @@ impl Segments {
 }
 
 /// Width of a line of text.
-pub fn text_width(text: &SharedString, family: &'static str, weight: FontWeight, size: f32, window: &Window) -> f32 {
-    let font = gpui::Font { weight, ..gpui::font(family) };
+pub fn text_width(text: &SharedString, font: gpui::Font, size: f32, window: &Window) -> f32 {
     let run = gpui::TextRun {
         len: text.len(),
         font,
@@ -216,11 +231,9 @@ impl RenderOnce for Segments {
         const PAD: f32 = 13.;
         const SIZE: f32 = 14.;
         let t = if self.over { Theme::dark() } else { theme(cx) };
-        let widths: Vec<f32> = self
-            .items
-            .iter()
-            .map(|text| (text_width(text, crate::theme::SANS, FontWeight::MEDIUM, SIZE, window) + 2. * PAD).ceil())
-            .collect();
+        let font = gpui::Font { weight: FontWeight::MEDIUM, ..gpui::font(crate::theme::SANS) };
+        let widths: Vec<f32> =
+            self.items.iter().map(|text| (text_width(text, font.clone(), SIZE, window) + 2. * PAD).ceil()).collect();
         let selected = self.selected.min(self.items.len().saturating_sub(1));
         let x: f32 = widths[..selected].iter().sum();
         let id = |part: &str| SharedString::from(format!("{}-{part}", self.id));
@@ -238,7 +251,7 @@ impl RenderOnce for Segments {
             .border_1()
             .border_color(t.line)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().absolute().top(px(2.)).left(px(2. + x)).w(px(w)).h(px(30.)).rounded(px(9.)).bg(t.tile))
+            .child(div().absolute().top(px(3.)).left(px(3. + x)).w(px(w)).h(px(30.)).rounded(px(9.)).bg(t.tile))
             .children(self.items.into_iter().zip(widths).enumerate().map(|(i, (label, width))| {
                 let on_pick = on_pick.clone();
                 let color = if i == selected { t.fg } else { t.muted };
@@ -249,8 +262,6 @@ impl RenderOnce for Segments {
                     .aria_label(label.clone())
                     .tab_index(0)
                     .relative()
-                    .top(px(-1.))
-                    .left(px(-1.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -276,6 +287,7 @@ pub struct Toggle {
     id: SharedString,
     name: SharedString,
     on: bool,
+    over: bool,
     on_change: OnToggle,
 }
 
@@ -286,13 +298,19 @@ impl Toggle {
         on: bool,
         on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
     ) -> Self {
-        Self { id: id.into(), name: name.into(), on, on_change: Rc::new(on_change) }
+        Self { id: id.into(), name: name.into(), on, over: false, on_change: Rc::new(on_change) }
+    }
+
+    /// In the player: always dark.
+    pub fn over_film(mut self) -> Self {
+        self.over = true;
+        self
     }
 }
 
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let t = theme(cx);
+        let t = if self.over { Theme::dark() } else { theme(cx) };
         let at =
             use_spring(SharedString::from(format!("{}-at", self.id)), self.on as u8 as f32, Tune::PANEL, window, cx);
         let shade = at.clamp(0., 1.);
@@ -310,7 +328,16 @@ impl RenderOnce for Toggle {
             .rounded(px(14.))
             .bg(mix(t.tile, t.primary, shade))
             .cursor(CursorStyle::PointingHand)
-            .focus_visible(|s| s.border_2().border_color(t.muted))
+            // Not a border: it would push the thumb off its place.
+            .focus_visible(|s| {
+                s.shadow(vec![gpui::BoxShadow {
+                    color: t.muted.into(),
+                    offset: gpui::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    inset: false,
+                }])
+            })
             .child(div().absolute().top(px(3.)).left(px(3. + 18. * at)).size(px(22.)).rounded(px(11.)).bg(mix(
                 t.muted,
                 t.on_primary,
