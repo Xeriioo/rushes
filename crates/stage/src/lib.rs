@@ -54,6 +54,11 @@ impl Film {
         self.producer.set_size(width, height);
     }
 
+    /// The graphics card mpv renders on, which is the one it can decode with.
+    pub fn device(&self) -> Option<DrmDevice> {
+        Some(self.producer.device())
+    }
+
     /// The last frame, if there is one.
     pub fn picture(&self) -> Option<Picture> {
         let frame = self.producer.latest()?;

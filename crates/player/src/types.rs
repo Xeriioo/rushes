@@ -18,6 +18,8 @@ pub enum TrackKind {
 pub struct Track {
     /// mpv track id (per kind), usable with `select_audio` / `select_subtitle`.
     pub id: i64,
+    /// Number of the stream in the file, as FFmpeg counts them.
+    pub stream: Option<i64>,
     /// Track kind.
     pub kind: TrackKind,
     /// Title, if any.
@@ -119,6 +121,8 @@ pub enum SeekTo {
     Absolute(f64),
     /// Offset from the current position in seconds.
     Relative(f64),
+    /// Close to a position in seconds, where the picture comes at once: for a hand that drags.
+    Near(f64),
 }
 
 /// Request to load a URL.
@@ -132,6 +136,10 @@ pub struct LoadRequest {
     pub headers: Vec<(String, String)>,
     /// Start paused.
     pub paused: bool,
+    /// Audio track to start with, counted from 1. mpv chooses when there is none.
+    pub audio: Option<i64>,
+    /// No subtitles until some are selected, whatever the file says.
+    pub without_subtitles: bool,
 }
 
 impl LoadRequest {

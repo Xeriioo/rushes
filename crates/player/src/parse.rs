@@ -8,6 +8,8 @@ use crate::types::{Chapter, Track, TrackKind};
 #[derive(Deserialize)]
 struct RawTrack {
     id: i64,
+    #[serde(rename = "ff-index")]
+    stream: Option<i64>,
     #[serde(rename = "type")]
     kind: String,
     title: Option<String>,
@@ -48,6 +50,7 @@ pub fn parse_tracks(json: &str) -> Result<Vec<Track>> {
             };
             Some(Track {
                 id: t.id,
+                stream: t.stream,
                 kind,
                 title: t.title,
                 lang: t.lang,

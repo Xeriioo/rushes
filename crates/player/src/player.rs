@@ -67,6 +67,12 @@ impl Player {
             opts.push(format!("start={start}"));
         }
         opts.push(format!("pause={}", yes_no(req.paused)));
+        if let Some(audio) = req.audio {
+            opts.push(format!("aid={audio}"));
+        }
+        if req.without_subtitles {
+            opts.push("sid=no".into());
+        }
         self.core.command("loadfile", &[&req.url, "replace", "-1", &opts.join(",")])?;
         Ok(())
     }
@@ -105,6 +111,7 @@ impl Player {
             // mpv reads a negative time as counted from the end.
             SeekTo::Absolute(s) => (s.max(0.), "absolute+exact"),
             SeekTo::Relative(s) => (s, "relative+exact"),
+            SeekTo::Near(s) => (s.max(0.), "absolute+keyframes"),
         };
         check_finite(secs, "seek")?;
         Ok(self.core.command("seek", &[&secs.to_string(), mode])?)
@@ -243,6 +250,12 @@ impl Player {
         }
         self.core.command("sub-add", &args)?;
         Ok(())
+    }
+
+    /// Moves external subtitles by `seconds`: their times are those of the film, the stream may start later.
+    pub fn shift_subtitles(&self, seconds: f64) -> Result<()> {
+        check_finite(seconds, "subtitle shift")?;
+        Ok(self.core.set_property("sub-delay", seconds)?)
     }
 
     /// Current track list.
