@@ -243,7 +243,7 @@ impl Room {
     }
 
     /// The room for one member. Identifiers are text over HTTP and numbers on the socket, as the server has them.
-    pub fn snapshot(&self, profile: &str, numbers: bool) -> Value {
+    pub fn snapshot(&self, profile: &str, numbers: bool, now: f64) -> Value {
         let id = |text: &str| match text.parse::<i64>() {
             Ok(number) if numbers => json!(number),
             _ => json!(text),
@@ -264,7 +264,8 @@ impl Room {
             "guests_can_seek": self.guests_seek,
             "auto_advance": true,
             "is_paused": self.paused,
-            "anchor_position_seconds": self.anchor,
+            // Where the film is by now, next to the date the anchor was set: the two do not add up.
+            "anchor_position_seconds": self.position(now),
             "anchor_updated_at": stamp(self.anchor_at),
             "generation": self.generation,
             "member_count": members.len(),
@@ -329,10 +330,10 @@ impl Room {
         })
     }
 
-    fn changed(&mut self) {
+    fn changed(&mut self, now: f64) {
         self.generation += 1;
         for member in &self.members {
-            member.tell(json!({ "type": "snapshot", "room": self.snapshot(&member.profile, true) }));
+            member.tell(json!({ "type": "snapshot", "room": self.snapshot(&member.profile, true, now) }));
         }
     }
 
@@ -374,7 +375,7 @@ impl Room {
         if joined {
             self.did(i, "joined", 0.);
         }
-        self.changed();
+        self.changed(now);
         Some(socket)
     }
 
@@ -383,7 +384,7 @@ impl Room {
         self.members[i].out = None;
         self.members[i].gone = Some(now);
         self.resume_if_ready(false, now);
-        self.changed();
+        self.changed(now);
     }
 
     /// Cuts sockets with a code, or without one as a network does.
@@ -417,7 +418,7 @@ impl Room {
         }
         self.chosen = Some(chosen);
         self.anchor_at = now;
-        self.changed();
+        self.changed(now);
         Ok(())
     }
 
@@ -445,7 +446,7 @@ impl Room {
         (self.command, self.waits_since, self.waited_at) = (None, Some(now), None);
         self.revision += 1;
         self.forget_sessions();
-        self.changed();
+        self.changed(now);
     }
 
     fn forget_sessions(&mut self) {
@@ -477,12 +478,12 @@ impl Room {
             (None, None) => {}
         }
         self.forget_sessions();
-        self.changed();
+        self.changed(now);
     }
 
-    pub fn let_guests(&mut self, pause: bool, seek: bool) {
+    pub fn let_guests(&mut self, pause: bool, seek: bool, now: f64) {
         (self.guests_pause, self.guests_seek) = (pause, pause && seek);
-        self.changed();
+        self.changed(now);
     }
 
     // ---- orders --------------------------------------------------------------------------
@@ -578,7 +579,7 @@ impl Room {
         }
         self.sync(i, now);
         self.members[i].syncing = true;
-        self.changed();
+        self.changed(now);
         Ok(())
     }
 
@@ -636,7 +637,7 @@ impl Room {
         self.held = action == "pause" || action == "seek" && !self.resume_on_ready;
         self.order_all(action, self.anchor, at, now);
         self.did(i, action, self.anchor);
-        self.changed();
+        self.changed(now);
         Ok(())
     }
 
@@ -686,7 +687,7 @@ impl Room {
             self.sync(i, now);
             self.members[i].syncing = true;
         }
-        self.changed();
+        self.changed(now);
     }
 
     /// Ends the wait once nobody is waited for, or without those who are late when `force`.
@@ -747,7 +748,7 @@ impl Room {
             (self.paused, self.resume_on_ready) = (report.paused, !report.paused);
             self.state = if report.paused { State::Paused } else { State::Playing };
             self.order_all(if report.paused { "pause" } else { "play" }, position, at, now);
-            self.changed();
+            self.changed(now);
             return Ok(());
         }
         let member = &mut self.members[i];
@@ -771,7 +772,7 @@ impl Room {
             }
         }
         if caught {
-            self.changed();
+            self.changed(now);
         }
         Ok(())
     }
@@ -801,7 +802,7 @@ impl Room {
             member.stalled_at = Some(now);
             if !alone && (again || !spaced) {
                 (member.ignore_wait, member.corrected) = (true, None);
-                self.changed();
+                self.changed(now);
                 return Ok(());
             }
             member.ignore_wait = false;
@@ -827,14 +828,14 @@ impl Room {
                 }
             }
         }
-        self.changed();
+        self.changed(now);
         Ok(())
     }
 
-    pub fn lobby_ready(&mut self, profile: &str, ready: bool) {
+    pub fn lobby_ready(&mut self, profile: &str, ready: bool, now: f64) {
         if let Some(i) = self.at(profile) {
             self.members[i].lobby_ready = ready;
-            self.changed();
+            self.changed(now);
         }
     }
 
@@ -845,7 +846,7 @@ impl Room {
         if let Some(i) = self.at(profile) {
             (self.members[i].double, self.members[i].gone) = (Some(Double::default()), None);
             self.did(i, "joined", 0.);
-            self.changed();
+            self.changed(now);
             self.tick(now);
         }
     }
@@ -855,7 +856,7 @@ impl Room {
             self.did(i, "left", 0.);
             self.members.remove(i);
             self.resume_if_ready(false, now);
-            self.changed();
+            self.changed(now);
         }
     }
 
@@ -884,7 +885,7 @@ impl Room {
             self.play_double(i, now);
         }
         if self.waits_since.is_some_and(|since| now - since >= DEADLINE) && self.resume_if_ready(true, now) {
-            self.changed();
+            self.changed(now);
         }
         true
     }

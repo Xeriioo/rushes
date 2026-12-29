@@ -441,7 +441,7 @@ impl App {
             "recover" => room.stall(DOUBLE, false, now),
             "start" => room.start(false, now),
             "guests" => {
-                room.let_guests(true, true);
+                room.let_guests(true, true, now);
                 Ok(())
             }
             "stop" => {
@@ -512,6 +512,7 @@ impl App {
                     id.clone(),
                     json!({
                         "progress": p.progress,
+                        "history": p.history.iter().map(|play| &play.item).collect::<Vec<_>>(),
                         "watchlist": p.watchlist.keys().collect::<Vec<_>>(),
                         "favorites": p.favorites.keys().collect::<Vec<_>>(),
                         "settings": p.settings,

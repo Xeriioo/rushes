@@ -73,8 +73,8 @@ fn gone() -> Problem {
     Problem::not_found("No such room.")
 }
 
-fn read_output(room: &Room, profile: &str) -> Json<Value> {
-    Json(json!({ "room": room.snapshot(profile, false), "room_access_token": proof(&room.id, profile) }))
+fn read_output(room: &Room, profile: &str, now: f64) -> Json<Value> {
+    Json(json!({ "room": room.snapshot(profile, false, now), "room_access_token": proof(&room.id, profile) }))
 }
 
 fn name_of(app: &App, profile: &str) -> String {
@@ -103,7 +103,7 @@ async fn create(
     let mut store = app.store();
     if let Some(known) = store.rooms.get(&input.room_id) {
         return match known.host == viewer.profile {
-            true => Ok((StatusCode::CREATED, read_output(known, &viewer.profile))),
+            true => Ok((StatusCode::CREATED, read_output(known, &viewer.profile, now))),
             false => Err(Problem::conflict("This room_id is taken.")),
         };
     }
@@ -111,7 +111,7 @@ async fn create(
     let (code, token) = (letters(&id, 8), letters(&format!("{id}+"), 24));
     let host = name_of(&app, &viewer.profile);
     let room = Room::new(id.clone(), code, token, viewer.profile.clone(), host, now);
-    let answer = read_output(&room, &viewer.profile);
+    let answer = read_output(&room, &viewer.profile, now);
     store.rooms.insert(id, room);
     Ok((StatusCode::CREATED, answer))
 }
@@ -127,7 +127,7 @@ async fn join(State(app): Shared, viewer: Viewer, Payload(input): Payload<JoinIn
     if input.code.is_none() && input.join_token.is_none() {
         return Err(Problem::validation("body.code", "required", "Send a code or a join_token."));
     }
-    let name = name_of(&app, &viewer.profile);
+    let (name, now) = (name_of(&app, &viewer.profile), app.room_time());
     let mut store = app.store();
     let room = store.rooms.values_mut().find(|room| match &input.join_token {
         Some(token) => room.token == *token,
@@ -135,7 +135,7 @@ async fn join(State(app): Shared, viewer: Viewer, Payload(input): Payload<JoinIn
     });
     let room = room.ok_or_else(gone)?;
     room.let_in(&viewer.profile, &name);
-    Ok(read_output(room, &viewer.profile))
+    Ok(read_output(room, &viewer.profile, now))
 }
 
 /// Runs `act` on a room this profile has proven it is in.
@@ -162,13 +162,14 @@ fn hosting(
     id: &str,
     act: impl FnOnce(&mut Room) -> Result<(), &'static str>,
 ) -> Result<Json<Value>, Problem> {
+    let now = app.room_time();
     let mut store = app.store();
     let room = store.rooms.get_mut(id).ok_or_else(gone)?;
     if room.host != viewer.profile {
         return Err(Problem::permission_denied("Only the host may do this."));
     }
     act(room).map_err(Problem::conflict)?;
-    Ok(read_output(room, &viewer.profile))
+    Ok(read_output(room, &viewer.profile, now))
 }
 
 async fn read(
@@ -177,7 +178,8 @@ async fn read(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Problem> {
-    inside(&app, &headers, &viewer, &id, |room| Ok(read_output(room, &viewer.profile)))
+    let now = app.room_time();
+    inside(&app, &headers, &viewer, &id, |room| Ok(read_output(room, &viewer.profile, now)))
 }
 
 async fn close(State(app): Shared, viewer: Viewer, Path(id): Path<String>) -> Result<StatusCode, Problem> {
@@ -269,8 +271,9 @@ async fn policy(
         "guest_play_pause" => true,
         _ => return Err(Problem::validation("body.guest_control_policy", "invalid", "Unknown policy.")),
     };
+    let now = app.room_time();
     hosting(&app, &viewer, &id, |room| {
-        room.let_guests(pause, input.guests_can_seek);
+        room.let_guests(pause, input.guests_can_seek, now);
         Ok(())
     })
 }
@@ -304,7 +307,7 @@ async fn source_fallback(
             return Err(Problem::conflict("The room plays something else."));
         }
         room.select(other.ok_or_else(|| Problem::conflict("There is no other version."))?, now);
-        Ok(read_output(room, &viewer.profile))
+        Ok(read_output(room, &viewer.profile, now))
     })
 }
 
@@ -503,7 +506,7 @@ fn hear(app: &App, id: &str, profile: &str, text: &str) -> Option<Value> {
             room.buffers(profile, &session, &report, now)
         }
         Said::LobbyReady { ready } => {
-            room.lobby_ready(profile, ready);
+            room.lobby_ready(profile, ready, now);
             Ok(())
         }
         Said::PartyStart { resume, request_id } => {
