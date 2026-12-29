@@ -21,6 +21,8 @@ const KNOB: f32 = 12.;
 const GROWN: f32 = 3.;
 /// Pixels of wheel for one step: a touchpad sends a few at a time.
 const NOTCH: f32 = 30.;
+/// Lines GPUI gives for one notch of a mouse wheel.
+const NOTCH_LINES: f32 = 3.;
 
 type OnMove = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
@@ -136,10 +138,12 @@ impl RenderOnce for Slider {
             let (hand, on_move) = (hand.clone(), on_move.clone());
             move |event: &gpui::ScrollEvent, window: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
-                let by = event.delta.pixel_delta(px(NOTCH));
-                let by = if by.y.abs() > by.x.abs() { by.y } else { -by.x };
+                let (x, y) = match event.delta {
+                    gpui::ScrollDelta::Lines(by) => (by.x / NOTCH_LINES, by.y / NOTCH_LINES),
+                    gpui::ScrollDelta::Pixels(by) => (f32::from(by.x) / NOTCH, f32::from(by.y) / NOTCH),
+                };
                 let notches = hand.update(cx, |hand, _| {
-                    hand.wheel += f32::from(by) / NOTCH;
+                    hand.wheel += if y.abs() > x.abs() { y } else { -x };
                     let whole = hand.wheel.trunc();
                     hand.wheel -= whole;
                     whole
@@ -262,5 +266,22 @@ mod tests {
         cx.simulate_mouse_up(at(4., 120.), MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(at(0.3, 0.), None, Modifiers::none());
         assert_eq!(one.read_with(cx, |one, _| one.0), 1., "it was let go");
+    }
+
+    #[gpui::test]
+    fn a_notch_of_the_wheel_is_one_step(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (one, cx) = cx.add_window_view(|_, _| One(0.5));
+        cx.simulate_resize(size(px(400.), px(300.)));
+        cx.run_until_parked();
+        let position = cx.debug_bounds("one").unwrap().center();
+        let mut turn = |delta| {
+            cx.simulate_event(gpui::ScrollEvent { position, delta, ..Default::default() });
+            one.read_with(cx, |one, _| (one.0 * 10.).round())
+        };
+        assert_eq!(turn(gpui::ScrollDelta::Lines(point(0., 3.))), 6.);
+        assert_eq!(turn(gpui::ScrollDelta::Lines(point(0., -3.))), 5.);
+        assert_eq!(turn(gpui::ScrollDelta::Pixels(point(px(0.), px(20.)))), 5., "a finger adds up");
+        assert_eq!(turn(gpui::ScrollDelta::Pixels(point(px(0.), px(20.)))), 6.);
     }
 }

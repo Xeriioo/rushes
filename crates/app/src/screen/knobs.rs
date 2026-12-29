@@ -58,7 +58,7 @@ impl Screen {
                 let slider = Slider::new(knob.id(), knob.name(), at as f32 / last, to).width(SLIDER_W).steps(count - 1);
                 let slider = if film { slider.over_film() } else { slider };
                 let slider = if knob.kind() == Kind::Middle { slider.from_middle() } else { slider };
-                let value = div().w(px(46.)).flex().justify_end().mono(13.).text_color(t.muted).child(knob.text(at));
+                let value = div().w(px(46.)).flex().justify_end().body(14.).text_color(t.muted).child(knob.text(at));
                 div().flex().flex_none().items_center().child(slider).child(value).into_any_element()
             }
             Kind::Switch => {
@@ -152,18 +152,21 @@ impl Screen {
         let of = |edge: Edge, value: f32| if style.edge() == edge { value } else { 0. };
         let back = use_spring(part("back"), of(Edge::Box, style.back()), Tune::FADE, window, cx).clamp(0., 1.);
         let color = gpui::rgb(over::SUBTITLES[style.color.min(over::SUBTITLES.len() - 1)]);
-        let width = text_width(&text, face.family, gpui::FontWeight::MEDIUM, size, window).ceil() + 2.;
+        // The player leaves the letters as far apart as the font has them, whatever they are.
+        let apart = gpui::FontFeatures(std::sync::Arc::new(vec![("kern".into(), 0)]));
+        let font = gpui::Font { weight: gpui::FontWeight::MEDIUM, features: apart, ..gpui::font(face.family) };
+        let width = text_width(&text, font.clone(), size, window).ceil() + 2.;
+        let drop = size * face.drop + 1.;
         let (height, pad) = (size * face.tall, size * PAD);
         let line = |color, dx: f32, dy: f32| {
             let text = div()
-                .font_family(face.family)
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .font(font.clone())
                 .text_size(px(size))
                 .line_height(px(height))
                 .whitespace_nowrap()
                 .text_color(color)
                 .child(text.clone());
-            div().absolute().left(px(pad + dx)).top(px(pad + dy)).child(text)
+            div().absolute().left(px(pad + dx)).top(px(pad + drop + dy)).child(text)
         };
         // Text has no outline here: it is the text itself, in black, all around.
         let around = size * OUTLINE;
@@ -190,6 +193,11 @@ impl Screen {
     /// The words of the sample.
     pub(super) fn sample_text() -> SharedString {
         tr("Tu crois qu’ils nous entendent, de là-haut ?", "Do you think they hear us up there?").into()
+    }
+
+    /// The same next to a menu, which must not cover it whatever its size.
+    pub(super) fn short_sample() -> SharedString {
+        tr("Tu nous entends ?", "Can you hear us?").into()
     }
 }
 

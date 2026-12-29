@@ -66,18 +66,22 @@ pub struct Face {
     pub full: &'static str,
     /// From the top of the tallest letters to the bottom of the lowest, over the size: what the player calls a size.
     pub tall: f32,
+    /// How much lower than here the player puts the letters in that height, over the size: it goes by other numbers of
+    /// the font.
+    pub drop: f32,
 }
 
 pub const FACES: [Face; 4] = [
-    Face { name: "Geist", family: "Geist", full: "Geist Medium", tall: 1.35 },
+    Face { name: "Geist", family: "Geist", full: "Geist Medium", tall: 1.35, drop: 0.058 },
     Face {
         name: "Atkinson",
         family: "Atkinson Hyperlegible Next",
         full: "Atkinson Hyperlegible Next Medium",
         tall: 1.407,
+        drop: -0.042,
     },
-    Face { name: "Noto Serif", family: "Noto Serif", full: "Noto Serif Medium", tall: 1.458 },
-    Face { name: "Geist Mono", family: "Geist Mono", full: "Geist Mono Medium", tall: 1.482 },
+    Face { name: "Noto Serif", family: "Noto Serif", full: "Noto Serif Medium", tall: 1.458, drop: -0.048 },
+    Face { name: "Geist Mono", family: "Geist Mono", full: "Geist Mono Medium", tall: 1.482, drop: -0.008 },
 ];
 
 /// What is around the letters.
@@ -92,7 +96,8 @@ pub enum Edge {
 const EDGES: [Edge; 4] = [Edge::Outline, Edge::Shadow, Edge::Box, Edge::Nothing];
 
 /// Ways of bringing a wide range of light back to the screen, as mpv names them.
-pub const TONES: [&str; 4] = ["auto", "bt.2390", "hable", "clip"];
+/// Only those that can be told apart: `bt.2390` gives what `auto` does.
+pub const TONES: [&str; 3] = ["auto", "hable", "clip"];
 pub const DEINTERLACE: [&str; 3] = ["auto", "yes", "no"];
 
 /// Around the middle, in steps of 5.
@@ -237,7 +242,7 @@ impl Knob {
                 n if n > 0 => format!("+{n}"),
                 n => format!("−{}", -n),
             },
-            Self::Tone => word(&["Auto", tr("Douce", "Soft"), tr("Contrastée", "Punchy"), tr("Brute", "Raw")]),
+            Self::Tone => word(&["Auto", tr("Douce", "Soft"), tr("Vive", "Vivid")]),
             Self::Deinterlace => word(&["Auto", tr("Toujours", "Always"), tr("Jamais", "Never")]),
         }
     }
