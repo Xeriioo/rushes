@@ -2,10 +2,11 @@
 //! in the library that is open. Nothing here ever writes in those folders.
 
 use std::cell::OnceCell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use library::Db;
@@ -66,11 +67,13 @@ impl Service {
         Ok(Self { asks, cancel })
     }
 
+    /// A scan lets everything but another scan go first. Sent before the scan is told: it ends, and finds it.
     pub fn ask(&self, ask: Ask) {
-        if matches!(ask, Ask::Folders(_) | Ask::Stop) {
-            self.cancel.store(true, Ordering::Relaxed);
-        }
+        let first = !matches!(ask, Ask::Scan | Ask::Again | Ask::Client(_));
         _ = self.asks.send(ask);
+        if first {
+            self.cancel.store(true, Ordering::Release);
+        }
     }
 
     pub fn asker(&self) -> Sender<Ask> {
@@ -98,6 +101,9 @@ struct Files {
     waiting: Vec<PathBuf>,
     watcher: Option<pc::Watcher>,
     rescan: Option<Instant>,
+    /// What to ask the server, one film at a time, and its answers that are not written yet.
+    lookups: VecDeque<Lookup>,
+    answers: Vec<pc::Answer>,
 }
 
 impl Files {
@@ -114,23 +120,41 @@ impl Files {
             waiting: Vec::new(),
             watcher: None,
             rescan: None,
+            lookups: VecDeque::new(),
+            answers: Vec::new(),
+        }
+    }
+
+    /// What to do next: what is asked first, then a scan, then the questions to the server.
+    fn next(&mut self, asks: &Receiver<Ask>) -> Ask {
+        loop {
+            match asks.try_recv() {
+                Ok(ask) => return ask,
+                Err(TryRecvError::Disconnected) => return Ask::Stop,
+                Err(TryRecvError::Empty) => {}
+            }
+            let left = self.rescan.map(|at| at.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return Ask::Scan;
+            }
+            if self.look_up() {
+                continue;
+            }
+            let ask = match left {
+                Some(left) => asks.recv_timeout(left),
+                None => asks.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            return match ask {
+                Ok(ask) => ask,
+                Err(RecvTimeoutError::Timeout) => Ask::Scan,
+                Err(RecvTimeoutError::Disconnected) => Ask::Stop,
+            };
         }
     }
 
     fn run(mut self, asks: &Receiver<Ask>) {
         loop {
-            let ask = match self.rescan {
-                Some(at) => match asks.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                    Ok(ask) => ask,
-                    Err(RecvTimeoutError::Timeout) => Ask::Scan,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                },
-                None => match asks.recv() {
-                    Ok(ask) => ask,
-                    Err(_) => return,
-                },
-            };
-            match ask {
+            match self.next(asks) {
                 Ask::Stop => return,
                 Ask::Library(library) => {
                     self.library = library;
@@ -142,7 +166,7 @@ impl Files {
                 Ask::Folders(folders) => {
                     self.folders = folders;
                     self.watch();
-                    self.scan();
+                    self.rescan = Some(Instant::now());
                 }
                 Ask::Scan => self.scan(),
                 Ask::Again => {
@@ -183,7 +207,6 @@ impl Files {
 
     fn scan(&mut self) {
         self.rescan = None;
-        self.cancel.store(false, Ordering::Relaxed);
         if self.folders.is_empty() && self.index.videos().is_empty() {
             return self.publish();
         }
@@ -192,6 +215,12 @@ impl Files {
         let prober = Prober::default();
         let report = self.index.scan(&self.folders, &|path| prober.probe(path), &self.cancel);
         match report {
+            // Something else goes first. What was examined is known, the rest comes after.
+            Ok(report) if report.cancelled => {
+                self.cancel.store(false, Ordering::Release);
+                self.rescan = Some(Instant::now());
+                return;
+            }
             Ok(report) => {
                 log::debug!("{} files in {:?}", self.index.videos().len(), started.elapsed());
                 for folder in report.missing.iter().chain(&report.unreadable) {
@@ -204,8 +233,8 @@ impl Files {
             Err(error) => log::error!("{error}"),
         }
         self.publish();
-        self.identify();
         self.tell(News::Scanning(false));
+        self.identify();
     }
 
     fn tell(&self, news: News) {
@@ -268,39 +297,47 @@ impl Files {
         self.identify();
     }
 
-    /// Asks the server what the films are: it knows how to ask TMDB.
+    /// Asks the server what the films are, when there is nothing else to do: it knows how to ask TMDB.
     fn identify(&mut self) {
-        let Some(client) = self.client.clone() else { return };
-        let language = if french() { "fr" } else { "en" };
-        let mut answers = Vec::new();
-        for lookup in self.index.lookups(language) {
-            if self.cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            match self.handle.block_on(find(&client, &lookup)) {
-                Ok(Some(work)) => answers.push(lookup.answer(language, work)),
-                Ok(None) => continue,
-                Err(error) => {
-                    log::debug!("the server cannot say what the files are: {error}");
-                    break;
-                }
-            }
-            if answers.len() >= HANDFUL {
-                self.record(std::mem::take(&mut answers));
-            }
-            std::thread::sleep(GENTLE);
-        }
-        if !answers.is_empty() {
-            self.record(answers);
-        }
+        self.record();
+        self.lookups = self.index.lookups(language()).into();
     }
 
-    fn record(&mut self, answers: Vec<pc::Answer>) {
+    /// One question. False when there is none.
+    fn look_up(&mut self) -> bool {
+        let Some(client) = &self.client else { return false };
+        let Some(lookup) = self.lookups.pop_front() else { return false };
+        match self.handle.block_on(find(client, &lookup)) {
+            Ok(Some(work)) => {
+                self.answers.push(lookup.answer(language(), work));
+                std::thread::sleep(GENTLE);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::debug!("the server cannot say what the files are: {error}");
+                self.lookups.clear();
+            }
+        }
+        if self.lookups.is_empty() || self.answers.len() >= HANDFUL {
+            self.record();
+        }
+        true
+    }
+
+    fn record(&mut self) {
+        if self.answers.is_empty() {
+            return;
+        }
+        let answers = std::mem::take(&mut self.answers);
         if let Err(error) = self.index.record(answers) {
             log::error!("{error}");
         }
         self.publish();
     }
+}
+
+fn language() -> &'static str {
+    if french() { "fr" } else { "en" }
 }
 
 /// None when the server cannot be asked that way, `Some(None)` when it does not know.

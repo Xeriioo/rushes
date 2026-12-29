@@ -237,7 +237,7 @@ impl Db {
                     e.air_date,
                 ])?;
             }
-            Ok(())
+            crate::local::settle(tx)
         })
     }
 
@@ -300,11 +300,14 @@ impl Db {
             Mark::Seen => "seen",
         };
         self.write(|tx| {
-            tx.execute(&format!("UPDATE copy SET {column} = ?2 WHERE id = ?1"), params![id, on])?;
+            // The other copies follow: a film is shown with the marks of all of them.
+            let set = format!("UPDATE copy SET {column} = (id = ?1 AND ?2) WHERE {SAME}");
+            tx.execute(&set, params![id, on])?;
             if mark == Mark::Seen {
                 // Seen or not, it is no longer in progress.
-                tx.execute("DELETE FROM progress WHERE id = ?1", [id])?;
-                tx.execute("DELETE FROM resume WHERE title = ?1", [id])?;
+                let copies = format!("(SELECT id FROM copy WHERE {SAME})");
+                tx.execute(&format!("DELETE FROM progress WHERE id = ?1 OR id IN {copies}"), [id])?;
+                tx.execute(&format!("DELETE FROM resume WHERE title = ?1 OR title IN {copies}"), [id])?;
             }
             Ok(())
         })
@@ -312,7 +315,8 @@ impl Db {
 
     /// What the user thinks of a title, from 1 to 10. 0 takes it back.
     pub fn rate(&self, id: &str, rated: u8) -> Result<()> {
-        self.sql().execute("UPDATE copy SET rated = ?2 WHERE id = ?1", params![id, rated])?;
+        let set = format!("UPDATE copy SET rated = CASE id WHEN ?1 THEN ?2 ELSE 0 END WHERE {SAME}");
+        self.sql().execute(&set, params![id, rated])?;
         Ok(())
     }
 
@@ -662,6 +666,9 @@ fn merge(title: &mut Title, row: &Row) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+
+/// The copies of the title whose identifier is `?1`.
+const SAME: &str = "key IN (SELECT key FROM copy WHERE id = ?1)";
 
 fn kind(name: &str) -> Option<Kind> {
     match name {

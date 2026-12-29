@@ -80,6 +80,102 @@ impl Known {
     }
 }
 
+/// What a file was before it was read again: its title, and the episode of it.
+fn before(tx: &Transaction) -> rusqlite::Result<HashMap<String, (String, Option<String>)>> {
+    let mut all = tx.prepare("SELECT path, title, episode FROM local")?;
+    all.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?.collect()
+}
+
+/// Gives the place left in a film or an episode to its new identifier. The last one written wins. False when it is
+/// not the one of `from`.
+fn carry(tx: &Transaction, from: &str, to: &str) -> rusqlite::Result<bool> {
+    tx.execute(
+        "DELETE FROM progress WHERE id = ?2 AND updated <= (SELECT updated FROM progress WHERE id = ?1)",
+        [from, to],
+    )?;
+    let moved = tx.execute("UPDATE OR IGNORE progress SET id = ?2 WHERE id = ?1", [from, to])? > 0;
+    tx.execute("DELETE FROM progress WHERE id = ?1", [from])?;
+    Ok(moved)
+}
+
+/// The same for what to go on with. `ours` when the place of `from` is the one that stays.
+fn carry_on(tx: &Transaction, from: &str, to: &str, ours: bool) -> rusqlite::Result<()> {
+    if ours {
+        let known = "DELETE FROM resume WHERE title = ?2 AND EXISTS (SELECT 1 FROM resume WHERE title = ?1)";
+        tx.execute(known, [from, to])?;
+    }
+    let free = "UPDATE resume SET title = ?2 WHERE title = ?1 AND NOT EXISTS (SELECT 1 FROM resume WHERE title = ?2)";
+    tx.execute(free, [from, to])?;
+    tx.execute("DELETE FROM resume WHERE title = ?1", [from])?;
+    Ok(())
+}
+
+/// What is on the server and here is played as the one of the server: what was left in the file goes there.
+pub(crate) fn settle(tx: &Transaction) -> Result<()> {
+    let pairs = |sql: &str| -> rusqlite::Result<Vec<(String, String)>> {
+        tx.prepare(sql)?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+    };
+    let episodes = pairs(
+        "SELECT e.id, min(s.id) FROM episode e
+         JOIN copy c ON c.source = 'silo' AND c.key = e.series
+         JOIN episode s ON s.source = 'silo' AND s.series = c.id AND s.season = e.season AND s.number = e.number
+         WHERE e.source = 'pc' AND (e.id IN (SELECT id FROM progress) OR e.id IN (SELECT episode FROM resume))
+         GROUP BY e.id",
+    )?;
+    for (from, to) in episodes {
+        carry(tx, &from, &to)?;
+        tx.execute("UPDATE resume SET episode = ?2 WHERE episode = ?1", [&from, &to])?;
+    }
+    // A series goes on with an episode: it follows once the server is known to have that one.
+    let titles = pairs(
+        "SELECT c.id, min(s.id) FROM copy c JOIN copy s ON s.source = 'silo' AND s.key = c.key
+         WHERE c.source = 'pc' AND c.id != s.id
+           AND (c.id IN (SELECT id FROM progress)
+                OR c.id IN (SELECT title FROM resume WHERE episode IS NULL
+                            OR episode IN (SELECT id FROM episode WHERE source = 'silo')))
+         GROUP BY c.id",
+    )?;
+    for (from, to) in titles {
+        let ours = carry(tx, &from, &to)?;
+        carry_on(tx, &from, &to, ours)?;
+    }
+    Ok(())
+}
+
+/// A file that is now known as something else keeps what the user said of it. `moves` are pairs of identifiers.
+fn follow(tx: &Transaction, titles: &HashSet<Move>, episodes: &HashSet<Move>) -> Result<()> {
+    // A title that still has a file keeps its own.
+    let mut gone = tx.prepare("SELECT NOT EXISTS (SELECT 1 FROM local WHERE title = ?1 OR episode = ?1)")?;
+    let mut gone = |id: &str| gone.query_row([id], |row| row.get::<_, bool>(0));
+    for (from, to) in episodes {
+        if gone(from)? {
+            carry(tx, from, to)?;
+            tx.execute(
+                "UPDATE resume SET (episode, season, number) =
+                   (SELECT id, season, number FROM episode WHERE source = 'pc' AND id = ?2)
+                 WHERE episode = ?1",
+                [from, to],
+            )?;
+        }
+    }
+    for (from, to) in titles {
+        if gone(from)? {
+            tx.execute(
+                "UPDATE copy SET wanted = max(copy.wanted, o.wanted), liked = max(copy.liked, o.liked),
+                                 seen = max(copy.seen, o.seen), rated = max(copy.rated, o.rated)
+                 FROM copy o WHERE copy.source = 'pc' AND copy.id = ?2 AND o.source = 'pc' AND o.id = ?1",
+                [from, to],
+            )?;
+            let ours = carry(tx, from, to)?;
+            carry_on(tx, from, to, ours)?;
+        }
+    }
+    Ok(())
+}
+
+/// From an identifier to another one.
+type Move = (String, String);
+
 impl Db {
     pub fn has_local(&self) -> Result<bool> {
         Ok(self.sql().query_row("SELECT EXISTS (SELECT 1 FROM local)", [], |row| row.get(0))?)
@@ -92,6 +188,8 @@ impl Db {
         files.sort_by_key(|f| (f.absent, std::cmp::Reverse(f.size)));
         self.write(|tx| {
             let known = Known::read(tx)?;
+            let before = before(tx)?;
+            let (mut titles, mut episodes) = (HashSet::new(), HashSet::new());
             tx.execute("UPDATE copy SET round = 0 WHERE source = ?1", [PC])?;
             tx.execute("DELETE FROM episode WHERE source = ?1", [PC])?;
             tx.execute("DELETE FROM local", [])?;
@@ -148,9 +246,20 @@ impl Db {
                     ])?;
                 }
                 local.execute(params![whole, key, id])?;
+                match (whole.and_then(|path| before.get(path)), id) {
+                    (Some((title, None)), None) if *title != key => _ = titles.insert((title.clone(), key)),
+                    (Some((title, Some(old))), Some(id)) if *old != id => {
+                        episodes.insert((old.clone(), id));
+                        if *title != key {
+                            titles.insert((title.clone(), key));
+                        }
+                    }
+                    _ => {}
+                }
             }
+            follow(tx, &titles, &episodes)?;
             tx.execute("DELETE FROM copy WHERE source = ?1 AND round = 0", [PC])?;
-            Ok(())
+            settle(tx)
         })
     }
 }
@@ -225,6 +334,57 @@ mod tests {
         assert_eq!(library.files[&sheet.episodes[1].id], std::path::Path::new("/v/Vagues/1x02.mkv"));
         // What nobody knows is in no wall.
         assert_eq!(library.wall(Kind::Film, "", &Default::default(), Default::default()).len(), 1);
+    }
+
+    #[test]
+    fn a_file_with_another_name_keeps_what_was_said_of_it() {
+        let db = Db::in_memory().unwrap();
+        let guess = file("/v/a.mkv", Kind::Film, "A", 2001);
+        let show = [part("/v/s1.mkv", "Vague", 1, 1), part("/v/s2.mkv", "Vague", 1, 2)];
+        db.put_local(&[vec![guess.clone()], show.to_vec()].concat()).unwrap();
+        db.mark("pc:movie:a:2001", Mark::Liked, true).unwrap();
+        db.rate("pc:movie:a:2001", 8).unwrap();
+        db.leave_at("pc:movie:a:2001", 600., 5400., "2026-01-02T00:00:00Z").unwrap();
+        db.leave_at("pc:tv:vague:2020:s1e2", 300., 2400., "2026-01-03T00:00:00Z").unwrap();
+        // The server says what they are.
+        let film = Local { tmdb: Some(603), title: "Le Fil".into(), ..guess };
+        let show = show.map(|e| Local { tmdb: Some(7), title: "Vagues".into(), ..e });
+        let files = [vec![film], show.to_vec()].concat();
+        db.put_local(&files).unwrap();
+        assert_eq!(db.place("tmdb:movie:603").unwrap(), 600.);
+        assert_eq!(db.place("tmdb:tv:7:s1e2").unwrap(), 300.);
+        let library = db.read().unwrap();
+        let film = &library.titles[library.find("tmdb:movie:603").unwrap()];
+        assert!(film.liked && film.rated == 8 && film.progress > 0.1);
+        let series = &library.titles[library.find("tmdb:tv:7").unwrap()];
+        assert_eq!(series.next.as_ref().map(|n| n.id.as_str()), Some("tmdb:tv:7:s1e2"));
+        assert_eq!(library.resume.len(), 2);
+
+        // The server gets the film, then the series: they play as its own.
+        let mut cards = [card("m1", "movie", "Le Fil", 2001), card("s1", "series", "Vagues", 2020)];
+        cards[0].tmdb_id = Some("603".into());
+        cards[1].tmdb_id = Some("7".into());
+        db.put_cards(&cards, 1).unwrap();
+        db.put_local(&files).unwrap();
+        assert_eq!(db.place("m1").unwrap(), 600.);
+        assert_eq!(db.place("tmdb:tv:7:s1e2").unwrap(), 300., "the episodes of the server are not known yet");
+        let episodes: Vec<silo::types::Episode> = serde_json::from_value(serde_json::json!([
+            {"content_id": "e2", "season_number": 1, "episode_number": 2, "title": "Deux", "runtime": 40}
+        ]))
+        .unwrap();
+        db.put_seasons("s1", &[], &episodes).unwrap();
+        assert_eq!(db.place("e2").unwrap(), 300.);
+        let library = db.read().unwrap();
+        assert_eq!((library.titles.len(), library.resume.len()), (2, 2));
+        let series = &library.titles[library.on_silo("s1").unwrap()];
+        assert_eq!(series.next.as_ref().map(|n| n.id.as_str()), Some("e2"));
+        // The server learns it, and what was said of the file can be taken back.
+        assert_eq!(db.unsent().unwrap().len(), 2);
+        db.mark("m1", Mark::Liked, false).unwrap();
+        db.rate("m1", 6).unwrap();
+        let library = db.read().unwrap();
+        let film = &library.titles[library.on_silo("m1").unwrap()];
+        assert!(!film.liked && film.rated == 6);
     }
 
     #[test]

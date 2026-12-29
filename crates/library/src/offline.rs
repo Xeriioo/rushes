@@ -51,11 +51,18 @@ pub enum Trouble {
     /// The server makes the file.
     Preparing,
     Refused,
+    /// The transfer was cut, or the disk does not take it.
+    Stopped,
 }
 
 impl Trouble {
-    const ALL: [(Self, &str); 4] =
-        [(Self::Space, "space"), (Self::Limit, "limit"), (Self::Preparing, "preparing"), (Self::Refused, "refused")];
+    const ALL: [(Self, &str); 5] = [
+        (Self::Space, "space"),
+        (Self::Limit, "limit"),
+        (Self::Preparing, "preparing"),
+        (Self::Refused, "refused"),
+        (Self::Stopped, "stopped"),
+    ];
 
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|t| t.0 == self).map_or("", |t| t.1)
@@ -286,12 +293,22 @@ impl<F: Fn()> Keeper<F> {
                         log::warn!("a copy is refused: {error}");
                         End::Later(Trouble::Refused, ROUND)
                     }
-                    _ => return Err(error.into()),
+                    (_, Error::SignedOut | Error::Locked) => return Err(error.into()),
+                    _ => {
+                        // Without the server nothing comes. With it, this copy does not hold the others back.
+                        self.client.downloads(&self.device).await?;
+                        log::warn!("a copy stops: {error}");
+                        End::Later(Trouble::Stopped, OFFLINE)
+                    }
                 },
                 Err(sync::Error::Disk(error)) if error.kind() == std::io::ErrorKind::StorageFull => {
                     End::Later(Trouble::Space, FULL)
                 }
-                Err(error) => return Err(error),
+                Err(sync::Error::Disk(error)) => {
+                    log::warn!("a copy cannot be written: {error}");
+                    End::Later(Trouble::Stopped, FULL)
+                }
+                Err(error @ sync::Error::Db(_)) => return Err(error),
             };
             match end {
                 End::Done => _ = self.later.remove(&next.id),
@@ -469,7 +486,8 @@ impl<F: Fn()> Keeper<F> {
             }
         }
         if here != size {
-            return Err(Error::Offline.into());
+            log::warn!("a copy has {here} bytes instead of {size}");
+            return Ok(End::Later(Trouble::Stopped, FULL));
         }
         file.sync_all().await.map_err(disk)?;
         drop(file);

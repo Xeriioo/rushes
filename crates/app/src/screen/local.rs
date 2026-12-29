@@ -104,8 +104,10 @@ impl Shelf<'_> {
         self.copies.iter().all(|c| c.path.is_some())
     }
 
+    /// What the button takes away: everything, or only what is still on its way.
     fn ids(&self) -> Vec<String> {
-        self.copies.iter().map(|c| c.id.clone()).collect()
+        let whole = self.whole();
+        self.copies.iter().filter(|c| whole || c.path.is_none()).map(|c| c.id.clone()).collect()
     }
 }
 
@@ -116,6 +118,7 @@ fn why(trouble: Trouble) -> &'static str {
             tr("Limite de Silo atteinte, la suite viendra", "Silo’s limit is reached, the rest will come")
         }
         Trouble::Preparing => tr("Silo prépare le fichier", "Silo is preparing the file"),
+        Trouble::Stopped => tr("Interrompu, nouvel essai bientôt", "Interrupted, will try again soon"),
         Trouble::Refused => tr("Silo refuse ce téléchargement", "Silo refuses this download"),
     }
 }
