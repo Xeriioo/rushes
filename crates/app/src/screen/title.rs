@@ -38,7 +38,7 @@ pub(super) struct Open {
     /// Season being asked for.
     asking: Option<u32>,
     /// What the server is told, one request at a time per title and mark, and where the user wants it.
-    marking: HashMap<(String, Mark), bool>,
+    pub(super) marking: HashMap<(String, Mark), bool>,
     /// The disk read again. Apart from the reading that waits for the server, which it must not stop.
     again: Option<Task<()>>,
 }
@@ -369,9 +369,13 @@ impl Screen {
                 Ok::<_, silo::Error>(())
             })
         };
+        let viewer = self.viewer;
         cx.spawn(async move |this, cx| {
             let sent = sent.await;
             _ = this.update(cx, |this, cx| {
+                if this.viewer != viewer {
+                    return;
+                }
                 let wanted = this.page.marking.remove(&(id.clone(), mark)).unwrap_or(on);
                 match sent {
                     Some(Ok(())) if wanted != on => {

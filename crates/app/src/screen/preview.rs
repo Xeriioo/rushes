@@ -259,6 +259,15 @@ impl Screen {
                 self.size_preview();
             }
             PlayerEvent::Position(at) => self.preview.ran.1 = at,
+            // Its colours need Dolby's own processing: without it the picture is green and purple.
+            PlayerEvent::Tracks(tracks) if film::unshowable(&tracks) => {
+                let preview = &mut self.preview;
+                if let Some(engine) = &preview.engine {
+                    engine.tell(|p| p.stop());
+                }
+                (preview.stream, preview.aspect, preview.shown) = (None, None, None);
+                cx.notify();
+            }
             // Over, or unreadable: the still says as much.
             PlayerEvent::Ended(player::EndReason::Eof) | PlayerEvent::Failed(_) => {
                 self.fade_preview();

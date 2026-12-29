@@ -346,8 +346,10 @@ fn the_account_can_be_left(cx: &mut TestAppContext) {
     w.at(View::Home, false, Page::Home);
     w.click("rail-7");
     w.click("section-4");
+    w.screen.update(w.cx, |s, _| s.left = Some(("a-film".into(), 2400.)));
     w.click("sign-out");
     w.until("the account is forgotten", |s| s.backend.as_ref().unwrap().account.is_none());
+    assert!(w.get(|s| s.left.is_none()), "the next viewer would start where this one stopped");
     assert!(!w.root.join("session.json").exists());
     assert!(w.wait.block_on(w.client.profiles()).is_err(), "the session still works");
 }

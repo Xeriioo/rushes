@@ -138,7 +138,14 @@ pub(super) async fn send(client: &Client, db: &Db, wanted: &MediaRequestCreate) 
 pub(super) fn refusal(error: &silo::Error) -> &'static str {
     match error {
         silo::Error::Refused { status: 409, .. } => {
-            tr("Ce titre a déjà une demande en cours.", "This title already has a request.")
+            tr("Déjà demandé ou déjà sur Silo.", "Already requested, or already on Silo.")
+        }
+        silo::Error::Refused { status: 429, .. } => {
+            tr("Tu as atteint ta limite de demandes.", "You have reached your request limit.")
+        }
+        // The answer is lost, and the request perhaps not.
+        silo::Error::Offline => {
+            tr("Silo n’a pas répondu. Regarde les demandes en cours.", "Silo did not answer. Check the requests.")
         }
         _ => tr("La demande n’est pas partie. Réessaie.", "Request not sent. Try again."),
     }
@@ -243,8 +250,11 @@ impl Screen {
             let Some(answer) = answer.await else { return };
             _ = this.update(cx, |this, cx| match answer {
                 Ok(detail) => {
-                    // What is missing is what the user came for. Not the specials.
-                    let missing = detail.seasons.iter().filter(|s| s.season_number > 0 && open(s));
+                    // What is missing is what the user came for. Not the specials, nor what is only announced: a
+                    // request for it would stay open, and hold back the next one.
+                    let today = jiff::Zoned::now().date().to_string();
+                    let aired = |s: &&RequestMediaSeason| s.air_date.as_ref().is_some_and(|date| *date <= today);
+                    let missing = detail.seasons.iter().filter(|s| s.season_number > 0 && open(s)).filter(aired);
                     this.asks.picked = missing.map(|s| s.season_number).collect();
                     this.asks.detail = Some(detail);
                     cx.notify();

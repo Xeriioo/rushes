@@ -1,5 +1,8 @@
 //! The settings: a list of sections on the left, their lines on the right. Each one acts at once.
 
+use std::collections::HashMap;
+use std::time::Instant;
+
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, SharedString, Task, Window, div, px};
 use player::{AudioDevice, Player, PlayerConfig};
@@ -39,21 +42,29 @@ pub(super) struct Page {
     saving: Task<()>,
     /// Outputs of the sound, once read.
     outputs: Vec<AudioDevice>,
-    /// Changes on their way to the server. What it says meanwhile is older.
-    sending: usize,
+    /// Changes on their way to the server, and what is wanted in the end. What it says meanwhile is older.
+    pub habits: HashMap<&'static str, Value>,
+    /// When the last of them ended.
+    sent: Option<Instant>,
     pub entered: Entrance,
 }
 
 impl Default for Page {
     fn default() -> Self {
-        Self { saving: Task::ready(()), outputs: Vec::new(), sending: 0, entered: Entrance::now() }
+        Self {
+            saving: Task::ready(()),
+            outputs: Vec::new(),
+            habits: HashMap::new(),
+            sent: None,
+            entered: Entrance::now(),
+        }
     }
 }
 
 #[cfg(test)]
 impl Page {
     pub fn settled(&self) -> bool {
-        self.sending == 0
+        self.habits.is_empty()
     }
 }
 
@@ -64,6 +75,26 @@ struct Line {
 }
 
 type Change = fn(&mut Settings, usize);
+
+/// Takes a habit as the server writes it. What is not known here changes nothing.
+fn apply_habit(settings: &mut Settings, key: &str, value: &Value) {
+    match key {
+        // Two names of the language the film was made in.
+        AUDIO_LANGUAGE => {
+            let code = value.as_str().filter(|code| !matches!(*code, "" | "original" | "x-silo-original"));
+            settings.audio = code.map(str::to_owned);
+        }
+        SUBTITLE_MODE => settings.subtitles = value.as_str().and_then(Show::from_mode).unwrap_or(settings.subtitles),
+        _ => {}
+    }
+}
+
+fn habit(settings: &Settings, key: &str) -> Value {
+    match key {
+        AUDIO_LANGUAGE => settings.audio.clone().into(),
+        _ => settings.subtitles.mode().into(),
+    }
+}
 
 impl Screen {
     /// Makes the window look as the settings say.
@@ -122,20 +153,14 @@ impl Screen {
     }
 
     /// The habits the server keeps for this profile. They are the same on every device.
-    pub(super) fn hear_habits(&mut self, habits: &[EffectiveSettingValue], cx: &mut Context<Self>) {
-        if self.settings_page.sending > 0 {
+    pub(super) fn hear_habits(&mut self, asked: Instant, habits: &[EffectiveSettingValue], cx: &mut Context<Self>) {
+        // Read before a change made here: the older of the two.
+        if !self.settings_page.habits.is_empty() || self.settings_page.sent.is_some_and(|sent| asked < sent) {
             return;
         }
         let before = self.settings.clone();
         for habit in habits {
-            match habit.key.as_str() {
-                AUDIO_LANGUAGE => self.settings.audio = habit.value.as_str().map(str::to_owned),
-                SUBTITLE_MODE => {
-                    let mode = habit.value.as_str().and_then(Show::from_mode);
-                    self.settings.subtitles = mode.unwrap_or(self.settings.subtitles);
-                }
-                _ => {}
-            }
+            apply_habit(&mut self.settings, &habit.key, &habit.value);
         }
         if self.settings != before {
             self.save_settings(cx);
@@ -144,28 +169,48 @@ impl Screen {
     }
 
     /// Changes a habit, here and on the server. It is put back when the server did not take it.
-    fn set_habit(
+    fn set_habit(&mut self, key: &'static str, value: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let before = habit(&self.settings, key);
+        self.set(|s| apply_habit(s, key, &value), window, cx);
+        if self.client().is_none() {
+            return;
+        }
+        // One at a time: the last choice must be the last to arrive.
+        if self.settings_page.habits.insert(key, value.clone()).is_none() {
+            self.send_habit(key, value, before, window, cx);
+        }
+    }
+
+    /// `known` is what the server has.
+    fn send_habit(
         &mut self,
         key: &'static str,
         value: Value,
-        change: impl Fn(&mut Settings) + 'static,
+        known: Value,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = self.settings.clone();
-        self.set(&change, window, cx);
         let Some((client, backend)) = self.client().zip(self.backend.as_ref()) else { return };
-        let sent = backend.run(async move { client.set_setting(key, value).await });
-        self.settings_page.sending += 1;
+        let (viewer, body) = (self.viewer, value.clone());
+        let sent = backend.run(async move { client.set_setting(key, body).await });
         cx.spawn_in(window, async move |this, cx| {
             let sent = sent.await;
             _ = this.update_in(cx, |this, window, cx| {
-                this.settings_page.sending -= 1;
-                let Some(Err(error)) = sent else { return };
-                log::warn!("a habit was not kept: {error}");
-                let back = |s: &mut Settings| (s.audio, s.subtitles) = (before.audio.clone(), before.subtitles);
-                this.set(back, window, cx);
-                this.complain(tr("Silo n’a pas enregistré. Réessaie.", "Silo did not save it. Try again."), cx);
+                if this.viewer != viewer {
+                    return;
+                }
+                this.settings_page.sent = Some(Instant::now());
+                let wanted = this.settings_page.habits.remove(key).unwrap_or_else(|| value.clone());
+                let taken = !matches!(sent, Some(Err(_)));
+                if wanted != value {
+                    this.settings_page.habits.insert(key, wanted.clone());
+                    return this.send_habit(key, wanted, if taken { value } else { known }, window, cx);
+                }
+                if let Some(Err(error)) = sent {
+                    log::warn!("a habit was not kept: {error}");
+                    this.set(|s| apply_habit(s, key, &known), window, cx);
+                    this.complain(tr("Silo n’a pas enregistré. Réessaie.", "Silo did not save it. Try again."), cx);
+                }
             });
         })
         .detach();
@@ -309,7 +354,7 @@ impl Screen {
                 let shows = Segments::new("show", shows, show, move |k, window, cx| {
                     let show = Show::ALL[k.min(2)];
                     _ = screen.update(cx, |this, cx| {
-                        this.set_habit(SUBTITLE_MODE, show.mode().into(), move |s| s.subtitles = show, window, cx);
+                        this.set_habit(SUBTITLE_MODE, show.mode().into(), window, cx);
                     });
                 });
                 vec![
@@ -400,7 +445,7 @@ impl Screen {
         let choice = Segments::new("language", names, at.unwrap_or(0), move |k, window, cx| {
             let Some(code) = codes.get(k).cloned() else { return };
             _ = screen.update(cx, |this, cx| {
-                this.set_habit(AUDIO_LANGUAGE, code.clone().into(), move |s| s.audio.clone_from(&code), window, cx);
+                this.set_habit(AUDIO_LANGUAGE, code.into(), window, cx);
             });
         });
         lines.push(Line {
@@ -585,6 +630,18 @@ fn usable(outputs: Vec<AudioDevice>) -> Vec<AudioDevice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_original_language_is_no_language() {
+        let mut settings = Settings { audio: Some("fr".into()), ..Settings::default() };
+        apply_habit(&mut settings, AUDIO_LANGUAGE, &"x-silo-original".into());
+        assert_eq!(settings.audio, None);
+        apply_habit(&mut settings, AUDIO_LANGUAGE, &"ja".into());
+        assert_eq!(habit(&settings, AUDIO_LANGUAGE), Value::from("ja"));
+        let shown = settings.subtitles;
+        apply_habit(&mut settings, SUBTITLE_MODE, &"unheard of".into());
+        assert!(settings.subtitles == shown);
+    }
 
     #[test]
     fn each_output_is_offered_once() {

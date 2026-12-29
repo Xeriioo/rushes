@@ -27,6 +27,11 @@ use crate::play::{self, Load, Order, Place, Refusal, Told};
 use crate::state::{State, Tab, View};
 use crate::timeline::Timeline;
 
+/// Dolby Vision without a base layer that other players understand.
+pub(super) fn unshowable(tracks: &[Track]) -> bool {
+    tracks.iter().any(|t| t.kind == TrackKind::Video && t.dolby_vision_profile == Some(5))
+}
+
 /// The controls leave this long after the last sign of the user.
 const CALM: Duration = Duration::from_millis(2800);
 /// Without a new picture, the film waits: said after this long…

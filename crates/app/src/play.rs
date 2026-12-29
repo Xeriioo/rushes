@@ -184,7 +184,11 @@ pub async fn preview(
         }
         let file = version.file_id.clone();
         let wanted = Wanted { id: playback::uuid()?, file, position, audio: None, subtitle: None };
-        Attempt::preview(&client, machine, &wanted).await.map(Some)
+        match Attempt::preview(&client, machine.clone(), &wanted).await {
+            // The answer may be lost and the session open: the same question gives the same session, to close it.
+            Err(Error::Offline) => Attempt::preview(&client, machine, &wanted).await.map(Some),
+            opened => opened.map(Some),
+        }
     };
     let attempt = match opened.await {
         Ok(Some(Opened::Ready(attempt))) => attempt,

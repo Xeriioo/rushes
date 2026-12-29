@@ -44,7 +44,7 @@ pub enum News {
     /// The library of this PC cannot be opened.
     Unreadable,
     /// What the server knows of how the profile listens and reads.
-    Habits(Vec<EffectiveSettingValue>),
+    Habits(Instant, Vec<EffectiveSettingValue>),
 }
 
 /// Where the work for one library tells its news.
@@ -437,6 +437,8 @@ async fn serve(client: Client, db: Db, news: Teller) {
     let _listening = AbortOnDrop(listening);
     let mut ahead: Option<AbortOnDrop<()>> = None;
     let mut relist = false;
+    // The connection is renewed every few minutes: that is no reason to read every collection again.
+    let mut collected: Option<Instant> = None;
     loop {
         let first = tokio::select! {
             change = changes.recv() => match change {
@@ -505,6 +507,17 @@ async fn serve(client: Client, db: Db, news: Teller) {
             let (db, news) = (db.clone(), news.clone());
             _ = tokio::task::spawn_blocking(move || show(&db, &news)).await;
         }
+        // Last: they are many requests, and need the titles of the catalog.
+        if all || stale.lists && collected.is_none_or(|at| at.elapsed() >= LISTING) {
+            match sync::collections(&client, &db).await {
+                Ok(()) => {
+                    collected = Some(Instant::now());
+                    let (db, news) = (db.clone(), news.clone());
+                    _ = tokio::task::spawn_blocking(move || show(&db, &news)).await;
+                }
+                Err(error) => log::warn!("collections not up to date: {error}"),
+            }
+        }
         _ = &ahead;
     }
 }
@@ -536,8 +549,9 @@ async fn refresh(client: &Client, db: &Db, news: &Teller, stale: &Stale, all: bo
     }
     if stale.lists {
         warn("lists", sync::lists(client, db).await);
+        let asked = Instant::now();
         match client.settings(&[AUDIO_LANGUAGE, SUBTITLE_MODE]).await {
-            Ok(habits) => news.send(News::Habits(habits)),
+            Ok(habits) => news.send(News::Habits(asked, habits)),
             Err(error) => log::warn!("habits not up to date: {error}"),
         }
     }
@@ -551,10 +565,6 @@ async fn refresh(client: &Client, db: &Db, news: &Teller, stale: &Stale, all: bo
     if all {
         sync::catalog(client, db, || show(db, news)).await?;
         db.set_note(LISTED, &Some(SystemTime::now()))?;
-    }
-    // After the catalog, which has their titles.
-    if stale.lists || all {
-        warn("collections", sync::collections(client, db).await);
     }
     Ok(())
 }

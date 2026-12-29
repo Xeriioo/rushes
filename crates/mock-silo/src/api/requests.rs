@@ -467,6 +467,7 @@ async fn detail(
                 "name": format!("Saison {}", s.number),
                 "episode_count": s.episodes,
                 "availability": s.availability,
+                "air_date": format!("{}-03-01", 2019 + s.number.min(5)),
                 "requested": covered.contains(&s.number),
                 "poster_path": poster_path(tmdb_id),
             }))

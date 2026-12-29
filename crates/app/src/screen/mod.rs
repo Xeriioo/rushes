@@ -97,6 +97,8 @@ pub struct Screen {
     next: Option<film::Next>,
     /// The last film and where it was left: the database learns it a little later.
     left: Option<(String, f64)>,
+    /// Changes with whoever watches: an answer that was meant for somebody else is dropped.
+    viewer: u32,
     hover: Option<Task<()>>,
     /// Poster of the row under the pointer.
     hovered: Option<usize>,
@@ -239,6 +241,7 @@ impl Screen {
             flight: None,
             next: None,
             left: None,
+            viewer: 0,
             hover: None,
             hovered: None,
             side: 0.,
@@ -291,7 +294,7 @@ impl Screen {
             News::Session => self.keep_session(cx),
             News::SignedOut => self.session_ended(Step::Browser, window, cx),
             News::Locked => self.session_ended(Step::Pin, window, cx),
-            News::Habits(habits) => self.hear_habits(&habits, cx),
+            News::Habits(asked, habits) => self.hear_habits(asked, &habits, cx),
             News::Unreadable => self.complain(
                 tr("La bibliothèque de ce PC ne s’ouvre pas.", "The library on this PC cannot be opened."),
                 cx,

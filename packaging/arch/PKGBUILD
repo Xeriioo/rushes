@@ -5,13 +5,12 @@ pkgrel=1
 pkgdesc='Films and series, from Silo and from this PC'
 arch=(x86_64)
 license=(AGPL-3.0-or-later)
-depends=(fontconfig freetype2 gcc-libs glibc hicolor-icon-theme libglvnd libva libxkbcommon mesa mpv vulkan-driver
+depends=(fontconfig freetype2 glibc hicolor-icon-theme libgcc libglvnd libstdc++ libva libxkbcommon mesa mpv vulkan-driver
   vulkan-icd-loader wayland)
 makedepends=(clang cmake mold rustup wayland-protocols)
 optdepends=('org.freedesktop.secrets: stay signed in'
   'xdg-desktop-portal: keep the screen on while a film plays'
-  'intel-media-driver: hardware decoding on Intel'
-  'libva-mesa-driver: hardware decoding on AMD')
+  'intel-media-driver: hardware decoding on Intel')
 # The release profile keeps its line tables: makepkg would put them in a package of their own.
 options=(!debug !lto)
 

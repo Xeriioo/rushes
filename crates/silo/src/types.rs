@@ -423,6 +423,8 @@ pub struct RequestMediaSeason {
     /// missing, partial or available.
     pub availability: String,
     pub requested: bool,
+    /// `2025-01-17`. None when nobody announced one.
+    pub air_date: Option<String>,
 }
 
 /// What is asked for. Without seasons for a film.

@@ -3847,7 +3847,12 @@ impl Window {
             PlatformInput::MousePressure(event) => &mut event.position,
             PlatformInput::MouseMove(event) => &mut event.position,
             PlatformInput::MouseExited(event) => &mut event.position,
-            PlatformInput::Scroll(event) => &mut event.position,
+            PlatformInput::Scroll(event) => {
+                if let crate::ScrollDelta::Pixels(delta) = &mut event.delta {
+                    *delta = delta.map(|side| side / self.zoom);
+                }
+                &mut event.position
+            }
             PlatformInput::Pinch(event) => &mut event.position,
             PlatformInput::Touch(event) => &mut event.position,
             PlatformInput::FileDrop(

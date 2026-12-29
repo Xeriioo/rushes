@@ -229,11 +229,18 @@ impl Screen {
 
     /// Escape: one step back, or out when there is a library to show.
     pub(super) fn hello_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Somebody already watches, even if their library is empty.
+        let watched = self.backend.as_ref().is_some_and(|b| {
+            let acting = b.session().and_then(|s| s.profile);
+            let account = b.account.as_ref().and_then(|a| a.profile.as_ref());
+            account.zip(acting.as_ref()).is_some_and(|(a, b)| a.id == b.id)
+        });
         match self.hello.step {
             Step::Password => self.step(Step::Browser, window, cx),
             Step::Pin if !self.hello.profiles.is_empty() => self.step(Step::Profiles, window, cx),
-            _ if self.library.titles.is_empty() => {
-                if self.hello.step == Step::Browser {
+            _ if self.library.titles.is_empty() && !watched => {
+                // The list may have failed to load: there has to be a way out.
+                if matches!(self.hello.step, Step::Browser | Step::Profiles) {
                     self.step(Step::Server, window, cx);
                 }
             }
@@ -355,6 +362,7 @@ impl Screen {
         let Some((client, backend)) = self.client().zip(self.backend.as_mut()) else { return };
         backend.stop();
         let left = backend.run(async move { tokio::time::timeout(SIGN_OUT, client.sign_out()).await.is_ok() });
+        self.change_viewer();
         self.show(Content::default(), cx);
         self.state.close_drawer();
         self.greet(Step::Server, window, cx);
@@ -431,7 +439,16 @@ impl Screen {
         self.arrive(cx);
     }
 
+    /// Somebody else may watch from now on: nothing of the last viewer may be written under their name.
+    fn change_viewer(&mut self) {
+        self.viewer += 1;
+        self.left = None;
+        self.page.marking.clear();
+        self.settings_page.habits.clear();
+    }
+
     fn arrive(&mut self, cx: &mut Context<Self>) {
+        self.change_viewer();
         (self.hello.ended, self.offline) = (None, false);
         self.state.view = View::Home;
         self.state.page = crate::state::Page::Home;
@@ -631,6 +648,8 @@ impl Screen {
                     Button::new("hello-pc", Look::Tile)
                         .label(tr("Seulement les vidéos de ce PC", "Only the videos of this PC"))
                         .wide()
+                        // Leaving the server while the session ends would leave the session in the keyring.
+                        .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.without_server(cx)))
                         .into_any_element(),
                 ),

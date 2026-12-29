@@ -53,7 +53,8 @@ fn main() {
         }
         let options = WindowOptions {
             app_id: Some(APP_ID.into()),
-            window_min_size: Some(size(px(720.), px(540.))),
+            // In pixels of the platform: 720 by 540 when the interface is at its largest.
+            window_min_size: Some(size(px(828.), px(621.))),
             titlebar: Some(gpui::TitlebarOptions { title: Some(NAME.into()), ..Default::default() }),
             ..Default::default()
         };
