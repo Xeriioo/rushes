@@ -15,6 +15,7 @@ use super::Screen;
 use super::parts::RAIL;
 use crate::i18n::tr;
 use crate::layout::{FIND_INPUT, FIND_ROW, FIND_TOP, FIND_W};
+use crate::meter;
 use crate::state::{Page, View};
 
 /// The picture follows after this long on a title.
@@ -166,6 +167,7 @@ impl Screen {
     }
 
     fn list_hits(&mut self, query: &str) {
+        let since = std::time::Instant::now();
         let q = fold(query);
         let titles = &self.library.titles;
         let found: Vec<usize> = if q.is_empty() {
@@ -224,6 +226,7 @@ impl Screen {
         let chosen = self.find.hits.get(self.find.at).map(|h| h.what.clone()).filter(|_| self.find.at > 0);
         self.find.at = chosen.and_then(|c| hits.iter().position(|h| h.what == c)).unwrap_or(0);
         self.find.hits = hits;
+        meter::took("search", since);
     }
 
     fn follow_hit(&mut self, cx: &mut Context<Self>) {
