@@ -3,6 +3,7 @@
 mod browse;
 mod collections;
 mod controls;
+mod corner;
 mod film;
 mod find;
 mod hello;
@@ -20,6 +21,7 @@ mod shelves;
 #[cfg(test)]
 mod tests;
 mod title;
+mod walk;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -44,6 +46,7 @@ use crate::i18n::tr;
 use crate::layout::{self, Frame, resist};
 use crate::meter;
 use crate::motion::Motion;
+use crate::pad;
 use crate::picture::{self, Picture};
 use crate::settings::Settings;
 use crate::state::{Page, State, View};
@@ -97,6 +100,7 @@ pub struct Screen {
     focus: FocusHandle,
     drag: Option<Drag>,
     /// Before the backend: it is told where the film was left.
+    spots: walk::Spots,
     playing: Option<film::Playing>,
     /// Media keys, and the screen that stays on. From the first film.
     desktop: Option<Desktop>,
@@ -257,6 +261,7 @@ impl Screen {
             browse: browse::Browse::default(),
             focus,
             drag: None,
+            spots: walk::Spots::default(),
             playing: None,
             desktop: None,
             preview: preview::Preview::default(),
@@ -344,7 +349,7 @@ impl Screen {
     fn session_ended(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
         (self.hello.ended, self.offline) = (Some(step), true);
         // The film has its own address: it goes on, and signing in comes after it.
-        if self.playing.is_some() {
+        if self.playing.is_some() && !self.state.mini {
             return cx.notify();
         }
         self.greet(step, window, cx);
@@ -505,6 +510,30 @@ impl Screen {
         slept
     }
 
+    /// What a game controller acts on.
+    pub(crate) fn place(&self) -> pad::Place {
+        match self.state.view {
+            View::Play if self.state.scenes || self.playing.as_ref().is_some_and(|p| p.menu.is_some()) => {
+                pad::Place::OverFilm
+            }
+            View::Play => pad::Place::Film,
+            View::End => pad::Place::OverFilm,
+            _ => pad::Place::Library { corner: self.state.mini },
+        }
+    }
+
+    /// The next page of the rail, or the one before.
+    pub(crate) fn turn_page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wake(cx) || !matches!(self.state.view, View::Home | View::Title) {
+            return;
+        }
+        let tab = if self.state.open { self.state.page.tab() } else { Page::Home.tab() };
+        let to = if forward { tab + 1 } else { tab.saturating_sub(1) };
+        if (Page::Home.tab()..=Page::Settings.tab()).contains(&to) {
+            self.go(Page::from_tab(to), window, cx);
+        }
+    }
+
     fn page_max(&self) -> f32 {
         let f = self.motion.frame;
         match self.state.page {
@@ -604,6 +633,9 @@ impl Screen {
         }
         self.pointer = event.position;
         self.wake(cx);
+        if self.spots.leave() {
+            cx.notify();
+        }
         if self.move_on_line(event.position, event.dragging(), cx) {
             return;
         }
@@ -844,6 +876,7 @@ impl Screen {
             "right" | "left" if scenes => self.walk_cards(key == "right", cx),
             "space" => self.toggle_play(window, cx),
             "f" => self.toggle_full(window, cx),
+            "r" => self.shrink_film(window, cx),
             // The rest is about the film alone.
             _ if scenes => return false,
             "right" => self.jump_said(film::JUMP, cx),
@@ -996,6 +1029,13 @@ impl Screen {
             }
             return cx.stop_propagation();
         }
+        if stroke.modifiers.control && self.state.mini && matches!(stroke.key.as_str(), "r" | "space") {
+            match stroke.key.as_str() {
+                "r" => self.grow_film(window, cx),
+                _ => self.toggle_play(window, cx),
+            }
+            return cx.stop_propagation();
+        }
         if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
             return;
         }
@@ -1060,6 +1100,8 @@ impl Screen {
             (View::Home, "right" | "left" | "down" | "up" | "enter") if self.state.page == Page::Requests => {
                 self.requests_key(&stroke.key, window, cx);
             }
+            (View::Home, key @ ("right" | "left" | "down" | "up" | "enter"))
+                if self.walks() && self.walk_page(key, window, cx) => {}
             (View::Home, "down") if !open => self.open(cx),
             (View::Home, "down") if self.state.page == Page::Settings => self.open_section(self.state.section + 1, cx),
             (View::Home, "up") if open && self.state.page == Page::Settings => {
@@ -1147,6 +1189,7 @@ impl Render for Screen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = Instant::now();
         ui::anim::start_frame(cx);
+        self.spots.start_frame();
         let now = ui::anim::now(cx);
         let reduced = cx.reduce_motion();
         let size = window.viewport_size();
@@ -1180,7 +1223,8 @@ impl Render for Screen {
         }
         let t = theme(cx);
         let black = self.motion.black.alpha();
-        let film = self.playing.as_ref().and_then(|p| p.picture()).or_else(|| self.preview.picture());
+        let film = self.playing.as_ref().filter(|_| !self.state.mini).and_then(|p| p.picture());
+        let film = film.or_else(|| self.preview.picture());
         // Under a film that comes in, the last picture stays whole. Over a still, it goes.
         let last = self.leaving.as_ref().map(|(picture, since)| {
             let gone = (since.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.);
@@ -1222,6 +1266,7 @@ impl Render for Screen {
             .children(self.player_controls(window, cx))
             .child(self.rail(cx))
             .children(self.back(cx))
+            .children(self.corner(cx))
             .children(self.quick_menu(window, cx))
             .children(self.find_panel(window, cx))
             .children(self.notice(window, cx))

@@ -216,6 +216,43 @@ fn the_controls_stay_while_a_menu_is_open(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_film_goes_on_in_the_corner(cx: &mut TestAppContext) {
+    let mut f = Film::start(cx);
+    f.act(|s, _, cx| s.seek(300., cx));
+    let key = f.see(|p| p.key.clone());
+    f.w.keys("r");
+    f.w.at(View::Title, false, Page::Home);
+    assert!(f.w.get(|s| s.state.mini));
+    // Something else is looked for, with the film still there.
+    f.w.keys("escape");
+    f.w.click("rail-2");
+    f.w.at(View::Home, true, Page::Films);
+    f.w.keys("ctrl-space");
+    assert!(f.see(|p| !p.on));
+    f.w.click("corner-toggle");
+    assert!(f.see(|p| p.on));
+    f.w.click("corner-film");
+    f.w.at(View::Play, false, Page::Films);
+    assert!(f.w.get(|s| !s.state.mini && s.library.titles[s.state.current].id == key));
+    assert_eq!(f.see(|p| p.position()), 300.);
+    // Back leads to its page, then to where it was looked for.
+    f.w.keys("escape");
+    f.w.at(View::Title, false, Page::Films);
+    f.w.keys("escape");
+    f.w.at(View::Home, true, Page::Films);
+}
+
+#[gpui::test]
+fn the_corner_closes_where_one_is(cx: &mut TestAppContext) {
+    let mut f = Film::start(cx);
+    f.w.keys("r escape");
+    f.w.click("rail-3");
+    f.w.click("corner-close");
+    f.w.at(View::Home, true, Page::Series);
+    assert!(f.w.get(|s| s.playing.is_none() && !s.state.mini));
+}
+
+#[gpui::test]
 fn keys_say_what_they_did(cx: &mut TestAppContext) {
     let mut f = Film::start(cx);
     crate::i18n::set_french(true);

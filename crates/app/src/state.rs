@@ -96,6 +96,8 @@ pub struct Strip {
 pub struct State {
     pub view: View,
     pub open: bool,
+    /// The film that plays is in the corner of the window.
+    pub mini: bool,
     /// The strip of scenes is up during playback.
     pub scenes: bool,
     /// The title in the picture.

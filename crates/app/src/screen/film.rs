@@ -135,7 +135,7 @@ pub(super) enum Search {
 
 pub(super) struct Playing {
     pub what: What,
-    engine: Option<Engine>,
+    pub engine: Option<Engine>,
     orders: Option<mpsc::UnboundedSender<Order>>,
     /// What the user wants, whatever the film does.
     pub on: bool,
@@ -212,8 +212,10 @@ pub(super) struct Playing {
     pub row: Option<usize>,
     pub menu_scroll: ScrollHandle,
     size: (u32, u32),
+    /// Its title in the library, or the series.
+    pub key: String,
     /// The window was made full for the film.
-    full: bool,
+    pub full: bool,
     launched: Option<Instant>,
     _tasks: Vec<Task<()>>,
 }
@@ -313,6 +315,7 @@ impl Playing {
             row: None,
             menu_scroll: ScrollHandle::new(),
             size: (0, 0),
+            key: String::new(),
             full: false,
             launched: Some(Instant::now()),
             _tasks: Vec::new(),
@@ -320,6 +323,11 @@ impl Playing {
     }
 
     /// Second of the film on screen, or being taken to.
+    /// The next size is given to mpv at once.
+    pub fn forget_size(&mut self) {
+        self.size = (0, 0);
+    }
+
     pub fn position(&self) -> f64 {
         self.seeking.unwrap_or(self.place.position)
     }
@@ -571,6 +579,11 @@ impl Screen {
 
     pub(super) fn play(&mut self, what: What, from: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
         (self.page.play, self.page.strip) = (false, false);
+        if self.state.mini && self.playing.as_ref().is_some_and(|p| p.what.id == what.id) {
+            self.grow_film(window, cx);
+            return from.into_iter().for_each(|at| self.seek(at, cx));
+        }
+        self.state.mini = false;
         self.close_over_film();
         let known = self.left.take().filter(|(id, _)| *id == what.id).map(|(_, at)| at);
         // Without a database, the library is all that says where it was left.
@@ -603,6 +616,7 @@ impl Screen {
             }
         };
         playing.place.position = from.unwrap_or(0.);
+        playing.key = self.library.titles.get(self.state.current).map(|t| t.id.clone()).unwrap_or_default();
         self.aspect = None;
         self.playing = Some(playing);
         self.state.view = View::Play;
@@ -1149,11 +1163,17 @@ impl Screen {
     /// Makes mpv render at the size of the picture at rest. Never while it moves: each change makes new buffers.
     fn size_film(&mut self, window: &Window) {
         let calm = self.playing.as_ref().is_some_and(|p| p.size == (0, 0) || p.shown.is_none());
-        let still = self.state.view == View::Play && !self.state.scenes && self.motion.picture_at_rest();
+        let still = match self.state.mini {
+            true => self.motion.corner_at_rest(),
+            false => self.state.view == View::Play && !self.state.scenes && self.motion.picture_at_rest(),
+        };
         if !calm && !still {
             return;
         }
-        let b = self.full_picture();
+        let b = match self.state.mini {
+            true => layout::corner(self.motion.frame, self.aspect()),
+            false => self.full_picture(),
+        };
         let Some(p) = &mut self.playing else { return };
         let scale = window.scale_factor();
         let size = ((b.w * scale).round() as u32, (b.h * scale).round() as u32);
@@ -1544,14 +1564,15 @@ impl Screen {
     pub(super) fn quit_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_over_film();
         let Some(mut p) = self.playing.take() else { return };
-        self.leaving = p.picture().map(|(picture, _)| (picture, Instant::now()));
+        let mini = std::mem::take(&mut self.state.mini);
+        self.leaving = p.picture().filter(|_| !mini).map(|(picture, _)| (picture, Instant::now()));
         let at = p.here().position;
         let share = at / p.place.duration.max(1.);
         let over = share >= OVER;
         if p.shown.is_some() {
             self.left = Some((p.what.id.clone(), if over { 0. } else { at }));
             // The button says so at once: the database is read again a little later.
-            let film = self.library.titles.get_mut(self.state.current).filter(|t| t.title == p.what.title);
+            let film = self.library.find(&p.key).and_then(|k| self.library.titles.get_mut(k));
             if let Some(film) = film.filter(|t| !t.is_series()) {
                 film.progress = if over { 0. } else { share as f32 };
                 film.seen |= over;
@@ -1564,11 +1585,13 @@ impl Screen {
         drop(p);
         self.flight = None;
         self.tell_desktop();
-        self.state.view = View::Title;
-        self.page.strip = false;
-        (self.state.scenes, self.state.hot_card) = (false, None);
-        self.motion.tune_picture(Tune::PICTURE);
-        window.focus(&self.focus, cx);
+        if !mini {
+            self.state.view = View::Title;
+            self.page.strip = false;
+            (self.state.scenes, self.state.hot_card) = (false, None);
+            self.motion.tune_picture(Tune::PICTURE);
+            window.focus(&self.focus, cx);
+        }
         // The server ended the session while the film was playing from what was already there.
         if let Some(step) = self.hello.ended {
             self.greet(step, window, cx);
@@ -1599,6 +1622,13 @@ impl Screen {
     /// Presents what follows. A film that has nothing after it goes on to its last image.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ended = self.playing.as_ref().is_some_and(|p| p.ended);
+        if self.state.mini {
+            // Nothing takes the place of what is being looked at.
+            if ended {
+                self.quit_film(window, cx);
+            }
+            return;
+        }
         if self.playing.as_ref().is_some_and(|p| p.sleep == Some(Sleep::End)) {
             // To its last image, and nothing after it.
             if ended {
@@ -1636,7 +1666,7 @@ impl Screen {
     fn what_next(&self) -> Option<Next> {
         let playing = self.playing.as_ref()?;
         let current = self.state.current;
-        let title = self.library.titles.get(current)?;
+        let title = self.library.titles.get(current).filter(|_| self.plays_here())?;
         if title.is_series() {
             let sheet = Some(&self.page.sheet).filter(|s| s.id == title.id)?;
             let at = sheet.episodes.iter().position(|e| e.id == playing.what.id)?;
@@ -1874,6 +1904,7 @@ impl Screen {
         let (orders, asked) = mpsc::unbounded_channel();
         let mut playing = Playing::new(what);
         (playing.orders, playing.loaded, playing.shown) = (Some(orders), true, Some(Instant::now()));
+        playing.key = self.library.titles[self.state.current].id.clone();
         self.playing = Some(playing);
         self.state.view = View::Play;
         self.last_input = Instant::now();

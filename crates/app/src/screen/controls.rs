@@ -211,6 +211,14 @@ impl Screen {
             ))
             .child(self.volume(p, cx))
             .child(self.control(
+                "corner",
+                "corner",
+                (tr("Réduire", "Shrink"), "R"),
+                false,
+                |s, w, cx| s.shrink_film(w, cx),
+                cx,
+            ))
+            .child(self.control(
                 "full",
                 if full { "min" } else { "max" },
                 (whole, "F"),

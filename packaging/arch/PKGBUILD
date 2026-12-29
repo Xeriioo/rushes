@@ -5,8 +5,8 @@ pkgrel=1
 pkgdesc='Films and series, from Silo and from this PC'
 arch=(x86_64)
 license=(AGPL-3.0-or-later)
-depends=(fontconfig freetype2 glibc hicolor-icon-theme libgcc libglvnd libstdc++ libva libxkbcommon mesa mpv vulkan-driver
-  vulkan-icd-loader wayland)
+depends=(fontconfig freetype2 glibc hicolor-icon-theme libgcc libglvnd libstdc++ libva libxkbcommon mesa mpv
+  systemd-libs vulkan-driver vulkan-icd-loader wayland)
 makedepends=(clang cmake mold rustup wayland-protocols)
 optdepends=('org.freedesktop.secrets: stay signed in'
   'xdg-desktop-portal: keep the screen on while a film plays'

@@ -130,7 +130,14 @@ impl Screen {
     fn to_preview(&self, cx: &Context<Self>) -> Option<(String, String, Source, f64)> {
         let seen = matches!(self.state.view, View::Home | View::Title) && !self.state.open;
         let away = self.preview.away.is_some_and(|since| since.elapsed() > AWAY);
-        if !seen || away || self.preview.battery || !self.settings.animate || cx.reduce_motion() {
+        // The film in the corner has the only mpv, and the eyes.
+        if self.playing.is_some()
+            || !seen
+            || away
+            || self.preview.battery
+            || !self.settings.animate
+            || cx.reduce_motion()
+        {
             return None;
         }
         let title = self.library.titles.get(self.state.current)?;

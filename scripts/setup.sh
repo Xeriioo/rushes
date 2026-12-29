@@ -8,7 +8,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommen
   libmpv-dev mpv ffmpeg \
   libegl-dev libgbm-dev libdrm-dev libva-dev libvulkan-dev \
   libwayland-dev wayland-protocols libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
-  libfontconfig-dev libfreetype-dev libdbus-1-dev libsqlite3-dev \
+  libfontconfig-dev libfreetype-dev libdbus-1-dev libsqlite3-dev libudev-dev \
   mesa-vulkan-drivers intel-media-va-driver \
   sway grim wtype imagemagick vainfo vulkan-tools playerctl
 

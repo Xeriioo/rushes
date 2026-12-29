@@ -566,3 +566,27 @@ fn the_files_of_this_pc_join_the_library(cx: &mut TestAppContext) {
     w.until("the list is empty", |s| s.local.names().is_empty());
     assert!(film.exists() && odd.exists());
 }
+
+#[gpui::test]
+fn the_arrows_reach_every_picture(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    // The first line of a front page, along it, and into the page of a title.
+    w.click("rail-2");
+    w.keys("down right");
+    let at = w.get(|s| s.spots.at());
+    assert!(at.is_some());
+    w.keys("down");
+    assert_ne!(w.get(|s| s.spots.at()), at);
+    w.keys("up");
+    w.keys("enter");
+    w.at(View::Title, false, Page::Films);
+    w.keys("escape");
+    w.at(View::Home, true, Page::Films);
+    // Above the first line, there is the way out.
+    w.keys("up up up up up up");
+    w.at(View::Home, false, Page::Home);
+    // The pages of the rail, for a controller.
+    w.screen.update_in(w.cx, |s, window, cx| s.turn_page(true, window, cx));
+    w.at(View::Home, true, Page::Films);
+    assert_eq!(w.get(Screen::place), crate::pad::Place::Library { corner: false });
+}

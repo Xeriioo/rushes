@@ -11,6 +11,7 @@ artwork.workspace = true
 ashpd.workspace = true
 env_logger.workspace = true
 flume.workspace = true
+gilrs.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 jiff.workspace = true

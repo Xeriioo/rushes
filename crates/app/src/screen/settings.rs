@@ -535,7 +535,7 @@ pub(super) type Shortcut = (Words, &'static [Words]);
 const EVERYWHERE: [Shortcut; 1] = [(("Rechercher partout", "Search everywhere"), &[("Ctrl", "Ctrl"), ("K", "K")])];
 
 /// The keys of the player.
-pub(super) const FILM_KEYS: [Shortcut; 16] = [
+pub(super) const FILM_KEYS: [Shortcut; 17] = [
     (("Lecture, pause", "Play, pause"), &[("Espace", "Space")]),
     (("Reculer, avancer de 10 s", "Back, forward 10 s"), &[("←", "←"), ("→", "→")]),
     (("Image par image", "Frame by frame"), &[(",", ","), (".", ".")]),
@@ -551,6 +551,7 @@ pub(super) const FILM_KEYS: [Shortcut; 16] = [
     (("Réglages", "Settings"), &[("S", "S")]),
     (("Infos", "Info"), &[("I", "I")]),
     (("Plein écran", "Full screen"), &[("F", "F")]),
+    (("Réduire dans un coin", "Shrink to a corner"), &[("R", "R")]),
     (("Raccourcis", "Shortcuts"), &[("?", "?")]),
 ];
 
