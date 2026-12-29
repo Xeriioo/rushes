@@ -353,16 +353,7 @@ impl Screen {
             .opacity(open.clamp(0., 1.))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .h(px(44.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .medium(16.)
-                    .child(tr("Raccourcis", "Shortcuts"))
-                    .child(key_cap(&("?", "?"), true, cx)),
-            )
+            .child(div().h(px(44.)).flex().items_center().medium(16.).child(tr("Raccourcis", "Shortcuts")))
             .child(div().flex().gap(px(44.)).child(column(first)).child(column(second)));
         Some(panel.into_any_element())
     }
@@ -375,7 +366,7 @@ impl Screen {
             return None;
         }
         let bottom = self.motion.frame.h - self.settings.style.bottom(self.sight());
-        Some(self.letters("film-line", Self::sample_text(), bottom, shown, window, cx))
+        Some(self.letters("film-line", Self::short_sample(), bottom, shown, window, cx))
     }
 
     /// The images of the film around the pointer.

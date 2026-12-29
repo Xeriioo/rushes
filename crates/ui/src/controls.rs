@@ -211,8 +211,7 @@ impl Segments {
 }
 
 /// Width of a line of text.
-pub fn text_width(text: &SharedString, family: &'static str, weight: FontWeight, size: f32, window: &Window) -> f32 {
-    let font = gpui::Font { weight, ..gpui::font(family) };
+pub fn text_width(text: &SharedString, font: gpui::Font, size: f32, window: &Window) -> f32 {
     let run = gpui::TextRun {
         len: text.len(),
         font,
@@ -229,11 +228,9 @@ impl RenderOnce for Segments {
         const PAD: f32 = 13.;
         const SIZE: f32 = 14.;
         let t = if self.over { Theme::dark() } else { theme(cx) };
-        let widths: Vec<f32> = self
-            .items
-            .iter()
-            .map(|text| (text_width(text, crate::theme::SANS, FontWeight::MEDIUM, SIZE, window) + 2. * PAD).ceil())
-            .collect();
+        let font = gpui::Font { weight: FontWeight::MEDIUM, ..gpui::font(crate::theme::SANS) };
+        let widths: Vec<f32> =
+            self.items.iter().map(|text| (text_width(text, font.clone(), SIZE, window) + 2. * PAD).ceil()).collect();
         let selected = self.selected.min(self.items.len().saturating_sub(1));
         let x: f32 = widths[..selected].iter().sum();
         let id = |part: &str| SharedString::from(format!("{}-{part}", self.id));
