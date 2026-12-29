@@ -1,6 +1,6 @@
 //! Reading folders: the videos, and the files that go with them. Read only.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
@@ -81,17 +81,20 @@ pub(crate) struct Walk {
     pub missing: Vec<PathBuf>,
     pub broken: Vec<PathBuf>,
     pub unreadable: Vec<PathBuf>,
-    /// Chosen folders without a single entry: what an unmounted disk leaves behind.
-    pub empty: Vec<PathBuf>,
+    /// Folders without a single entry.
+    pub empty: BTreeSet<PathBuf>,
+    /// Folders below a chosen one that are on another device than their parent: disks and shares mounted there.
+    pub mounts: BTreeSet<PathBuf>,
     pub cancelled: bool,
 }
 
 pub(crate) fn walk(chosen: &[PathBuf], cancel: &AtomicBool) -> Walk {
     let mut walk = Walk::default();
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    // Each folder to read, and the device of its parent.
+    let mut queue: VecDeque<(PathBuf, Option<u64>)> = VecDeque::new();
     for root in chosen {
         match fs::metadata(root) {
-            Ok(meta) if meta.is_dir() => queue.push_back(root.clone()),
+            Ok(meta) if meta.is_dir() => queue.push_back((root.clone(), None)),
             Ok(_) => walk.missing.push(root.clone()),
             Err(e) if e.kind() == ErrorKind::PermissionDenied => walk.unreadable.push(root.clone()),
             Err(_) => walk.missing.push(root.clone()),
@@ -99,25 +102,30 @@ pub(crate) fn walk(chosen: &[PathBuf], cancel: &AtomicBool) -> Walk {
     }
     // Links wait until the real folders are done, so that a file keeps its real path. Each folder is read once:
     // that ends loops, and folders chosen inside one another.
-    let mut links: VecDeque<PathBuf> = VecDeque::new();
+    let mut links: VecDeque<(PathBuf, Option<u64>)> = VecDeque::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
-    while let Some(path) = queue.pop_front().or_else(|| links.pop_front()) {
+    while let Some((path, parent)) = queue.pop_front().or_else(|| links.pop_front()) {
         if cancel.load(Ordering::Relaxed) {
             walk.cancelled = true;
             break;
         }
+        let mut device = None;
         let listing = fs::metadata(&path).and_then(|meta| {
+            device = Some(meta.dev());
             let new = seen.insert((meta.dev(), meta.ino()));
-            if new { list(&path).map(Some) } else { Ok(None) }
+            if new { list(&path, chosen.contains(&path)).map(Some) } else { Ok(None) }
         });
+        if parent.is_some() && parent != device && device.is_some() {
+            walk.mounts.insert(path.clone());
+        }
         match listing {
             Ok(Some(listing)) => {
                 for (inside, link) in listing.inside {
-                    if link { links.push_back(inside) } else { queue.push_back(inside) }
+                    if link { links.push_back((inside, device)) } else { queue.push_back((inside, device)) }
                 }
                 walk.broken.extend(listing.broken);
-                if listing.empty && chosen.contains(&path) {
-                    walk.empty.push(path.clone());
+                if listing.empty {
+                    walk.empty.insert(path.clone());
                 }
                 if listing.partly_read {
                     walk.unreadable.push(path.clone());
@@ -134,7 +142,8 @@ pub(crate) fn walk(chosen: &[PathBuf], cancel: &AtomicBool) -> Walk {
     walk
 }
 
-pub(crate) fn list(path: &Path) -> std::io::Result<Listing> {
+/// `chosen` says that the user chose this folder: it is not the folder of one film.
+pub(crate) fn list(path: &Path, chosen: bool) -> std::io::Result<Listing> {
     let mut listing = Listing { empty: true, ..Listing::default() };
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
@@ -191,20 +200,12 @@ pub(crate) fn list(path: &Path) -> std::io::Result<Listing> {
     let of_a_work =
         !listing.folder.videos.is_empty() || folders.iter().any(|f| crate::names::season_of(&f.0).is_some());
     for (name, path, link) in folders {
-        let extras = matches!(
-            name.as_str(),
-            "trailers"
-                | "trailer"
-                | "extras"
-                | "featurettes"
-                | "behind the scenes"
-                | "deleted scenes"
-                | "interviews"
-                | "scenes"
-                | "shorts"
-                | "other"
-                | "bonus"
-        );
+        let extras = match name.as_str() {
+            "trailers" | "trailer" | "extras" | "featurettes" | "behind the scenes" | "deleted scenes" => true,
+            // A folder of films may well be called like this.
+            "interviews" | "scenes" | "shorts" | "other" | "bonus" => !chosen,
+            _ => false,
+        };
         if name == "sample" || name == "samples" || (extras && of_a_work) {
             continue;
         }

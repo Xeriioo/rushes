@@ -221,7 +221,10 @@ impl Tmdb {
         let short = key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit());
         let key = if short { Key::Short(key.to_owned()) } else { Key::Token(key.to_owned()) };
         let base = Url::parse(host).ok().filter(|u| u.has_host()).ok_or(Error::Address)?;
+        // No redirect: the service makes none, and following one could hand the key to another address.
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
             .build()

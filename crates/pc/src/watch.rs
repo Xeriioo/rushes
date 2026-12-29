@@ -26,12 +26,10 @@ pub enum WatchError {
     Other(String),
 }
 
-impl From<notify::Error> for WatchError {
-    fn from(error: notify::Error) -> Self {
-        match error.kind {
-            ErrorKind::MaxFilesWatch => Self::Limit,
-            _ => Self::Other(error.to_string()),
-        }
+fn failure(error: notify::Error) -> WatchError {
+    match error.kind {
+        ErrorKind::MaxFilesWatch => WatchError::Limit,
+        _ => WatchError::Other(error.to_string()),
     }
 }
 
@@ -59,9 +57,9 @@ pub fn watch(folders: &[PathBuf], changed: impl Fn() + Send + 'static) -> Result
     };
     // Not the openings: the scan itself reads these files.
     let config = Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
-    let mut inner = notify::RecommendedWatcher::new(handle, config)?;
+    let mut inner = notify::RecommendedWatcher::new(handle, config).map_err(failure)?;
     for folder in folders {
-        match inner.watch(folder, RecursiveMode::Recursive).map_err(WatchError::from) {
+        match inner.watch(folder, RecursiveMode::Recursive).map_err(failure) {
             Ok(()) => {}
             Err(WatchError::Limit) => {
                 log::warn!("{}", WatchError::Limit);
@@ -114,7 +112,9 @@ fn signal(roots: &[PathBuf], event: &Event) -> Option<Signal> {
         }
         // Renames and the rest may be about a folder, whose name can look like anything.
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_) => {
-            paths.any(|p| known(p) || !p.is_file()).then_some(Signal::Changed)
+            // Not `.tmp`: should the index lie in a watched folder, writing it must not ask for another scan.
+            let folder = |p: &Path| !p.is_file() && extension(p).as_deref() != Some("tmp");
+            paths.any(|p| known(p) || folder(p)).then_some(Signal::Changed)
         }
         _ => None,
     }
@@ -183,8 +183,15 @@ mod tests {
         assert_eq!(read(created, "/home/.media/.Sintel.mkv.Xyz"), None);
         assert_eq!(read(created, "/home/.media/.cache/x.mkv"), None);
         assert_eq!(read(renamed, "/home/.media/Night.Harbour.S01.WEB-DL"), Some(Signal::Changed));
+        assert_eq!(read(renamed, "/home/.media/index.json.12-0.tmp"), None);
         let overflow = Event::new(EventKind::Other).set_flag(Flag::Rescan);
         assert_eq!(signal(&roots, &overflow), Some(Signal::Changed));
+    }
+
+    #[test]
+    fn the_limit_is_told_apart() {
+        let limit = notify::Error::new(ErrorKind::MaxFilesWatch);
+        assert!(matches!(failure(limit), WatchError::Limit));
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub struct Index {
     path: PathBuf,
     matches_path: PathBuf,
     folders: Vec<PathBuf>,
+    /// Mount points seen below the folders: an unplugged disk may leave nothing of them.
+    mounts: BTreeSet<PathBuf>,
     videos: BTreeMap<PathBuf, Entry>,
     answers: BTreeMap<String, Cached>,
     matches: BTreeMap<PathBuf, Match>,
@@ -81,6 +83,7 @@ impl Index {
             path,
             matches_path,
             folders: data.folders.into_iter().map(|p| p.0).collect(),
+            mounts: data.mounts.into_iter().map(|p| p.0).collect(),
             videos: data.videos.into_iter().map(|e| (e.path.0.clone(), e)).collect(),
             answers: data.answers,
             matches: matches.into_iter().map(|m| (m.path.0.clone(), m)).collect(),
@@ -102,9 +105,20 @@ impl Index {
         }
         report.missing = walk.missing;
         report.unreadable = walk.unreadable;
-        // An empty mount point is an unplugged disk, not a folder the user emptied.
-        let held = |root: &PathBuf| self.videos.keys().any(|p| p.starts_with(root));
-        report.missing.extend(walk.empty.into_iter().filter(held));
+        // What an unplugged disk leaves behind: a chosen folder or a mount point that is empty, or a mount point that
+        // is gone. A folder the user emptied or removed elsewhere is forgotten.
+        let emptied = walk.empty.iter().filter(|p| folders.contains(p) || self.mounts.contains(*p));
+        let gone = self.mounts.iter().filter(|m| !m.exists() && folders.iter().any(|f| m.starts_with(f)));
+        let unplugged: BTreeSet<&PathBuf> =
+            emptied.chain(gone).filter(|root| self.videos.keys().any(|p| p.starts_with(root))).collect();
+        // Parents come first: what is inside a missing folder is not named again.
+        for root in unplugged {
+            if !report.missing.iter().any(|p| root.starts_with(p)) {
+                report.missing.push(root.clone());
+            }
+        }
+        let mut mounts = walk.mounts;
+        mounts.extend(self.mounts.iter().filter(|m| report.missing.iter().any(|p| m.starts_with(p))).cloned());
 
         let found: HashSet<&Path> = walk.folders.values().flat_map(|f| &f.videos).map(|v| v.path.as_path()).collect();
         // A link into an unplugged disk keeps what it led to, like a chosen folder that is not there.
@@ -161,7 +175,7 @@ impl Index {
                     series: series_folder(dir, &chosen).map(|s| (s, walk.folders.get(s))),
                     chosen: chosen.contains(dir.as_path()),
                 };
-                let cache = self.videos.get(&video.path).map(|e| e.nfo.as_slice()).unwrap_or_default();
+                let cache = self.videos.get(&video.path).and_then(|e| e.nfo.as_ref());
                 let entry = describe(video, &context, &mut shows, cache, minutes, added);
                 videos.insert(video.path.clone(), entry);
             }
@@ -183,6 +197,7 @@ impl Index {
 
         self.videos = videos;
         self.folders = folders.to_vec();
+        self.mounts = mounts;
         self.save()?;
         if followed {
             self.save_matches()?;
@@ -197,6 +212,7 @@ impl Index {
 
     /// One file, opened from the file manager or dropped on the window, without taking its folder in. Blocks.
     pub fn describe(&self, path: &Path, probe: &dyn Fn(&Path) -> Option<Probe>) -> Result<Video, Error> {
+        let path = &absolute(path);
         let meta = fs::metadata(path).map_err(|source| Error::Io { path: path.into(), source })?;
         if !meta.is_file() {
             return Err(Error::NotAFile(path.into()));
@@ -204,11 +220,11 @@ impl Index {
         let name = path.file_name().map(walk::lower).unwrap_or_default();
         let video = VideoFile { path: path.into(), key: walk::stem(&name).to_owned(), stamp: Stamp::of(&meta) };
         let dir = path.parent().unwrap_or(Path::new("/"));
-        let list = |dir: &Path| walk::list(dir).map(|l| l.folder).unwrap_or_default();
+        let chosen: HashSet<&Path> = self.folders.iter().map(PathBuf::as_path).collect();
+        let list = |dir: &Path| walk::list(dir, chosen.contains(dir)).map(|l| l.folder).unwrap_or_default();
         let folder = list(dir);
         let mut keys: HashSet<&str> = folder.videos.iter().map(|v| v.key.as_str()).collect();
         keys.insert(&video.key);
-        let chosen: HashSet<&Path> = self.folders.iter().map(PathBuf::as_path).collect();
         let series = series_folder(dir, &chosen);
         let above = series.filter(|s| *s != dir).map(list);
         let context = Context {
@@ -224,7 +240,7 @@ impl Index {
             Some(e) => (e.minutes, e.added),
             None => (probe(path).map(|p| p.minutes), now()),
         };
-        let entry = describe(&video, &context, &mut Shows::default(), &[], minutes, added);
+        let entry = describe(&video, &context, &mut Shows::default(), None, minutes, added);
         let renamed = || self.matches.values().find(|m| m.stamp == video.stamp && !m.path.0.exists());
         Ok(self.present(&entry, self.matches.get(path).or_else(renamed)))
     }
@@ -235,6 +251,7 @@ impl Index {
         if work.title.is_empty() {
             return Err(Error::NoTitle);
         }
+        let path = &absolute(path);
         let stamp = Stamp::read(path)
             .or_else(|| self.videos.get(path).map(|e| e.stamp))
             .ok_or_else(|| Error::NotAFile(path.into()))?;
@@ -243,7 +260,7 @@ impl Index {
     }
 
     pub fn remove_match(&mut self, path: &Path) -> Result<(), Error> {
-        match self.matches.remove(path) {
+        match self.matches.remove(&absolute(path)) {
             Some(_) => self.save_matches(),
             None => Ok(()),
         }
@@ -304,6 +321,7 @@ impl Index {
         let data = Borrowed {
             version: VERSION,
             folders: self.folders.iter().cloned().map(RawPath).collect(),
+            mounts: self.mounts.iter().cloned().map(RawPath).collect(),
             videos: self.videos.values().collect(),
             answers: &self.answers,
         };
@@ -313,6 +331,11 @@ impl Index {
     fn save_matches(&self) -> Result<(), Error> {
         write(&self.matches_path, &Matches { version: VERSION, matches: self.matches.values().cloned().collect() })
     }
+}
+
+/// The command line may give a path relative to the current folder.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.into())
 }
 
 fn chosen_work(entry: &Entry, hand: Option<&Match>) -> (Work, Source) {
@@ -372,7 +395,7 @@ fn follow(
             ([one], _) | (_, [one]) => Some((*one).clone()),
             _ => None,
         };
-        // The file at this path is still there under another name only if it is gone from here.
+        // A file that is still at its path, only not listed, keeps its match.
         if let Some(target) = target.filter(|_| here(path).is_some() || !path.exists()) {
             taken.insert(target.clone());
             moves.push((path.clone(), target));
@@ -436,7 +459,7 @@ fn describe(
     video: &VideoFile,
     context: &Context<'_>,
     shows: &mut Shows,
-    cache: &[NfoCache],
+    cache: Option<&NfoCache>,
     minutes: Option<f32>,
     added: u64,
 ) -> Entry {
@@ -454,7 +477,7 @@ fn describe(
     let own_path = folder.files.get(&own_name).or_else(|| folder.files.get("movie.nfo").filter(|_| alone));
     let own = own_path.and_then(|path| {
         let stamp = Stamp::read(path)?;
-        let cached = cache.iter().find(|c| c.path.0 == *path && c.stamp == stamp);
+        let cached = cache.filter(|c| c.path.0 == *path && c.stamp == stamp);
         let nfo = cached.map(|c| c.nfo.clone()).or_else(|| nfo::read(path))?;
         own_cache = Some(NfoCache { path: RawPath(path.clone()), stamp, nfo: nfo.clone() });
         Some(nfo)
@@ -535,7 +558,7 @@ fn describe(
         poster: poster.map(RawPath),
         backdrop: backdrop.map(RawPath),
         thumb: thumb.map(RawPath),
-        nfo: own_cache.into_iter().collect(),
+        nfo: own_cache,
         work,
         episode,
         by,
@@ -652,7 +675,7 @@ struct Entry {
     poster: Option<RawPath>,
     backdrop: Option<RawPath>,
     thumb: Option<RawPath>,
-    nfo: Vec<NfoCache>,
+    nfo: Option<NfoCache>,
     /// What the files say. TMDB and hand matches are laid over it when read.
     work: Work,
     episode: Option<Episode>,
@@ -681,6 +704,7 @@ trait Versioned {
 struct Data {
     version: u32,
     folders: Vec<RawPath>,
+    mounts: Vec<RawPath>,
     videos: Vec<Entry>,
     answers: BTreeMap<String, Cached>,
 }
@@ -690,6 +714,7 @@ struct Data {
 struct Borrowed<'a> {
     version: u32,
     folders: Vec<RawPath>,
+    mounts: Vec<RawPath>,
     videos: Vec<&'a Entry>,
     answers: &'a BTreeMap<String, Cached>,
 }
@@ -709,5 +734,43 @@ impl Versioned for Data {
 impl Versioned for Matches {
     fn version(&self) -> u32 {
         self.version
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real mount cannot be made in a test: the index is told that this folder was one.
+    #[test]
+    fn a_disk_unplugged_below_a_chosen_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("films");
+        let disk = root.join("disk");
+        let film = disk.join("Sintel (2010).mkv");
+        fs::create_dir_all(&disk).unwrap();
+        // Without the disk, the chosen folder is still not empty.
+        fs::write(root.join("notes.txt"), "x").unwrap();
+        let mut index = Index::open(temp.path().join("index")).unwrap();
+        let mut scan = |mounted: bool| {
+            if mounted {
+                index.mounts.insert(disk.clone());
+            }
+            let report = index.scan(std::slice::from_ref(&root), &|_| None, &AtomicBool::new(false)).unwrap();
+            (report.missing, index.videos().iter().map(|v| v.absent).collect::<Vec<_>>())
+        };
+
+        fs::write(&film, "film").unwrap();
+        File::options().write(true).open(&film).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        assert_eq!(scan(false), (vec![], vec![false]));
+
+        // The mount point stays, empty.
+        fs::remove_file(&film).unwrap();
+        assert_eq!(scan(true), (vec![disk.clone()], vec![true]));
+
+        // It goes away with the disk, and stays known until the disk comes back.
+        fs::remove_dir(&disk).unwrap();
+        assert_eq!(scan(false), (vec![disk.clone()], vec![true]));
+        assert_eq!(scan(false), (vec![disk.clone()], vec![true]));
     }
 }
