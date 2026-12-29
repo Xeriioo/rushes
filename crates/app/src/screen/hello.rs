@@ -168,7 +168,11 @@ impl Screen {
                 this.hello.busy = false;
                 match answer {
                     Some(Ok(answer)) => then(this, answer, window, cx),
-                    Some(Err(error)) => this.hello.problem = Some(explain(&error)),
+                    Some(Err(error)) => {
+                        this.hello.problem = Some(explain(&error));
+                        // The next try is typed over this one.
+                        this.hello.password.update(cx, |field, cx| field.select_all(cx));
+                    }
                     None => {}
                 }
                 cx.notify();

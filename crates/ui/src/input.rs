@@ -69,6 +69,13 @@ impl TextField {
         cx.notify();
     }
 
+    /// Selects everything, so that typing replaces it.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected = 0..self.text.len();
+        self.reversed = false;
+        cx.notify();
+    }
+
     pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
         self.placeholder = placeholder.into();
     }
@@ -167,11 +174,7 @@ impl TextField {
                 }
                 self.replace_text_in_range(None, "", window, cx);
             }
-            "a" if control => {
-                self.selected = 0..self.text.len();
-                self.reversed = false;
-                cx.notify();
-            }
+            "a" if control => self.select_all(cx),
             "c" | "x" if control => {
                 if !self.selected.is_empty() && !self.secret {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.selected.clone()].to_string()));
