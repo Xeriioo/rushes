@@ -9,7 +9,7 @@ use gpui::{AnyElement, ClipboardItem, Context, KeyDownEvent, MouseButton, Task, 
 use library::Title;
 use library::text::clock;
 use silo::Error;
-use silo::together::{Deed, Guests, Heard, Invite, Over, Room, Rooms, Say};
+use silo::together::{Deed, Guests, Heard, Invite, Moment, Over, Room, Rooms, Say};
 use silo::types::{RoomPhase, RoomPlayback, WatchDetail, WatchTogetherRoomMember, WatchTogetherRoomSnapshot};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use ui::anim::use_spring;
@@ -296,7 +296,7 @@ impl Screen {
             }
         });
         self.together.party = Some(Party {
-            sync: Together::new(seen),
+            sync: Together::new(seen, Moment::now()),
             room,
             says,
             what: None,
@@ -370,7 +370,7 @@ impl Screen {
             Heard::Did { who, what } => deed = Some((who.clone(), *what)),
             _ => {}
         }
-        party.sync.hear(heard);
+        party.sync.hear(heard, Moment::now());
         if let Some((who, what)) = deed.filter(|_| self.playing.as_ref().is_some_and(|p| p.shared)) {
             let (icon, text) = match what {
                 Deed::Joined => ("people", format!("{who} {}", tr("arrive", "joined"))),
@@ -463,7 +463,7 @@ impl Screen {
         let room = &party.sync.room;
         party.opened = Some(room.selection_revision);
         let shared = Shared { file: room.selected_file_id.clone(), on: room.playback_state == RoomPlayback::Playing };
-        let from = party.sync.place(Instant::now());
+        let from = party.sync.place(Moment::now());
         // Another session than the one the room knows.
         party.sync.close();
         let title = party.key.as_ref().and_then(|key| self.library.find(key));
@@ -488,8 +488,8 @@ impl Screen {
         if let Some(session) = p.load.as_ref().and_then(|l| l.session.as_deref()) {
             party.sync.open(session);
         }
-        let (now, before) = (Instant::now(), p.wanted);
-        let here = p.beside_others(now);
+        let (now, before) = (Moment::now(), p.wanted);
+        let here = p.beside_others(now.at);
         let acts = party.sync.step(&here, now);
         if let Some(to) = party.then {
             match party.sync.ask(Want::Seek(to), &here, now) {
@@ -559,9 +559,9 @@ impl Screen {
     }
 
     fn ask_room_for(&mut self, want: Want) -> Answer {
-        let now = Instant::now();
+        let now = Moment::now();
         let Some((party, p)) = self.together.party.as_mut().zip(self.playing.as_ref()) else { return Answer::Alone };
-        party.sync.ask(want, &p.beside_others(now), now)
+        party.sync.ask(want, &p.beside_others(now.at), now)
     }
 
     /// Says who may do this.
@@ -621,7 +621,7 @@ impl Screen {
                 let Some(party) = this.together.party.as_mut().filter(|p| Arc::ptr_eq(&p.room, &room)) else { return };
                 let error = match answer {
                     Ok(seen) => {
-                        party.sync.update(seen);
+                        party.sync.update(seen, Moment::now());
                         None
                     }
                     Err(error) => Some(error),

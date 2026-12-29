@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::{SinkExt, StreamExt};
 use jiff::Timestamp;
@@ -39,6 +39,8 @@ const WAITS: [Duration; 4] =
     [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5)];
 /// A connection that lasted this long was a good one: the next loss is a new one.
 const SETTLED: Duration = Duration::from_secs(5);
+/// Seconds the two clocks of this PC may part by before it is said to have slept.
+const SLEPT: f64 = 1.;
 
 /// What one profile may do with rooms on this server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,6 +131,9 @@ pub enum Say {
     },
     /// Plays from where the host had left the title.
     PartyStart { resume: bool },
+    /// Asks again what time it is there: ours stopped for a while.
+    #[serde(rename = "ping")]
+    Time,
 }
 
 /// Where a member is.
@@ -191,21 +196,60 @@ pub enum Heard {
     Refused,
 }
 
-/// Reads the clock of the server on ours, which nobody sets back.
+/// An instant on both clocks of this PC: the one that nobody sets, and stops while the PC sleeps, and the one that goes
+/// on meanwhile, and that anybody can set.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    pub at: Instant,
+    pub wall: SystemTime,
+}
+
+impl Moment {
+    pub fn now() -> Self {
+        Self { at: Instant::now(), wall: SystemTime::now() }
+    }
+
+    /// Whether the PC was awake from `before` to this one. A clock that was set looks the same as a sleep.
+    pub fn follows(&self, before: &Self) -> bool {
+        let steady = self.at.saturating_duration_since(before.at).as_secs_f64();
+        let wall = match self.wall.duration_since(before.wall) {
+            Ok(went) => went.as_secs_f64(),
+            Err(back) => -back.duration().as_secs_f64(),
+        };
+        (wall - steady).abs() <= SLEPT
+    }
+}
+
+impl std::ops::Add<Duration> for Moment {
+    type Output = Self;
+
+    fn add(self, wait: Duration) -> Self {
+        Self { at: self.at + wait, wall: self.wall + wait }
+    }
+}
+
+/// Reads the clock of the server on ours, for as long as this PC stays awake.
 #[derive(Clone, Copy, Debug)]
 pub struct ServerClock {
     zero: Instant,
     /// What the server said at `zero`.
     offset: f64,
+    read: Moment,
 }
 
 impl ServerClock {
-    pub fn new(zero: Instant, offset: f64) -> Self {
-        Self { zero, offset }
+    /// `read` is when the server was last heard.
+    pub fn new(zero: Instant, offset: f64, read: Moment) -> Self {
+        Self { zero, offset, read }
     }
 
     pub fn at(&self, now: Instant) -> f64 {
         self.offset + now.saturating_duration_since(self.zero).as_secs_f64()
+    }
+
+    /// False after a sleep: it is late by as much.
+    pub fn holds(&self, now: &Moment) -> bool {
+        now.follows(&self.read)
     }
 }
 
@@ -406,6 +450,10 @@ impl Room {
                         let _ = tokio::time::timeout(SETTLED, socket.close(None)).await;
                         return Ok(End::Over(Over::Left));
                     };
+                    if say == Say::Time {
+                        next_ping = tokio::time::Instant::now();
+                        continue;
+                    }
                     let mut frame = serde_json::to_value(&say).map_err(|error| Error::Unexpected(error.to_string()))?;
                     if let Say::PartyStart { .. } = say {
                         frame["request_id"] = uuid()?.into();
@@ -416,7 +464,7 @@ impl Room {
                     continue;
                 }
                 () = tokio::time::sleep_until(next_ping) => {
-                    let ping = json!({ "type": "ping", "client_sent_at": clock.send(Instant::now()) });
+                    let ping = json!({ "type": "ping", "client_sent_at": clock.send(Moment::now()) });
                     if socket.send(Message::text(ping.to_string())).await.is_err() {
                         return Ok(End::Later);
                     }
@@ -516,7 +564,7 @@ fn read(text: &str, clock: &mut Clock) -> Option<Frame> {
         })),
         Raw::Pong { client_sent_at, server_received_at, server_sent_at } => {
             let (came, left) = (seconds(&server_received_at)?, seconds(&server_sent_at)?);
-            Frame::Heard(Heard::Clock(clock.hear(&client_sent_at, Instant::now(), came, left)?))
+            Frame::Heard(Heard::Clock(clock.hear(&client_sent_at, Moment::now(), came, left)?))
         }
         Raw::RoomClosed { reason } if reason.as_deref() == Some("host_left") => Frame::Over(Over::HostLeft),
         Raw::RoomClosed { .. } => Frame::Over(Over::Ended),
@@ -537,31 +585,51 @@ const TOLERANCE: f64 = 0.05;
 /// What time it is on the server, from the journeys of small messages. The quickest one is the least wrong.
 struct Clock {
     zero: Instant,
-    sent: Option<(u32, Instant)>,
+    sent: Option<(u32, Moment)>,
     serial: u32,
+    /// When a sample was last taken.
+    last: Option<Moment>,
+    asked: u32,
     /// Length of the journey and offset, in seconds.
     samples: VecDeque<(f64, f64)>,
 }
 
 impl Clock {
     fn new() -> Self {
-        Self { zero: Instant::now(), sent: None, serial: 0, samples: VecDeque::new() }
+        Self { zero: Instant::now(), sent: None, serial: 0, last: None, asked: 0, samples: VecDeque::new() }
     }
 
     /// Names a message that leaves now.
-    fn send(&mut self, now: Instant) -> String {
+    fn send(&mut self, now: Moment) -> String {
+        self.wake(&now);
         self.serial += 1;
+        self.asked += 1;
         self.sent = Some((self.serial, now));
         self.serial.to_string()
     }
 
     fn pause(&self) -> Duration {
-        Duration::from_secs(if self.serial < FIRST_SAMPLES { 2 } else { 15 })
+        Duration::from_secs(if self.asked < FIRST_SAMPLES { 2 } else { 15 })
     }
 
-    fn hear(&mut self, name: &str, now: Instant, came: f64, left: f64) -> Option<ServerClock> {
+    /// What was measured before a sleep is wrong after it.
+    fn wake(&mut self, now: &Moment) {
+        if self.last.is_some_and(|last| !now.follows(&last)) {
+            (self.last, self.asked) = (None, 0);
+            self.samples.clear();
+        }
+    }
+
+    fn hear(&mut self, name: &str, now: Moment, came: f64, left: f64) -> Option<ServerClock> {
+        self.wake(&now);
         let (_, sent) = self.sent.take_if(|(serial, _)| serial.to_string() == name)?;
-        let (sent, now) = ((sent - self.zero).as_secs_f64(), now.saturating_duration_since(self.zero).as_secs_f64());
+        // An answer that waited while this PC slept.
+        if !now.follows(&sent) {
+            return None;
+        }
+        let read = now;
+        let since = |at: Instant| at.saturating_duration_since(self.zero).as_secs_f64();
+        let (sent, now) = (since(sent.at), since(now.at));
         let journey = (now - sent) - (left - came);
         if !(-0.002..=TOO_LONG).contains(&journey) {
             return None;
@@ -571,11 +639,12 @@ impl Clock {
         if known.is_some_and(|best| (best.1 - sample.1).abs() > (best.0 + sample.0) / 2. + TOLERANCE) {
             self.samples.clear();
         }
+        self.last = Some(read);
         self.samples.push_back(sample);
         if self.samples.len() > SAMPLES {
             self.samples.pop_front();
         }
-        self.best().map(|(_, offset)| ServerClock::new(self.zero, offset))
+        self.best().map(|(_, offset)| ServerClock::new(self.zero, offset, read))
     }
 
     fn best(&self) -> Option<(f64, f64)> {
@@ -780,10 +849,10 @@ mod tests {
     #[test]
     fn the_quickest_journey_gives_the_time() {
         let mut clock = Clock::new();
-        let zero = clock.zero;
+        let zero = Moment { at: clock.zero, wall: SystemTime::now() };
         let mut hear = |sent: f64, back: f64, server: f64| {
             let name = clock.send(zero + Duration::from_secs_f64(sent));
-            clock.hear(&name, zero + Duration::from_secs_f64(back), server, server).map(|c| c.at(zero))
+            clock.hear(&name, zero + Duration::from_secs_f64(back), server, server).map(|c| c.at(zero.at))
         };
         // 100 ms each way, on a clock 1000 s ahead.
         assert!((hear(1., 1.2, 1001.1).unwrap() - 1000.).abs() < 1e-6);
@@ -793,5 +862,32 @@ mod tests {
         // The clock of the server was set: what was known is wrong.
         assert!((hear(12., 12.2, 5012.1).unwrap() - 5000.).abs() < 1e-6);
         assert!(clock.hear("1", zero, 0., 0.).is_none());
+    }
+
+    #[test]
+    fn a_sleep_is_not_taken_for_the_time_it_did_not_count() {
+        let mut clock = Clock::new();
+        let zero = Moment { at: clock.zero, wall: SystemTime::now() };
+        let at = |seconds: f64| zero + Duration::from_secs_f64(seconds);
+        // Ours stopped for 20 s; the one of the server did not.
+        let slept = |seconds: f64| Moment { wall: at(seconds + 20.).wall, ..at(seconds) };
+        for _ in 0..FIRST_SAMPLES {
+            let name = clock.send(at(1.));
+            clock.hear(&name, at(1.2), 1001.1, 1001.1).unwrap();
+        }
+        let name = clock.send(at(2.));
+        let before = clock.hear(&name, at(2.2), 1002.1, 1002.1).unwrap();
+        assert!(before.holds(&at(300.)) && !before.holds(&slept(2.5)));
+        assert_eq!(clock.pause(), Duration::from_secs(15));
+        // An answer that came during the sleep, and is only read now.
+        let name = clock.send(at(2.4));
+        assert!(clock.hear(&name, slept(2.5), 1002.5, 1002.5).is_none());
+        // The next one is slower than all those before, and still the only one that is right.
+        let name = clock.send(slept(3.));
+        assert_eq!(clock.pause(), Duration::from_secs(2), "the first ones come close together again");
+        let after = clock.hear(&name, slept(4.), 1023.5, 1023.5).unwrap();
+        assert!((after.at(zero.at) - 1020.).abs() < 1e-6 && after.holds(&slept(5.)), "{after:?}");
+        // A clock that was set back is not trusted either.
+        assert!(!after.holds(&at(5.)));
     }
 }

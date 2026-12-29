@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use silo::together::{Action, At, Command, Heard, Say, ServerClock};
+use silo::together::{Action, At, Command, Heard, Moment, Say, ServerClock};
 use silo::types::{RoomPhase, RoomPlayback, WatchTogetherRoomMember, WatchTogetherRoomSnapshot};
 
 use crate::play::Window;
@@ -37,7 +37,7 @@ const NEXT_MOVE: Duration = Duration::from_secs(5);
 const NEXT_STREAM: Duration = Duration::from_secs(10);
 const LAST_STREAM: Duration = Duration::from_secs(60);
 /// A stream that takes long to come is asked further, by this much at most.
-const AHEAD: Duration = Duration::from_secs(10);
+const AHEAD: Duration = Duration::from_secs(60);
 
 const PULSE: Duration = Duration::from_millis(250);
 
@@ -82,7 +82,7 @@ pub enum Answer {
     Room(Say),
     /// The room does not hear us: the film obeys, and is brought back later.
     Alone,
-    /// Too early, nothing plays yet.
+    /// Too early: nothing plays yet, or it is not known where the room is.
     Wait,
     /// The room does not let this profile.
     No,
@@ -113,6 +113,8 @@ enum Left {
 
 pub struct Together {
     pub room: WatchTogetherRoomSnapshot,
+    /// When the server described it: its place is the one of that moment.
+    seen: Moment,
     /// The socket is open.
     pub linked: bool,
     clock: Option<ServerClock>,
@@ -134,15 +136,16 @@ pub struct Together {
     asked: Option<(f64, Instant)>,
     moved: Option<Instant>,
     pause: Duration,
-    /// A stream asked to come here, since when, and how long the last one took.
+    /// A stream that has to be made to come here, since when, and how long the last one took.
     awaited: Option<Instant>,
     took: Duration,
 }
 
 impl Together {
-    pub fn new(room: WatchTogetherRoomSnapshot) -> Self {
+    pub fn new(room: WatchTogetherRoomSnapshot, now: Moment) -> Self {
         Self {
             room,
+            seen: now,
             linked: false,
             clock: None,
             session: None,
@@ -179,14 +182,19 @@ impl Together {
     }
 
     /// Second of the film the room is at.
-    pub fn place(&self, now: Instant) -> f64 {
-        let anchor = || Line {
-            position: self.room.anchor_position_seconds,
-            at: silo::together::seconds(&self.room.anchor_updated_at).unwrap_or(f64::MAX),
-            moves: self.room.playback_state == RoomPlayback::Playing,
-        };
-        let line = self.line.unwrap_or_else(anchor);
-        self.clock.map_or(line.position, |clock| line.now(clock.at(now)))
+    pub fn place(&self, now: Moment) -> f64 {
+        let clock = self.clock.filter(|clock| clock.holds(&now));
+        if let Some((line, clock)) = self.line.zip(clock) {
+            return line.now(clock.at(now.at));
+        }
+        let position = self.room.anchor_position_seconds;
+        if self.room.playback_state != RoomPlayback::Playing {
+            return position;
+        }
+        // An order for later sets the anchor in advance.
+        let anchor = silo::together::seconds(&self.room.anchor_updated_at);
+        let early = anchor.zip(clock).map_or(0., |(anchor, clock)| (anchor - clock.at(self.seen.at)).max(0.));
+        position + (now.at.saturating_duration_since(self.seen.at).as_secs_f64() - early).max(0.)
     }
 
     /// Where the user asked the room to go, until it goes there.
@@ -194,14 +202,14 @@ impl Together {
         self.asked.map(|(to, _)| to)
     }
 
-    pub fn hear(&mut self, heard: Heard) {
+    pub fn hear(&mut self, heard: Heard, now: Moment) {
         match heard {
             Heard::Connected => (self.linked, self.known, self.attached) = (true, false, None),
             Heard::Lost => (self.linked, self.known) = (false, false),
             Heard::Clock(clock) => self.clock = Some(clock),
             // What was asked of the film does not come: the line of time says where it is.
             Heard::Refused => self.asked = None,
-            Heard::Room(room) => self.update(*room),
+            Heard::Room(room) => self.update(*room, now),
             Heard::Command(order) => {
                 let mine = order.session.is_none() || order.session == self.session;
                 if mine && order.revision == self.room.selection_revision && self.session.is_some() {
@@ -213,14 +221,14 @@ impl Together {
     }
 
     /// The room as the server has it. Answers and the socket cross each other: an old one is not taken.
-    pub fn update(&mut self, room: WatchTogetherRoomSnapshot) {
+    pub fn update(&mut self, room: WatchTogetherRoomSnapshot, now: Moment) {
         if room.generation < self.room.generation {
             return;
         }
         if room.selection_revision != self.room.selection_revision {
             self.close();
         }
-        self.room = room;
+        (self.room, self.seen) = (room, now);
     }
 
     /// The film is open here, in this session.
@@ -239,7 +247,22 @@ impl Together {
         (self.settled, self.awaited, self.moved, self.pause) = (None, None, None, NEXT_STREAM);
     }
 
-    pub fn ask(&mut self, want: Want, here: &Here, now: Instant) -> Answer {
+    /// Where the order that comes, or the last one, puts the film.
+    fn course(&self) -> Option<Line> {
+        let of = |o: &Command| Line { position: o.position, at: o.at, moves: o.state == RoomPlayback::Playing };
+        self.next.as_ref().map(of).or(self.line)
+    }
+
+    /// The second of the film the user has in mind. While it is being taken elsewhere, it is not the one it is at.
+    fn meant(&self, here: &Here, server: f64) -> f64 {
+        if let Some((to, _)) = self.asked {
+            return to;
+        }
+        let there = here.open && !here.busy && self.left == Left::Nothing && self.next.is_none();
+        self.course().filter(|_| !there).map_or(here.position, |line| line.now(server))
+    }
+
+    pub fn ask(&mut self, want: Want, here: &Here, now: Moment) -> Answer {
         if !self.linked {
             return Answer::Alone;
         }
@@ -250,15 +273,14 @@ impl Together {
         if !may {
             return Answer::No;
         }
-        if !self.known {
-            return Answer::Wait;
-        }
+        let Some(clock) = self.clock.filter(|clock| self.known && clock.holds(&now)) else { return Answer::Wait };
+        let meant = self.meant(here, clock.at(now.at));
         let (action, position_seconds, is_paused) = match want {
-            Want::Play => (Action::Play, here.position, false),
-            Want::Pause => (Action::Pause, here.position, true),
+            Want::Play => (Action::Play, meant, false),
+            Want::Pause => (Action::Pause, meant, true),
             Want::Seek(to) => {
-                self.asked = Some((to, now));
-                (Action::Seek, to, !self.line.is_some_and(|l| l.moves))
+                self.asked = Some((to, now.at));
+                (Action::Seek, to, !self.course().is_some_and(|l| l.moves))
             }
         };
         Answer::Room(Say::TransportRequest { action, position_seconds, is_paused })
@@ -280,8 +302,15 @@ impl Together {
     }
 
     /// What to do now.
-    pub fn step(&mut self, here: &Here, now: Instant) -> Vec<Act> {
+    pub fn step(&mut self, here: &Here, now: Moment) -> Vec<Act> {
         let mut acts = Vec::new();
+        if self.clock.take_if(|clock| !clock.holds(&now)).is_some() {
+            // This PC slept: the film and our clock are late by as much, and nothing here can tell. Said to the room, it
+            // would take everyone back.
+            self.moved = None;
+            acts.push(Act::Say(Say::Time));
+        }
+        let now = now.at;
         self.asked = self.asked.filter(|(_, since)| now - *since < ANSWER);
         let (true, true, Some(session)) = (self.linked, self.plays(), &self.session) else {
             self.speed(1., &mut acts);
@@ -319,8 +348,9 @@ impl Together {
             _ => Left::Look,
         };
         // Several presses make several orders: the last one is the one that was wanted.
-        let there = |to: f64| order.action == Action::Seek && (order.position - to).abs() <= ASIDE;
-        self.asked = self.asked.filter(|(to, since)| !there(*to) && now - *since <= SETTLE);
+        let there = |to: f64| (order.position - to).abs() <= ASIDE;
+        let another = order.action == Action::Seek;
+        self.asked = self.asked.filter(|(to, since)| !there(*to) && (!another || now - *since <= SETTLE));
         (self.ran, self.settled, self.told) = (Some(order.id), Some(now + SETTLE), None);
         self.speed(1., acts);
         if server - order.at > FAR {
@@ -350,7 +380,12 @@ impl Together {
                 self.left = Left::Nothing;
                 let near = if line.moves || !here.window.has(target) { FAR } else { ASIDE };
                 if gap.abs() > near {
-                    return self.travel(line, target, here, now, acts);
+                    // The room says where it is each time this film is ready: a stream that comes too late every time
+                    // would be asked for without end.
+                    return match line.moves {
+                        true if !here.window.has(target) => self.chase(line, target, here, now, acts),
+                        _ => self.travel(line, target, here, now, acts),
+                    };
                 }
             }
         }
@@ -361,14 +396,7 @@ impl Together {
             return;
         }
         if gap.abs() > FAR {
-            let wait = if here.window.has(target) { NEXT_MOVE } else { self.pause };
-            if self.moved.is_none_or(|at| now - at >= wait) {
-                if !here.window.has(target) {
-                    self.pause = (self.pause * 2).min(LAST_STREAM);
-                }
-                self.travel(line, target, here, now, acts);
-            }
-            return;
+            return self.chase(line, target, here, now, acts);
         }
         let near = if self.rate == 1. { CLOSE } else { CLOSED };
         if gap.abs() <= near {
@@ -379,10 +407,24 @@ impl Together {
         self.speed(if gap < 0. { 1. + by } else { 1. - by }, acts);
     }
 
+    /// Moves the film towards a room that goes on, not too often.
+    fn chase(&mut self, line: Line, target: f64, here: &Here, now: Instant, acts: &mut Vec<Act>) {
+        let has = here.window.has(target);
+        let wait = if has { NEXT_MOVE } else { self.pause };
+        if self.moved.is_some_and(|at| now - at < wait) {
+            return;
+        }
+        if !has {
+            self.pause = (self.pause * 2).min(LAST_STREAM);
+        }
+        self.travel(line, target, here, now, acts);
+    }
+
     fn travel(&mut self, line: Line, target: f64, here: &Here, now: Instant, acts: &mut Vec<Act>) {
         // The room goes on while a new stream is made.
-        let ahead = if line.moves && !here.window.has(target) { self.took.as_secs_f64() } else { 0. };
-        (self.left, self.moved, self.awaited) = (Left::Nothing, Some(now), Some(now));
+        let made = !here.window.has(target);
+        let ahead = if line.moves && made { self.took.as_secs_f64() } else { 0. };
+        (self.left, self.moved, self.awaited) = (Left::Nothing, Some(now), made.then_some(now));
         self.settled = Some(now + SETTLE);
         acts.push(Act::Seek(target + ahead));
     }
@@ -545,49 +587,67 @@ mod tests {
     struct Bench {
         together: Together,
         film: Film,
-        zero: Instant,
-        now: Instant,
+        zero: Moment,
+        now: Moment,
         said: Vec<Say>,
         rates: Vec<f64>,
+        /// Seconds this PC slept: the server counted them.
+        slept: f64,
+        /// It says what time it is.
+        answers: bool,
     }
 
     impl Bench {
         fn new(state: RoomPlayback) -> Self {
-            let zero = Instant::now();
-            let mut together = Together::new(room(state));
-            together.hear(Heard::Clock(ServerClock::new(zero, 1000.)));
-            together.hear(Heard::Connected);
+            let zero = Moment::now();
+            let mut together = Together::new(room(state), zero);
+            together.hear(Heard::Clock(ServerClock::new(zero.at, 1000., zero)), zero);
+            together.hear(Heard::Connected, zero);
             together.open("here");
-            Self { together, film: Film::new(zero), zero, now: zero, said: Vec::new(), rates: Vec::new() }
+            Self {
+                together,
+                film: Film::new(zero.at),
+                zero,
+                now: zero,
+                said: Vec::new(),
+                rates: Vec::new(),
+                slept: 0.,
+                answers: true,
+            }
         }
 
         fn time(&self) -> f64 {
-            (self.now - self.zero).as_secs_f64()
+            (self.now.at - self.zero.at).as_secs_f64()
         }
 
         /// Runs for so long.
         fn run(&mut self, seconds: f64) {
-            let end = self.now + Duration::from_secs_f64(seconds);
-            while self.now < end {
-                self.film.run(self.now);
+            let end = self.now.at + Duration::from_secs_f64(seconds);
+            while self.now.at < end {
+                self.film.run(self.now.at);
                 for act in self.together.step(&self.film.here(), self.now) {
-                    self.film.act(&act, self.now);
+                    self.film.act(&act, self.now.at);
                     match act {
                         Act::Say(say) => self.said.push(say),
                         Act::Rate(rate) => self.rates.push(rate),
                         _ => {}
                     }
                 }
-                self.now += Duration::from_millis(20);
+                self.now = self.now + Duration::from_millis(20);
+                // The server is heard now and then.
+                if self.answers && self.together.clock.is_some_and(|c| c.holds(&self.now)) {
+                    self.together
+                        .hear(Heard::Clock(ServerClock::new(self.zero.at, 1000. + self.slept, self.now)), self.now);
+                }
             }
         }
 
         /// An order for `wait` seconds from now.
         fn order(&mut self, id: &str, action: Action, position: f64, wait: f64, state: RoomPlayback) {
-            let at = 1000. + self.time() + wait;
+            let at = 1000. + self.slept + self.time() + wait;
             let session = Some("here".to_owned());
             let order = Command { id: id.into(), session, revision: 1, action, position, at, state };
-            self.together.hear(Heard::Command(order));
+            self.together.hear(Heard::Command(order), self.now);
             self.together.room.playback_state = state;
         }
 
@@ -627,8 +687,8 @@ mod tests {
             at: 0.,
             state: RoomPlayback::Paused,
         };
-        b.together.hear(Heard::Command(of(2, "here")));
-        b.together.hear(Heard::Command(of(1, "there")));
+        b.together.hear(Heard::Command(of(2, "here")), b.now);
+        b.together.hear(Heard::Command(of(1, "there")), b.now);
         b.run(0.1);
         assert!(b.film.on);
     }
@@ -743,17 +803,146 @@ mod tests {
         b.together.room.self_can_seek = false;
         assert_eq!(b.together.ask(Want::Seek(1.), &here(&b), b.now), Answer::No);
         assert!(matches!(b.together.ask(Want::Pause, &here(&b), b.now), Answer::Room(_)));
-        b.together.hear(Heard::Lost);
+        b.together.hear(Heard::Lost, b.now);
         assert_eq!(b.together.ask(Want::Pause, &here(&b), b.now), Answer::Alone);
+    }
+
+    /// What is asked of the room: the act, and where.
+    fn request(answer: Answer) -> (Action, f64) {
+        let Answer::Room(Say::TransportRequest { action, position_seconds, .. }) = answer else { panic!("{answer:?}") };
+        (action, position_seconds)
+    }
+
+    #[test]
+    fn a_pause_during_a_seek_does_not_undo_it() {
+        let mut b = Bench::new(RoomPlayback::Playing);
+        b.film.window = Window::default();
+        b.film.slow = Duration::from_secs(8);
+        b.order("a", Action::Play, 0., 0., RoomPlayback::Playing);
+        b.run(2.);
+        // Before the room answers, then before its order is due.
+        b.together.ask(Want::Seek(900.), &b.film.here(), b.now);
+        assert_eq!(request(b.together.ask(Want::Pause, &b.film.here(), b.now)), (Action::Pause, 900.));
+        b.order("b", Action::Seek, 900., 1., RoomPlayback::Waiting);
+        b.together.asked = None;
+        assert_eq!(request(b.together.ask(Want::Play, &b.film.here(), b.now)), (Action::Play, 900.));
+        // The stream is being made: mpv still says where the film was.
+        b.run(1.5);
+        let here = Here { position: 2., ..b.film.here() };
+        assert!(here.busy && b.together.asked().is_none());
+        assert_eq!(request(b.together.ask(Want::Play, &here, b.now)), (Action::Play, 900.));
+        // Once it is there, what is on screen is what is meant.
+        b.run(8.);
+        let here = Here { position: 901., ..b.film.here() };
+        assert_eq!(request(b.together.ask(Want::Play, &here, b.now)), (Action::Play, 901.));
+    }
+
+    #[test]
+    fn a_seek_waits_for_its_answer_through_other_orders() {
+        let mut b = Bench::new(RoomPlayback::Waiting);
+        b.order("a", Action::Pause, 0., 1.5, RoomPlayback::Waiting);
+        // Where the host was, asked as soon as the room hears.
+        b.together.ask(Want::Seek(2700.), &b.film.here(), b.now);
+        b.run(1.7);
+        assert_eq!(request(b.together.ask(Want::Play, &b.film.here(), b.now)), (Action::Play, 2700.));
+        // The room is there by another way.
+        b.order("b", Action::Play, 2700.4, 0., RoomPlayback::Playing);
+        b.run(0.1);
+        assert!(b.together.asked().is_none());
+    }
+
+    #[test]
+    fn the_place_of_a_room_is_the_one_of_its_answer() {
+        let now = Moment::now();
+        let stamp = |seconds: i64| jiff::Timestamp::from_second(seconds).unwrap().to_string();
+        // It plays since 2400 s, and the answer counted them.
+        let seen = |anchor| WatchTogetherRoomSnapshot {
+            anchor_position_seconds: 2400.,
+            anchor_updated_at: stamp(anchor),
+            ..room(RoomPlayback::Playing)
+        };
+        let mut together = Together::new(seen(1_000_000), now);
+        assert!((together.place(now + Duration::from_secs(3)) - 2403.).abs() < 1e-6, "without a clock");
+        together.hear(Heard::Clock(ServerClock::new(now.at, 1_002_400., now)), now);
+        let place = together.place(now + Duration::from_secs(3));
+        assert!((place - 2403.).abs() < 1e-6, "{place}");
+        // It starts in 2 s.
+        together.update(seen(1_002_402), now);
+        assert!((together.place(now + Duration::from_secs(3)) - 2401.).abs() < 1e-6);
+        together.room.playback_state = RoomPlayback::Paused;
+        assert_eq!(together.place(now + Duration::from_secs(3)), 2400.);
+    }
+
+    #[test]
+    fn a_slow_stream_is_not_asked_for_without_end() {
+        let mut b = Bench::new(RoomPlayback::Playing);
+        (b.film.window, b.film.slow) = (Window::default(), Duration::from_secs(20));
+        b.order("a", Action::Play, 600., 0., RoomPlayback::Playing);
+        let mut answered = 0;
+        for k in 0..3000 {
+            b.run(0.1);
+            // The room says where it is to who is ready while it plays.
+            let ready = b.said.iter().filter(|s| matches!(s, Say::Ready { .. })).count();
+            if ready > answered {
+                answered = ready;
+                b.order(&format!("r{k}"), Action::Play, 600. + b.time() + 0.5, 0.5, RoomPlayback::Playing);
+            }
+        }
+        assert!(answered > 0);
+        assert_eq!(b.film.moves, 2, "the second one aims further, and is there");
+        assert!(b.gap() < CLOSE, "{}", b.gap());
+
+        // One whose time changes each time never lands well: it is asked for less and less.
+        let mut b = Bench::new(RoomPlayback::Playing);
+        b.film.window = Window::default();
+        b.order("a", Action::Play, 600., 0., RoomPlayback::Playing);
+        let mut answered = 0;
+        for k in 0..3000 {
+            b.film.slow = Duration::from_secs(if b.film.moves % 2 == 0 { 20 } else { 8 });
+            b.run(0.1);
+            let ready = b.said.iter().filter(|s| matches!(s, Say::Ready { .. })).count();
+            if ready > answered {
+                answered = ready;
+                b.order(&format!("r{k}"), Action::Play, 600. + b.time() + 0.5, 0.5, RoomPlayback::Playing);
+            }
+        }
+        assert!(b.film.moves <= 7, "{} streams in five minutes", b.film.moves);
+    }
+
+    #[test]
+    fn who_wakes_up_does_not_take_the_others_back() {
+        let mut b = Bench::new(RoomPlayback::Playing);
+        b.together.room.self_can_manage_room = true;
+        b.order("a", Action::Play, 0., 0., RoomPlayback::Playing);
+        b.run(20.);
+        let before = b.said.len();
+        // The lid is closed for half a minute: neither the film nor our clock saw it.
+        (b.slept, b.now.wall) = (30., b.now.wall + Duration::from_secs(30));
+        assert_eq!(b.together.ask(Want::Pause, &b.film.here(), b.now), Answer::Wait);
+        b.answers = false;
+        b.run(3.);
+        assert_eq!(b.said[before..], [Say::Time], "nothing else until the server answers");
+        assert_eq!(b.film.moves, 0);
+        let clock = ServerClock::new(b.zero.at, 1030., b.now);
+        b.together.hear(Heard::Clock(clock), b.now);
+        b.answers = true;
+        b.run(5.);
+        let place = b.time() + 30.;
+        assert!(b.film.moves == 1 && (b.film.position - place).abs() < CLOSE, "{} for {place}", b.film.position);
+        for say in &b.said[before + 1..] {
+            let Say::StateReport { at, .. } = say else { continue };
+            assert!(at.position_seconds > 50., "{at:?}");
+        }
     }
 
     #[test]
     fn an_old_answer_does_not_undo_the_socket() {
-        let mut together = Together::new(room(RoomPlayback::Playing));
+        let now = Moment::now();
+        let mut together = Together::new(room(RoomPlayback::Playing), now);
         together.open("here");
-        together.update(WatchTogetherRoomSnapshot { generation: 0, ..room(RoomPlayback::Paused) });
+        together.update(WatchTogetherRoomSnapshot { generation: 0, ..room(RoomPlayback::Paused) }, now);
         assert_eq!(together.room.playback_state, RoomPlayback::Playing);
-        together.update(WatchTogetherRoomSnapshot { generation: 3, selection_revision: 2, ..Default::default() });
+        together.update(WatchTogetherRoomSnapshot { generation: 3, selection_revision: 2, ..Default::default() }, now);
         assert!(together.session.is_none(), "another film");
     }
 
@@ -780,14 +969,14 @@ mod tests {
             let client = client.acting_as(Some(Proof { id: "pr-camille".into(), token: None }));
             let (room, seen) = client.open_room().await.unwrap();
             let room = Arc::new(room);
-            let mut together = Together::new(seen);
+            let mut together = Together::new(seen, Moment::now());
             let ((says, hears), (tell, heard)) = (unbounded_channel(), unbounded_channel());
             let there = room.clone();
             let over = tokio::spawn(async move { there.attend(hears, move |what| tell.send(what).is_ok()).await });
             mock.room("join", None).unwrap();
             let file = client.watch("aiguilles").await.unwrap().versions[0].file_id.clone();
-            together.update(room.stage("aiguilles", Some(&file)).await.unwrap());
-            together.update(room.start().await.unwrap());
+            together.update(room.stage("aiguilles", Some(&file)).await.unwrap(), Moment::now());
+            together.update(room.start().await.unwrap(), Moment::now());
             let (id, quality) = (uuid().unwrap(), AUTO.to_owned());
             let wanted = Wanted { id, file, position: 0., audio: None, subtitle: None, quality, fixed: true };
             let opened = Attempt::start(&client, Arc::default(), &wanted).await.unwrap();
@@ -809,12 +998,12 @@ mod tests {
 
         async fn beat(&mut self) {
             while let Ok(heard) = self.heard.try_recv() {
-                self.together.hear(heard);
+                self.together.hear(heard, Moment::now());
             }
-            let now = Instant::now();
-            self.film.run(now);
+            let now = Moment::now();
+            self.film.run(now.at);
             for act in self.together.step(&self.film.here(), now) {
-                self.film.act(&act, now);
+                self.film.act(&act, now.at);
                 if let Act::Say(say) = act {
                     self.says.send(say).unwrap();
                 }
@@ -838,7 +1027,7 @@ mod tests {
         }
 
         fn ask(&mut self, want: Want) {
-            let Answer::Room(say) = self.together.ask(want, &self.film.here(), Instant::now()) else {
+            let Answer::Room(say) = self.together.ask(want, &self.film.here(), Moment::now()) else {
                 panic!("the room is not asked")
             };
             self.says.send(say).unwrap();
