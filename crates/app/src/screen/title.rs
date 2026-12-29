@@ -35,6 +35,8 @@ pub(super) struct Open {
     /// What the cards show, to tell when they change.
     cards: (String, Option<Tab>, u32),
     pub person: Person,
+    /// The episode it was opened for, until its card is there.
+    pub aim: Option<String>,
     /// Something of it plays as soon as its episodes are known.
     pub play: bool,
     /// The strip was opened over the film: it only has scenes, even while it leaves.
@@ -203,10 +205,23 @@ impl Screen {
                 self.state.tx = (at as f32 - 1.) * step;
             }
         }
+        let aimed = |id: &String| self.episodes().position(|e| e.id == *id).filter(|_| series);
+        if let Some(k) = self.page.aim.as_ref().and_then(aimed) {
+            self.page.aim = None;
+            self.state.hot_card = Some(k);
+            self.state.tx = (k as f32 - 1.) * layout::card_step(false);
+        }
         self.state.strip = strip;
         if self.page.ready || count > 0 {
             self.state.tx = self.state.tx.clamp(0., layout::cards_max(strip, f));
         }
+    }
+
+    /// The title was opened for one of its episodes.
+    pub(super) fn show_episode(&mut self, season: u32, episode: String, cx: &mut Context<Self>) {
+        self.state.season = Some(season);
+        self.page.aim = Some(episode);
+        self.changed(cx);
     }
 
     pub(super) fn scroll_cards(&mut self, by: f32, cx: &mut Context<Self>) {

@@ -61,6 +61,14 @@ impl Screen {
 
     /// The menu of the poster the arrows are on.
     pub(super) fn quick_from_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.open && self.state.page.is_dated() {
+            let Some((title, at)) = self.lifted() else { return };
+            self.open_quick(title, at, window, cx);
+            if let Some(quick) = &mut self.quick {
+                quick.hot = Some(0);
+            }
+            return;
+        }
         let title = match self.state.open {
             true => self.state.hot,
             false => self.state.row.get(self.state.focus).copied(),

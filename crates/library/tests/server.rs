@@ -81,3 +81,49 @@ async fn marks_made_elsewhere_arrive() {
     let wanted = library.titles.iter().filter(|t| t.wanted).count();
     assert_eq!(wanted, client.watchlist().await.unwrap().len());
 }
+
+#[tokio::test]
+async fn what_was_watched_is_known_by_episode() {
+    let mock = Mock::start(Options::default()).unwrap();
+    let client = signed_in(&mock).await.acting_as(proof(OPEN));
+    let db = Db::in_memory().unwrap();
+    assert!(sync::history(&client, &db, None).await.unwrap().is_none(), "one page has it all");
+    let first = db.watched().unwrap().remove(0);
+    assert_eq!((first.id.as_str(), first.episode), ("station-halley:1:4", None));
+
+    db.put_progress(&client.progress().await.unwrap()).unwrap();
+    let read = std::cell::Cell::new(0);
+    sync::history_episodes(&client, &db, || read.set(read.get() + 1)).await.unwrap();
+    assert_eq!(read.get(), 4);
+    let watched = db.watched().unwrap();
+    let halley: Vec<_> = watched.iter().filter(|w| w.id.starts_with("station-halley")).collect();
+    // The server names the last one only: the others are told by their progress.
+    assert_eq!(halley.len(), 4);
+    assert!(halley.iter().all(|w| w.title == halley[0].title));
+    let last = halley[0].episode.as_ref().unwrap();
+    assert_eq!((last.season, last.number, last.image.is_some()), (1, 4, true));
+    assert!((halley[0].progress - 0.66).abs() < 0.01 && halley[1].progress == 0.);
+    assert!(watched.is_sorted_by(|a, b| a.at >= b.at));
+
+    // Without the server, all of it is still there.
+    mock.set_offline(true);
+    assert!(sync::history(&client, &db, None).await.is_err());
+    assert_eq!(db.watched().unwrap().len(), watched.len());
+}
+
+#[tokio::test]
+async fn the_weeks_that_were_read_stay() {
+    let mock = Mock::start(Options::default()).unwrap();
+    let client = signed_in(&mock).await.acting_as(proof(OPEN));
+    let db = Db::in_memory().unwrap();
+    let start = jiff::Zoned::now().date().saturating_sub(jiff::Span::new().days(14));
+    assert!(db.period(start).unwrap().is_none());
+    sync::period(&client, &db, start).await.unwrap();
+    let events = db.period(start).unwrap().unwrap();
+    assert!(events.iter().any(|e| e.r#type == "episode") && events.iter().any(|e| e.r#type == "movie"));
+    let last = library::diary::last_day(start).to_string();
+    assert!(events.iter().all(|e| (start.to_string()..=last.clone()).contains(&e.local_air_date)));
+    mock.set_offline(true);
+    assert!(sync::period(&client, &db, start).await.is_err());
+    assert_eq!(db.period(start).unwrap().unwrap().len(), events.len());
+}

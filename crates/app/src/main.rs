@@ -3,6 +3,7 @@
 mod backend;
 mod data;
 mod desktop;
+mod diary;
 mod engine;
 mod files;
 mod i18n;

@@ -267,6 +267,23 @@ pub struct ItemDetail {
     pub backdrop_urls: Vec<String>,
 }
 
+/// One play. Of an episode, though the card around it is the one of its series.
+#[derive(Clone, Debug, Deserialize)]
+pub struct HistoryWatch {
+    pub media_item_id: String,
+    pub watched_at: String,
+    pub duration_seconds: f64,
+    pub completed: bool,
+}
+
+/// A film or a series, with the last time it was watched.
+#[derive(Clone, Debug, Deserialize)]
+pub struct HistoryCard {
+    #[serde(flatten)]
+    pub card: CatalogItem,
+    pub watch: HistoryWatch,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct WatchRollup {
     pub played: bool,
@@ -330,7 +347,18 @@ pub struct CalendarEvent {
     pub season_number: Option<u32>,
     pub episode_number: Option<u32>,
     pub poster_url: Option<String>,
+    /// `movie`, `episode`, or `season_premiere` for a season of which no episode is dated yet.
     pub r#type: String,
+    pub episode_title: Option<String>,
+    /// The instant, when the server knows where it airs.
+    pub air_at: Option<String>,
+    /// `20:45`, where it airs, or for whoever asked when nobody said where.
+    pub air_time: Option<String>,
+    /// Of a film, `digital` or `physical`.
+    #[serde(default)]
+    pub badges: Vec<String>,
+    #[serde(default)]
+    pub watched: bool,
 }
 
 #[derive(Debug, Deserialize)]

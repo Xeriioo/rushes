@@ -216,6 +216,8 @@ impl Screen {
             Page::Requests if page > 0.02 => Some(self.requests_page(page, window, cx)),
             Page::Films | Page::Series if page > 0.02 => Some(self.browse_page(page, window, cx)),
             Page::Person if page > 0.02 => Some(self.person_page(page, window, cx)),
+            Page::Calendar if page > 0.02 => Some(self.calendar_page(page, window, cx)),
+            Page::History if page > 0.02 => Some(self.history_page(page, window, cx)),
             _ => None,
         };
         let low = self.title_low(cx);

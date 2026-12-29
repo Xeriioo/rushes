@@ -94,10 +94,22 @@ pub(crate) struct Progress {
     pub updated_at: Timestamp,
 }
 
+/// One line of the history. Progress has only the last state of a title: this stays when the title is marked unwatched.
+#[derive(Debug, Clone)]
+pub(crate) struct Play {
+    pub item: String,
+    pub at: Timestamp,
+    pub duration: f64,
+    pub completed: bool,
+    /// `playback` or `manual`.
+    pub source: &'static str,
+}
+
 /// What belongs to one household profile.
 #[derive(Default, Clone)]
 pub(crate) struct ProfileData {
     pub progress: BTreeMap<String, Progress>,
+    pub history: Vec<Play>,
     pub watchlist: BTreeMap<String, Timestamp>,
     pub favorites: BTreeMap<String, Timestamp>,
     /// From 1 to 10.
@@ -109,6 +121,15 @@ pub(crate) struct ProfileData {
 const COMPLETED_AT: f64 = 0.9;
 
 impl ProfileData {
+    /// Writes in the history the state a title is in.
+    pub fn watched(&mut self, id: &str, source: &'static str) {
+        if let Some(p) = self.progress.get(id) {
+            let play =
+                Play { item: id.to_owned(), at: p.updated_at, duration: p.duration, completed: p.completed, source };
+            self.history.push(play);
+        }
+    }
+
     /// Keeps a resume position; a report older than what is stored is ignored.
     pub fn record(&mut self, id: &str, position: f64, duration: f64, at: Timestamp) {
         let done = duration > 0.0 && position >= duration * COMPLETED_AT;
@@ -469,15 +490,17 @@ fn seed(store: &mut Store, catalog: &Catalog, media: &Media, options: &Options) 
     for entry in &catalog.seed.progress {
         if let Some(node) = catalog.find(&entry.item) {
             let duration = duration_of(media, node);
+            let completed = entry.fraction >= 1.0;
             data.progress.insert(
                 entry.item.clone(),
                 Progress {
-                    position: (duration * entry.fraction).floor(),
+                    position: if completed { 0.0 } else { (duration * entry.fraction).floor() },
                     duration,
-                    completed: false,
+                    completed,
                     updated_at: hours_ago(entry.hours_ago),
                 },
             );
+            data.watched(&entry.item, "playback");
         }
     }
     for (age, id) in (0_i64..).zip(&catalog.seed.watched) {
@@ -491,6 +514,7 @@ fn seed(store: &mut Store, catalog: &Catalog, media: &Media, options: &Options) 
                     updated_at: hours_ago(200 + age * 24),
                 },
             );
+            data.watched(id, "playback");
         }
     }
     for (age, id) in (0_i64..).zip(&catalog.seed.watchlist) {

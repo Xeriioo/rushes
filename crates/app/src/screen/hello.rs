@@ -450,6 +450,7 @@ impl Screen {
         self.left = None;
         self.page.marking.clear();
         self.settings_page.habits.clear();
+        (self.calendar, self.history) = Default::default();
     }
 
     fn arrive(&mut self, cx: &mut Context<Self>) {

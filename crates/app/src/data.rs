@@ -177,8 +177,12 @@ fn soon(library: &Library, calendar: &[CalendarEvent]) -> Vec<Soon> {
     lines.take(12).collect()
 }
 
-/// `21 janvier`.
 fn date(iso: &str) -> String {
+    iso.parse().map_or_else(|_| iso.to_owned(), day_and_month)
+}
+
+/// `21 janvier`.
+pub fn day_and_month(date: jiff::civil::Date) -> String {
     const FR: [&str; 12] = [
         "janvier",
         "février",
@@ -207,7 +211,6 @@ fn date(iso: &str) -> String {
         "November",
         "December",
     ];
-    let Ok(date) = iso.parse::<jiff::civil::Date>() else { return iso.to_owned() };
     let month = (date.month() - 1) as usize;
     match (tr("fr", "en"), date.day()) {
         ("fr", 1) => format!("1er {}", FR[month]),

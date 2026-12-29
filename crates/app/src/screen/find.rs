@@ -29,6 +29,8 @@ enum What {
     Title(usize),
     Person(String),
     Page(usize),
+    /// One that is not in the rail.
+    Dated(Page),
     Theme,
     Profile,
     /// Nothing here has this name: it can be asked for.
@@ -204,6 +206,9 @@ impl Screen {
             .skip(1)
             .map(|(i, &(icon, fr, en))| plain(What::Page(i), tr(fr, en), tr("Page", "Page"), icon))
             .collect();
+        let page = tr("Page", "Page");
+        actions.push(plain(What::Dated(Page::Calendar), tr("Calendrier", "Calendar"), page, "calendar"));
+        actions.push(plain(What::Dated(Page::History), tr("Historique", "History"), page, "history"));
         let action = tr("Action", "Action");
         actions.push(plain(What::Theme, tr("Clair ou sombre", "Light or dark"), action, "gear"));
         if self.client().is_some() {
@@ -273,6 +278,7 @@ impl Screen {
                 }
             }
             What::Page(i) => self.go(Page::from_tab(i), window, cx),
+            What::Dated(page) => self.open_dated(page, window, cx),
             What::Theme => self.set(|s| s.light = !s.light, window, cx),
             What::Profile => self.change_profile(window, cx),
             What::Request => self.search_requests(&query, window, cx),

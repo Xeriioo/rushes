@@ -189,6 +189,7 @@ fn mark(app: &App, viewer: &Viewer, id: &str, completed: bool) -> Result<(), Pro
                 target.id(),
                 Progress { position: 0.0, duration: app.duration_of(target), completed: true, updated_at: now },
             );
+            data.watched(&target.id(), "manual");
             // A finished film leaves the watchlist, as with the server's default setting.
             if target.kind() == "movie" {
                 data.watchlist.remove(&target.id());
