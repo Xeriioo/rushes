@@ -1,9 +1,13 @@
 //! The page of a title: its scenes, people, episodes and details. And the page of somebody.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, IntoElement, Task, Window, div, px};
+use gpui::{AnyElement, Context, IntoElement, Task, Window, canvas, div, px};
 use library::db::Mark;
 use library::model::Kind;
 use library::sheet::{Episode, Person, SeasonState};
@@ -13,6 +17,7 @@ use ui::theme::{Type, theme};
 use ui::{Button, Caption, Look, Segments, Tile, art};
 
 use super::film::episode_of;
+use super::shelves::{Line, Size};
 use super::{Screen, requests};
 use crate::data;
 use crate::i18n::{count, tr};
@@ -37,6 +42,11 @@ pub(super) struct Open {
     pub strip: bool,
     /// Season being asked for.
     asking: Option<u32>,
+    /// Ratings sent so far, and what makes them leave one at a time.
+    rating: u64,
+    rated: Arc<tokio::sync::Mutex<()>>,
+    /// Height of the open page, known once it is laid out.
+    height: Rc<Cell<f32>>,
     /// What the server is told, one request at a time per title and mark, and where the user wants it.
     pub(super) marking: HashMap<(String, Mark), bool>,
     /// The disk read again. Apart from the reading that waits for the server, which it must not stop.
@@ -45,7 +55,7 @@ pub(super) struct Open {
 
 impl Screen {
     /// The title whose page is open, or whose page would open.
-    fn film(&self) -> Option<&Title> {
+    pub(super) fn film(&self) -> Option<&Title> {
         self.library.titles.get(self.state.current)
     }
 
@@ -134,28 +144,19 @@ impl Screen {
         self.changed(cx);
     }
 
-    /// The tabs of a film. Series have seasons instead.
-    fn tabs(&self) -> Vec<Tab> {
-        let sheet = &self.page.sheet;
-        if !self.page.ready || self.film().is_none_or(Title::is_series) {
-            return Vec::new();
-        }
-        let mut tabs = vec![Tab::Details];
-        if !sheet.cast.is_empty() {
-            tabs.insert(0, Tab::Cast);
-        }
-        if !sheet.scenes.is_empty() {
-            tabs.insert(0, Tab::Scenes);
-        }
-        tabs
-    }
-
+    /// What the cards are, once it is known.
     pub(super) fn tab(&self) -> Option<Tab> {
-        if self.state.view == View::Play {
-            return Some(Tab::Scenes).filter(|tab| self.tabs().contains(tab));
+        let sheet = &self.page.sheet;
+        let film = self.film()?;
+        if film.is_series() {
+            return Some(Tab::Episodes);
         }
-        let tabs = self.tabs();
-        self.state.tab.filter(|tab| tabs.contains(tab)).or(tabs.first().copied())
+        match self.page.ready {
+            true if !sheet.scenes.is_empty() => Some(Tab::Scenes),
+            // Over a film, the cards are places in it.
+            true if !sheet.cast.is_empty() && self.state.view != View::Play => Some(Tab::Cast),
+            _ => None,
+        }
     }
 
     /// The season on screen: the one chosen, the one to go on with, or the first there is.
@@ -182,10 +183,10 @@ impl Screen {
         let tab = self.tab();
         let season = self.season().map_or(0, |s| s.number);
         let count = match tab {
-            _ if series => self.episodes().count(),
+            Some(Tab::Episodes) => self.episodes().count(),
             Some(Tab::Scenes) => self.page.sheet.scenes.len(),
             Some(Tab::Cast) => self.page.sheet.cast.len(),
-            _ => 0,
+            None => 0,
         };
         let cards = (self.page.sheet.id.clone(), tab, season);
         let mut strip = Strip { count, people: tab == Some(Tab::Cast), ..self.state.strip };
@@ -470,6 +471,207 @@ impl Screen {
         self.changed(cx);
     }
 
+    /// What the user thinks of the current title, from 1 to 10. 0 takes it back.
+    pub(super) fn rate(&mut self, rated: u8, cx: &mut Context<Self>) {
+        let current = self.state.current;
+        let Some(title) = self.library.titles.get_mut(current) else { return };
+        let before = std::mem::replace(&mut title.rated, rated);
+        let (key, silo) = (title.id.clone(), title.silo.clone());
+        cx.notify();
+        let Some(backend) = &self.backend else { return };
+        let (Some(client), Some(db), Some(id)) = (backend.client.clone(), backend.db(), silo) else { return };
+        self.page.rating += 1;
+        let (turn, viewer) = (self.page.rating, self.viewer);
+        let last = self.page.rated.clone();
+        let sent = backend.run(async move {
+            // One after the other: the last one asked for must be the last one told.
+            let _turn = last.lock().await;
+            client.rate(&id, Some(rated).filter(|r| *r > 0)).await?;
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || db.rate(&id, rated)).await {
+                log::error!("{error}");
+            }
+            Ok::<_, silo::Error>(())
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(Err(error)) = sent.await else { return };
+            log::warn!("a rating was refused: {error}");
+            _ = this.update(cx, |this, cx| {
+                if this.viewer != viewer || this.page.rating != turn {
+                    return;
+                }
+                if let Some(k) = this.library.find(&key) {
+                    this.library.titles[k].rated = before;
+                }
+                this.complain(tr("Silo n’a pas enregistré. Réessaie.", "Silo did not save it. Try again."), cx);
+            });
+        })
+        .detach();
+    }
+
+    // ---- the open page -------------------------------------------------------------------
+
+    /// Opens the page of the title over its picture, or closes it.
+    pub(super) fn unfold(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.state.view != View::Title || open == self.state.open || open && !self.page.ready {
+            return;
+        }
+        (self.state.open, self.state.ly) = (open, 0.);
+        self.last_wheel = Instant::now();
+        self.changed(cx);
+    }
+
+    pub(super) fn low_max(&self) -> f32 {
+        let f = self.motion.frame;
+        (self.low_top() + self.page.height.get() + 60. - (f.h - layout::TITLE_TOP)).max(0.)
+    }
+
+    pub(super) fn scroll_low(&mut self, by: f32, cx: &mut Context<Self>) {
+        self.state.ly = (self.state.ly + by).clamp(0., self.low_max());
+        self.changed(cx);
+    }
+
+    fn low_top(&self) -> f32 {
+        if self.tab().is_some() { layout::LOW_TOP } else { 72. }
+    }
+
+    /// Everything else there is to say, under the cards.
+    pub(super) fn low_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let f = self.motion.frame;
+        // Only what shows is built: at rest the page is under the window.
+        if self.state.view != View::Title || self.motion.drawer_top() + self.low_top() > f.h {
+            return None;
+        }
+        let film = self.film().filter(|film| film.id == self.page.sheet.id && self.page.ready)?;
+        let t = theme(cx);
+        let sheet = &self.page.sheet;
+        let mut parts: Vec<AnyElement> = vec![self.about(film, cx)];
+        if self.tab() != Some(Tab::Cast) && !sheet.cast.is_empty() {
+            let count = sheet.cast.len();
+            let head = self.line_head("cast", tr("Distribution", "Cast").to_owned(), count, layout::MEMBER_W, None, cx);
+            let strip = self.strip("cast", count, layout::MEMBER_W, FACE_H, window, cx, |this, k, window, cx| {
+                let member = &this.page.sheet.cast[k];
+                let who = member.clone();
+                div()
+                    .id(("member", k))
+                    .debug_selector(|| format!("member-{k}"))
+                    .role(gpui::accesskit::Role::Button)
+                    .aria_label(member.name.clone())
+                    .relative()
+                    .w(px(layout::MEMBER_W))
+                    .h(px(FACE_H))
+                    .cursor_pointer()
+                    .child(face(member, 0., 0., 1., window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.dragged() {
+                            this.open_person(who.id.clone(), who.name.clone(), who.photo.clone(), cx);
+                        }
+                    }))
+                    .into_any_element()
+            });
+            parts.push(div().child(head).child(strip).into_any_element());
+        }
+        let other = |k: &usize| *k != self.state.current;
+        let maker = film.makers().next().map(str::to_owned);
+        let of_maker: Vec<usize> = maker.as_ref().map_or_else(Vec::new, |name| {
+            let all = self.library.titles.iter().enumerate();
+            all.filter(|(_, title)| title.makers().any(|m| m == name)).map(|(k, _)| k).filter(other).collect()
+        });
+        if let Some(name) = maker.filter(|_| !of_maker.is_empty()) {
+            let name = format!("{} {name}", tr("De", "By"));
+            let line = Line { id: "same-maker", name, titles: &of_maker, size: Size::Poster(144.), all: None };
+            parts.push(self.line(line, window, cx));
+        }
+        let similar: Vec<usize> =
+            sheet.similar.iter().filter_map(|id| self.library.on_silo(id)).filter(other).collect();
+        if !similar.is_empty() {
+            let name = tr("Dans le même esprit", "In the same spirit").to_owned();
+            let line = Line { id: "similar", name, titles: &similar, size: Size::Poster(144.), all: None };
+            parts.push(self.line(line, window, cx));
+        }
+        let within: Vec<usize> = (0..self.home.collections.len())
+            .filter(|&k| self.home.collections[k].titles.contains(&self.state.current))
+            .collect();
+        if !within.is_empty() {
+            let names = within.into_iter().map(|k| {
+                let c = &self.home.collections[k];
+                div()
+                    .id(("within", k))
+                    .flex()
+                    .items_baseline()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .group("within")
+                    .child(
+                        div()
+                            .heading(24., "Geist T25")
+                            .line_height(px(40.))
+                            .text_color(t.muted)
+                            .group_hover("within", |s| s.text_color(t.fg))
+                            .child(c.name.clone()),
+                    )
+                    .child(div().body(13.5).text_color(t.muted).child(c.titles.len().to_string()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.dragged() {
+                            this.open_collection(k, window, cx);
+                        }
+                    }))
+            });
+            let names: Vec<_> = names.collect();
+            let head = div().h(px(38.)).section().text_color(t.fg).child(tr("Collections", "Collections"));
+            let all = div().flex().flex_wrap().gap_x(px(28.)).children(names);
+            parts.push(div().child(head).child(all).into_any_element());
+        }
+        if !film.is_series() {
+            let head = div().h(px(38.)).section().text_color(t.fg).child(tr("Fichier", "File"));
+            let facts = data::details(film, &sheet.facts).into_iter().map(|(name, value)| {
+                div()
+                    .w(px((f.content() - 3. * 28.) / 4.))
+                    .child(div().body(13.5).text_color(t.muted).child(name))
+                    .child(div().mt(px(2.)).medium(14.5).text_color(t.fg).truncate().child(value))
+            });
+            let facts: Vec<_> = facts.collect();
+            let all = div().flex().flex_wrap().gap_x(px(28.)).gap_y(px(18.)).children(facts);
+            parts.push(div().child(head).child(all).into_any_element());
+        }
+        let height = self.page.height.clone();
+        let measure = canvas(move |bounds, _, _| height.set(bounds.size.height.into()), |_, (), _, _| ());
+        let page = div()
+            .absolute()
+            .left(px(LEFT))
+            .top(px(self.low_top() - self.motion.low()))
+            .w(px(f.content()))
+            .opacity(self.motion.scene_head.alpha())
+            .flex()
+            .flex_col()
+            .gap(px(40.))
+            .child(measure.absolute().size_full())
+            .children(parts);
+        Some(page.into_any_element())
+    }
+
+    /// The story on the left, who made it on the right.
+    fn about(&self, film: &Title, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx);
+        let tagline = Some(self.page.sheet.tagline.clone()).filter(|text| !text.is_empty());
+        let story = div()
+            .flex_1()
+            .min_w_0()
+            .max_w(px(680.))
+            .children(tagline.map(|text| {
+                div().mb(px(10.)).heading(21., "Geist T25").line_height(px(28.)).text_color(t.fg).child(text)
+            }))
+            .child(div().body(15.5).line_height(px(25.)).text_color(t.fg).child(film.overview.clone()));
+        let facts = data::about(film, &self.page.sheet).into_iter().map(|(name, value)| {
+            div()
+                .flex()
+                .gap(px(16.))
+                .child(div().flex_none().w(px(120.)).body(14.5).text_color(t.muted).child(name))
+                .child(div().flex_1().min_w_0().medium(14.5).text_color(t.fg).child(value))
+        });
+        let facts = div().flex_none().w(px(420.)).flex().flex_col().gap(px(7.)).children(facts.collect::<Vec<_>>());
+        div().flex().justify_between().gap(px(60.)).child(story).child(facts).into_any_element()
+    }
+
     // ---- drawing -------------------------------------------------------------------------
 
     /// What the drawer shows under a title, except the cards.
@@ -478,12 +680,32 @@ impl Screen {
         let film = self.film().filter(|f| opacity > 0.02 && f.id == self.page.sheet.id)?;
         let t = theme(cx);
         let screen = cx.entity().downgrade();
-        let mut low =
-            div().absolute().left(px(LEFT)).top_0().w(px(self.motion.frame.content())).h_full().opacity(opacity);
+        let scroll = self.motion.low();
+        let mut low = div()
+            .absolute()
+            .left(px(LEFT))
+            .top(px(-scroll))
+            .w(px(self.motion.frame.content()))
+            .h_full()
+            .opacity(opacity);
         let head = |segments: Segments| div().absolute().left_0().top(px(20.)).flex().child(segments);
+        let heading =
+            |name: &str| div().absolute().left_0().top(px(25.)).section().text_color(t.fg).child(name.to_owned());
         if self.page.strip && !film.is_series() {
-            let head = div().absolute().left_0().top(px(27.)).medium(16.).text_color(t.fg);
-            return Some(low.child(head.child(tr("Scènes", "Scenes").to_owned())).into_any_element());
+            return Some(low.child(heading(tr("Scènes", "Scenes"))).into_any_element());
+        }
+        let open = self.state.open;
+        if self.state.view == View::Title && self.page.ready {
+            let (label, icon) = match open {
+                true => (tr("Replier", "Fold"), "fold"),
+                false => (tr("Toute la fiche", "Full page"), "up"),
+            };
+            let unfold = Button::new("unfold", Look::Bare)
+                .label(label)
+                .icon(icon)
+                .small()
+                .on_click(cx.listener(move |this, _, _, cx| this.unfold(!open, cx)));
+            low = low.child(div().absolute().right_0().top(px(21.)).child(unfold));
         }
         if film.is_series() {
             let seasons = &self.page.sheet.seasons;
@@ -515,51 +737,41 @@ impl Screen {
             }
             return Some(low.into_any_element());
         }
-        let tabs = self.tabs();
-        let tab = self.tab()?;
-        let names = tabs.iter().map(|tab| match tab {
-            Tab::Scenes => tr("Scènes", "Scenes"),
+        let name = match self.tab()? {
             Tab::Cast => tr("Distribution", "Cast"),
-            Tab::Details => tr("Détails", "Details"),
-        });
-        let at = tabs.iter().position(|t| *t == tab).unwrap_or(0);
-        let names: Vec<&'static str> = names.collect();
-        low = low.child(head(Segments::new("tabs", names, at, move |i, _, cx| {
-            _ = screen.update(cx, |this, cx| {
-                this.state.tab = this.tabs().get(i).copied();
-                (this.state.tx, this.state.hot_card) = (0., None);
-                this.changed(cx);
-            });
-        })));
-        if tab == Tab::Details {
-            let width = (self.motion.frame.content() + 32.) / 4.;
-            let facts =
-                data::details(film, &self.page.sheet.facts).into_iter().enumerate().map(|(i, (name, value))| {
-                    div()
-                        .absolute()
-                        .left(px((i % 4) as f32 * width))
-                        .top(px(70. + 60. * (i / 4) as f32))
-                        .w(px(width - 32.))
-                        .child(div().body(13.5).text_color(t.muted).child(name))
-                        .child(div().mt(px(3.)).medium(14.5).text_color(t.fg).truncate().child(value))
-                });
-            low = low.children(facts);
-        }
-        Some(low.into_any_element())
+            _ => tr("Scènes", "Scenes"),
+        };
+        Some(low.child(heading(name)).into_any_element())
     }
 
     /// The cards under a title. They come from under the window, as posters do.
-    pub(super) fn cards(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn cards(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        // The open page scrolls: they go under the edge of the drawer.
+        let edge = if self.state.view == View::Title { self.motion.drawer_top() + layout::GRIP } else { 0. };
+        let cards = self.all_cards(edge, window, cx);
+        let f = self.motion.frame;
+        let clip = div().absolute().left_0().top(px(edge)).w(px(f.w)).h(px((f.h - edge).max(0.))).overflow_hidden();
+        (!cards.is_empty()).then(|| clip.children(cards))
+    }
+
+    /// `edge` is the top of what holds them.
+    fn all_cards(&self, edge: f32, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let f = self.motion.frame;
         let shown = |k: usize| {
-            let (x, y) = (self.motion.card_x(k), self.motion.cards[k].y.get());
-            (x < f.w && x + CARD_W > 0. && y < f.h).then_some((k, x, y, self.motion.cards[k].scale.get()))
+            let (x, y) = (self.motion.card_x(k), self.motion.card_y(k)?);
+            (x < f.w && x + CARD_W > 0. && y < f.h && y + CARD_H + 40. > edge).then_some((
+                k,
+                x,
+                y,
+                self.motion.cards[k].scale.get(),
+            ))
         };
         let places: Vec<_> = (0..self.motion.cards.len()).filter_map(shown).collect();
         let sheet = &self.page.sheet;
         if self.state.strip.people {
-            let faces =
-                places.into_iter().filter_map(|(k, x, y, s)| Some(face(sheet.cast.get(k)?, x, y, s, window, cx)));
+            let faces = places
+                .into_iter()
+                .filter_map(|(k, x, y, s)| Some(face(sheet.cast.get(k)?, x, y - edge, s, window, cx)));
             return faces.collect();
         }
         let minutes = self.film().map_or(0., |f| f.minutes);

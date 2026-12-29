@@ -6,12 +6,13 @@ use ui::theme::{Type, theme};
 use ui::{Caption, Tile, art};
 
 use super::Screen;
+use crate::data;
 use crate::layout::{self, POSTER_H};
 use crate::motion::Poster;
 use crate::state::{Page, View};
 
 /// Posters are decoded once, at their largest size: the one of the title page.
-const DECODED: (f32, f32) = (200., 300.);
+pub(super) const DECODED: (f32, f32) = (200., 300.);
 
 impl Screen {
     pub(super) fn posters(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -50,8 +51,12 @@ impl Screen {
         let image = film.poster.as_ref().and_then(|a| art::get(a, DECODED.0, DECODED.1, window, cx));
         let missing = image.is_none() && poster.caption.alpha() < 0.5;
         let caption = poster.caption.alpha();
-        let wide =
-            if matches!(self.shown, Page::Person | Page::Collections) { layout::SHELF_W } else { layout::POSTER_W };
+        let walled = self.shown.is_wall();
+        let wide = match self.shown {
+            Page::Person | Page::Collections => layout::SHELF_W,
+            _ if walled => self.motion.wall.width(),
+            _ => layout::POSTER_W,
+        };
         let away = self.offline && film.file.is_none();
         let mut tile = Tile::new([b.x, b.y, b.w, b.h], b.r, image);
         tile.progress = film.progress;
@@ -68,6 +73,15 @@ impl Screen {
                 at: (0., POSTER_H * s + 9.),
                 color: Rgba { a: t.fg.a * caption, ..t.fg }.into(),
             });
+            if walled {
+                tile.captions.push(Caption {
+                    text: data::under(film).into(),
+                    size: 12.5,
+                    width: wide,
+                    at: (0., POSTER_H * s + 28.),
+                    color: Rgba { a: t.muted.a * caption, ..t.muted }.into(),
+                });
+            }
         }
         // Without artwork the title says what it is.
         let name = missing.then(|| {

@@ -6,7 +6,7 @@ use std::time::Instant;
 use ui::anim::MAX_STEP;
 use ui::spring::{Spring, Tune};
 
-use crate::layout::{self, Box2, Frame, Goals, POSTER_H, POSTER_W};
+use crate::layout::{self, Box2, Frame, Goals, POSTER_H, POSTER_W, Wall};
 use crate::state::{State, Strip, View};
 
 /// A poster that is on screen, or leaving it.
@@ -93,6 +93,7 @@ pub struct Motion {
     pub wall_head: Spring,
     pub scene_head: Spring,
     pub back: Spring,
+    pub around: Spring,
     pub next: Spring,
     pub find: Spring,
     pub hello: Spring,
@@ -102,6 +103,8 @@ pub struct Motion {
     pub sx: Spring,
     pub sy: Spring,
     pub aside: Spring,
+    /// Scroll of the open page of a title.
+    pub ly: Spring,
     /// How far the closed drawer is dragged: posters of the row ride on it.
     pub lift: Spring,
     pub posters: HashMap<usize, Poster>,
@@ -110,6 +113,8 @@ pub struct Motion {
     pub tx: Spring,
     strip: Strip,
     pub frame: Frame,
+    /// Where the posters of the films or of the series are.
+    pub wall: Wall,
     /// Pixels of the screen in one of the layout: what moves comes to rest on whole ones.
     pub density: f32,
     last: Option<Instant>,
@@ -148,6 +153,7 @@ impl Motion {
             wall_head: fade(g.wall_head),
             scene_head: fade(g.scene_head),
             back: fade(g.back),
+            around: fade(g.around),
             next: fade(g.next),
             find: fade(g.find),
             hello: fade(g.hello),
@@ -157,6 +163,8 @@ impl Motion {
             sx: Spring::px(state.sx, Tune::SCROLL),
             sy: Spring::px(state.sy, Tune::SCROLL),
             aside: Spring::px(state.aside, Tune::SCROLL),
+            ly: Spring::px(state.ly, Tune::SCROLL),
+            wall: Wall::default(),
             lift: Spring::px(0., Tune::DRAWER),
             posters: HashMap::new(),
             cards: Vec::new(),
@@ -188,6 +196,10 @@ impl Motion {
         self.frame = frame;
         let g = layout::layout(state, frame, aspect);
         self.aside.goal = state.aside;
+        self.ly.goal = state.ly;
+        if state.page.is_wall() {
+            self.wall = Wall::new(&state.groups, state.list.len(), frame);
+        }
         self.aim_parts(&g, resized);
         self.aim_posters(state, frame);
         self.aim_cards(state, frame);
@@ -195,6 +207,7 @@ impl Motion {
 
     fn aim_cards(&mut self, s: &State, f: Frame) {
         let shown = s.view == View::Title || s.view == View::Play && s.scenes;
+        let drawer = shown.then(|| if s.open && s.view == View::Title { layout::TITLE_TOP } else { f.drawer_rest() });
         if self.strip.version != s.strip.version {
             self.cards.clear();
             self.tx.jump(s.tx);
@@ -206,11 +219,11 @@ impl Motion {
         while shown && self.cards.len() < s.strip.count {
             let k = self.cards.len();
             let tune = Tune::scene(k.saturating_sub(first));
-            let y = Spring::px(layout::card_top(false, k.saturating_sub(first), f), tune);
+            let y = Spring::px(layout::card_top(None, k.saturating_sub(first), f), tune);
             self.cards.push(Card { y, scale: Spring::unit(1., Tune::PANEL) });
         }
         for (k, card) in self.cards.iter_mut().enumerate() {
-            card.y.goal = layout::card_top(shown, k.saturating_sub(first), f);
+            card.y.goal = layout::card_top(drawer, k.saturating_sub(first), f);
             card.scale.goal = if shown && s.hot_card == Some(k) { 1.04 } else { 1. };
         }
     }
@@ -218,6 +231,11 @@ impl Motion {
     /// Left edge of a card in the window.
     pub fn card_x(&self, k: usize) -> f32 {
         layout::LEFT + k as f32 * layout::card_step(self.strip.people) - self.on_pixels(self.tx.get())
+    }
+
+    /// Its top.
+    pub fn card_y(&self, k: usize) -> Option<f32> {
+        Some(self.cards.get(k)?.y.get() - self.low())
     }
 
     /// The card under a point of the window.
@@ -228,7 +246,7 @@ impl Motion {
         };
         let k = (x - self.card_x(0)) / layout::card_step(self.strip.people);
         let k = (k >= 0.).then_some(k as usize)?;
-        let top = self.cards.get(k)?.y.get();
+        let top = self.card_y(k)?;
         (x < self.card_x(k) + w && (top..top + h).contains(&y)).then_some(k)
     }
 
@@ -257,6 +275,7 @@ impl Motion {
             (&mut self.wall_head, g.wall_head),
             (&mut self.scene_head, g.scene_head),
             (&mut self.back, g.back),
+            (&mut self.around, g.around),
             (&mut self.next, g.next),
             (&mut self.find, g.find),
             (&mut self.hello, g.hello),
@@ -279,14 +298,18 @@ impl Motion {
         let seen = Seen { open: s.open, home, version: s.list_version };
         let before = std::mem::replace(&mut self.seen, seen);
         self.sx.goal = if s.open { 0. } else { s.sx };
-        self.sy.goal = if s.open { s.sy } else { 0. };
+        self.sy.goal = if s.open && home { s.sy } else { 0. };
         for poster in self.posters.values_mut() {
             poster.leaving = true;
         }
         if home && s.open {
             let hot = s.hot.and_then(|t| s.list.iter().position(|&l| l == t));
             // What is on screen now, and what will be once the scroll has settled.
-            let now = layout::visible(s.page, s.list.len(), self.sy.get(), f);
+            let wall = s.page.is_wall().then(|| self.wall.clone());
+            let now = match &wall {
+                Some(wall) => wall.visible(self.sy.get(), f),
+                None => layout::visible(s.page, s.list.len(), self.sy.get(), f),
+            };
             let birth = if !before.home || !before.open {
                 Birth::Rise
             } else if before.version != s.list_version {
@@ -296,7 +319,10 @@ impl Motion {
             };
             let first = now.start;
             for k in now {
-                let goal = layout::page_poster(s.page, k, hot, s.recent_top, f);
+                let goal = match &wall {
+                    Some(wall) => wall.poster(k, hot),
+                    None => layout::page_poster(s.page, k, hot, s.recent_top, f),
+                };
                 self.place(s.list[k], goal, birth, k - first, f);
             }
         } else if home {
@@ -307,7 +333,7 @@ impl Motion {
                 self.place(s.row[k], goal, birth, k, f);
             }
         } else if s.view == View::Title {
-            self.place(s.current, layout::title_poster(f), Birth::Rise, 0, f);
+            self.place(s.current, layout::title_poster(s.open, f), Birth::Rise, 0, f);
         }
         let away = matches!(s.view, View::Play | View::End);
         for (_, poster) in self.posters.iter_mut().filter(|(_, p)| p.leaving) {
@@ -336,6 +362,10 @@ impl Motion {
 
     pub fn scroll(&self) -> f32 {
         self.on_pixels(self.sy.get())
+    }
+
+    pub fn low(&self) -> f32 {
+        self.on_pixels(self.ly.get())
     }
 
     pub fn aside_scroll(&self) -> f32 {
@@ -375,7 +405,7 @@ impl Motion {
     }
 
     fn advance(&mut self, state: &State, dt: f32, reduced: bool) -> bool {
-        let mut moving = self.tx.step(dt, reduced) | self.aside.step(dt, reduced);
+        let mut moving = self.tx.step(dt, reduced) | self.aside.step(dt, reduced) | self.ly.step(dt, reduced);
         for card in &mut self.cards {
             moving |= card.y.step(dt, reduced) | card.scale.step(dt, reduced);
         }
@@ -401,6 +431,7 @@ impl Motion {
             &mut self.wall_head,
             &mut self.scene_head,
             &mut self.back,
+            &mut self.around,
             &mut self.next,
             &mut self.find,
             &mut self.hello,
@@ -470,6 +501,18 @@ impl Motion {
         under.max_by(|a, b| a.1.scale.get().total_cmp(&b.1.scale.get())).map(|(&title, _)| title)
     }
 
+    /// A picture of a page becomes the poster that travels to the page of its title.
+    pub fn lift_off(&mut self, title: usize, [x, y, w, _]: [f32; 4]) {
+        let at = layout::Poster {
+            x: x + self.on_pixels(self.sx.get()),
+            y: y + self.scroll(),
+            scale: w / POSTER_W,
+            opacity: 1.,
+            caption: 0.,
+        };
+        self.posters.insert(title, Poster::new(at, Birth::Rest, 0, self.frame));
+    }
+
     /// The hand holds the closed drawer: it follows exactly, and the posters with it.
     pub fn hold_drawer(&mut self, by: f32) {
         let top = self.drawer.goal;
@@ -493,7 +536,7 @@ impl Motion {
     }
 }
 
-const WALL_MARGIN: f32 = 2. * layout::WALL_ROW;
+const WALL_MARGIN: f32 = 600.;
 
 #[cfg(test)]
 mod tests {
@@ -614,7 +657,7 @@ mod tests {
             assert!(m.posters.len() < 130, "{} posters at step {step}", m.posters.len());
         }
         settle(&mut m, &s);
-        assert!(m.posters.len() <= 54, "{}", m.posters.len());
+        assert!(m.posters.len() <= 48, "{}", m.posters.len());
     }
 
     #[test]

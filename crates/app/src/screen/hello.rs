@@ -274,7 +274,7 @@ impl Screen {
             return;
         }
         let Some(client) = self.client() else { return };
-        let work = async move { client.start_sign_in(&device()).await };
+        let work = async move { client.start_sign_in(&crate::backend::machine_name()).await };
         self.ask(work, window, cx, |this, waiting, window, cx| {
             cx.open_url(&waiting.page);
             this.hello.waiting = Some(waiting.clone());
@@ -757,13 +757,4 @@ fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file)?.write_all(bytes)
-}
-
-/// How this computer is named in the list of devices of the server.
-fn device() -> String {
-    let name = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
-    match name.trim() {
-        "" => NAME.to_owned(),
-        name => format!("{NAME} ({name})"),
-    }
 }

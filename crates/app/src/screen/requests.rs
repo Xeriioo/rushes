@@ -151,11 +151,8 @@ pub(super) fn refusal(error: &silo::Error) -> &'static str {
     }
 }
 
-/// Where the posters of titles that the library does not have come from. The server only gives their names.
 fn poster(path: Option<&str>) -> Option<Art> {
-    let path = path.filter(|p| !p.is_empty())?;
-    let host = std::env::var("RUSHES_TMDB").unwrap_or_else(|_| "https://image.tmdb.org".into());
-    Some(Art::Silo(Remote(format!("{host}/t/p/w342{path}"))))
+    silo::requests::poster(path?).map(|address| Art::Silo(Remote(address)))
 }
 
 impl Screen {

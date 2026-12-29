@@ -1234,7 +1234,7 @@ impl Screen {
             if let Some(k) = self.state.row.iter().position(|&t| t == next.title) {
                 self.state.focus = k;
             }
-            (self.state.tab, self.state.season, self.state.tx) = (None, None, 0.);
+            (self.state.season, self.state.tx) = (None, 0.);
             self.side = 1.;
             self.read_sheet(cx);
         }
@@ -1264,8 +1264,8 @@ impl Screen {
 
     /// A card of the strip leaves it and becomes the picture.
     pub(super) fn fly(&mut self, k: usize) {
-        let Some(card) = self.motion.cards.get(k) else { return };
-        let from = Box2 { x: self.motion.card_x(k), y: card.y.get(), w: layout::CARD_W, h: layout::CARD_H, r: 12. };
+        let Some(y) = self.motion.card_y(k) else { return };
+        let from = Box2 { x: self.motion.card_x(k), y, w: layout::CARD_W, h: layout::CARD_H, r: 12. };
         let art = match self.tab() {
             Some(Tab::Scenes) => self.page.sheet.scenes.get(k).map(|s| s.image.clone()),
             _ => self.episodes().nth(k).and_then(|e| e.image.clone()),

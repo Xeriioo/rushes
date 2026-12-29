@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, Point, TestAppContext, VisualTestContext, size};
 use mock_silo::{Mock, Options};
+use silo::downloads::Device;
 use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
 use silo::{Client, Proof, Url};
 
@@ -103,6 +104,22 @@ impl<'a> Walk<'a> {
         self.click_at(bounds.center());
     }
 
+    /// Scrolls the page until something shows.
+    #[track_caller]
+    fn reach(&mut self, selector: &str) {
+        let name: &'static str = selector.to_owned().leak();
+        self.screen.update(self.cx, |s, cx| s.scroll_by(-1e5, cx));
+        self.pass();
+        for _ in 0..40 {
+            if self.cx.debug_bounds(name).is_some_and(|b| b.center().y > px(160.) && b.center().y < px(800.)) {
+                return;
+            }
+            self.screen.update(self.cx, |s, cx| s.scroll_by(200., cx));
+            self.pass();
+        }
+        panic!("`{selector}` is nowhere on the page");
+    }
+
     fn click_at(&mut self, at: Point<Pixels>) {
         // The window gets what the platform says, before the size of the interface.
         let zoom = self.get(|s| s.settings.zoom());
@@ -155,7 +172,8 @@ impl<'a> Walk<'a> {
     }
 
     fn known(&self, key: &str) -> serde_json::Value {
-        self.wait.block_on(self.client.settings(&[key])).unwrap().remove(0).value
+        let device = Device { id: "test-walk".into(), name: "Test".into() };
+        self.wait.block_on(self.client.settings(&device, &[key])).unwrap().remove(0).value
     }
 }
 
@@ -193,15 +211,63 @@ fn the_home_page_leads_to_its_titles(cx: &mut TestAppContext) {
     w.click_poster(recent);
     assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, recent));
     w.keys("escape");
-    w.screen.update(w.cx, |s, cx| s.scroll_by(5000., cx));
-    w.pass();
     let short = w.get(|s| s.home.short[1]);
+    w.reach(&format!("short-{short}"));
     w.click(&format!("short-{short}"));
     assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, short));
     w.keys("escape");
+    w.reach("collection-card-2");
     w.click("collection-card-2");
     w.at(View::Home, true, Page::Collections);
     assert_eq!(w.get(|s| s.state.collection), 2);
+}
+
+#[gpui::test]
+fn films_are_browsed_by_genre_then_as_a_wall(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.click("rail-2");
+    w.at(View::Home, true, Page::Films);
+    assert!(!w.get(|s| s.state.walled()), "the page opens on its shelves");
+    w.reach("genres-1");
+    w.click("genres-1");
+    assert!(w.get(|s| s.state.walled() && !s.state.list.is_empty()));
+    let genre = w.get(|s| s.state.only.clone().unwrap().genre.unwrap());
+    assert!(w.get(|s| s.state.list.iter().all(|&k| s.library.titles[k].genres.contains(&genre))));
+    w.keys("right enter");
+    let first = w.get(|s| s.state.list[0]);
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, first));
+    // One step back at a time: the wall, the shelves, the picture.
+    w.keys("escape");
+    assert!(w.get(|s| s.state.view == View::Home && s.state.walled()));
+    w.keys("escape");
+    assert!(!w.get(|s| s.state.walled()));
+    w.at(View::Home, true, Page::Films);
+    w.keys("escape");
+    w.at(View::Home, false, Page::Home);
+}
+
+#[gpui::test]
+fn a_title_opens_and_is_rated(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    let title = w.get(|s| s.home.resume[0]);
+    let id = w.get(|s| s.library.titles[title].silo.clone().unwrap());
+    w.click("rail-2");
+    w.screen.update_in(w.cx, |s, window, cx| s.open_title(title, window, cx));
+    w.until("the page is read", |s| s.page.sheet.id == s.library.titles[title].id);
+    w.screen.update(w.cx, |s, cx| s.rate(7, cx));
+    let rated = |w: &Walk| w.wait.block_on(w.client.item(&id)).unwrap()["user_rating"].as_u64();
+    let started = Instant::now();
+    while rated(&w).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(20), "the server never knew");
+        w.pass();
+    }
+    assert_eq!(w.get(|s| s.library.titles[title].rated), 7);
+    w.click("unfold");
+    assert!(w.get(|s| s.state.open));
+    w.keys("down down");
+    assert!(w.get(|s| s.state.ly > 0.));
+    w.keys("escape");
+    assert_eq!(w.get(|s| (s.state.view, s.state.open)), (View::Title, false));
 }
 
 #[gpui::test]

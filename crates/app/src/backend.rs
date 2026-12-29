@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::NAME;
 use library::db::Mark;
 use library::sync;
 use library::{Art, Db, Library, Remote};
 use serde::{Deserialize, Serialize};
+use silo::downloads::Device;
 use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
 use silo::types::{CalendarEvent, EffectiveSettingValue, MediaRequest};
 use silo::{Change, Client, Proof, Tokens, Url};
@@ -22,6 +24,7 @@ const LISTING: Duration = Duration::from_secs(2 * 3600);
 const CALM: Duration = Duration::from_millis(1500);
 /// Between two pages read ahead: the server has other things to do.
 const GENTLE: Duration = Duration::from_millis(250);
+const BETWEEN_POSTERS: Duration = Duration::from_millis(30);
 /// A shot of Tears of Steel, (CC) Blender Foundation.
 pub const WELCOME: &[u8] = include_bytes!("../assets/welcome.jpg");
 const LISTED: &str = "listed";
@@ -105,6 +108,7 @@ pub struct Backend {
     /// None on the first launch.
     pub account: Option<Account>,
     pub client: Option<Client>,
+    device: Device,
     db: Option<Db>,
     /// For the images, which are asked for from other threads.
     images: Arc<Images>,
@@ -183,12 +187,14 @@ impl Backend {
             handle: runtime.handle().clone(),
             client: Mutex::default(),
         });
+        let device = Device { id: device(&paths.data)?, name: machine_name() };
         let mut backend = Self {
             runtime: Some(runtime),
             paths,
             news,
             account,
             client: None,
+            device,
             db: None,
             images,
             service: None,
@@ -376,7 +382,13 @@ impl Backend {
     pub fn serve(&mut self) {
         self.stop();
         let (Some(client), Some(db), Some(runtime)) = (&self.client, &self.db, &self.runtime) else { return };
-        self.service = Some(runtime.spawn(serve(client.clone(), db.clone(), self.news.clone())));
+        self.service = Some(runtime.spawn(serve(
+            client.clone(),
+            self.device.clone(),
+            db.clone(),
+            self.news.clone(),
+            self.images.clone(),
+        )));
     }
 
     /// Nothing is read from the server any more.
@@ -394,6 +406,28 @@ impl Drop for Backend {
             runtime.shutdown_background();
         }
     }
+}
+
+/// How this computer is named in the list of devices of the server.
+pub fn machine_name() -> String {
+    let name = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    match name.trim() {
+        "" => NAME.to_owned(),
+        name => format!("{NAME} ({name})"),
+    }
+}
+
+/// The name of this installation on every server, made once. A copy kept offline belongs to it.
+fn device(data: &Path) -> std::io::Result<String> {
+    let file = data.join("device");
+    if let Ok(id) = std::fs::read_to_string(&file)
+        && !id.trim().is_empty()
+    {
+        return Ok(id.trim().to_owned());
+    }
+    let id = silo::playback::uuid().map_err(std::io::Error::other)?;
+    std::fs::write(&file, &id)?;
+    Ok(id)
 }
 
 /// Reads the database and shows it.
@@ -430,7 +464,7 @@ struct Stale {
 }
 
 /// Follows the server until the session ends.
-async fn serve(client: Client, db: Db, news: Teller) {
+async fn serve(client: Client, device: Device, db: Db, news: Teller, images: Arc<Images>) {
     let (tell, mut changes) = mpsc::unbounded_channel();
     let listening = tokio::spawn(silo::listen(client.clone(), move |change| tell.send(change).is_ok()));
     // Stops with this task.
@@ -493,11 +527,16 @@ async fn serve(client: Client, db: Db, news: Teller) {
             }
         }
         let all = relist || stale.all && listed_ago(&db).is_none_or(|ago| ago >= LISTING);
-        match refresh(&client, &db, &news, &stale, all).await {
+        match refresh(&client, &device, &db, &news, &stale, all).await {
             Ok(()) => {
                 relist = false;
                 if stale.catalog || all {
-                    ahead = Some(AbortOnDrop(tokio::spawn(read_ahead(client.clone(), db.clone(), news.clone()))));
+                    ahead = Some(AbortOnDrop(tokio::spawn(read_ahead(
+                        client.clone(),
+                        db.clone(),
+                        news.clone(),
+                        images.clone(),
+                    ))));
                 }
             }
             Err(error) => log::warn!("the catalog is not up to date: {error}"),
@@ -538,7 +577,14 @@ impl<T> Drop for AbortOnDrop<T> {
 
 /// Reads what is out of date. The answer is about the catalog: one part that a server refuses, such as requests that
 /// are turned off, does not keep the others from being read.
-async fn refresh(client: &Client, db: &Db, news: &Teller, stale: &Stale, all: bool) -> library::sync::Result<()> {
+async fn refresh(
+    client: &Client,
+    device: &Device,
+    db: &Db,
+    news: &Teller,
+    stale: &Stale,
+    all: bool,
+) -> library::sync::Result<()> {
     let warn = |part: &str, done: library::sync::Result<()>| {
         if let Err(error) = done {
             log::warn!("{part} not up to date: {error}");
@@ -550,7 +596,7 @@ async fn refresh(client: &Client, db: &Db, news: &Teller, stale: &Stale, all: bo
     if stale.lists {
         warn("lists", sync::lists(client, db).await);
         let asked = Instant::now();
-        match client.settings(&[AUDIO_LANGUAGE, SUBTITLE_MODE]).await {
+        match client.settings(device, &[AUDIO_LANGUAGE, SUBTITLE_MODE]).await {
             Ok(habits) => news.send(News::Habits(asked, habits)),
             Err(error) => log::warn!("habits not up to date: {error}"),
         }
@@ -570,7 +616,8 @@ async fn refresh(client: &Client, db: &Db, news: &Teller, stale: &Stale, all: bo
 }
 
 /// Reads the pages of the titles one after the other, for the filter by director and for the offline mode.
-async fn read_ahead(client: Client, db: Db, news: Teller) {
+async fn read_ahead(client: Client, db: Db, news: Teller, images: Arc<Images>) {
+    images.posters(&db).await;
     const BATCH: usize = 40;
     // Refused this time: the others must still be read.
     let mut failed: HashSet<String> = HashSet::new();
@@ -620,12 +667,16 @@ impl Images {
         if let Ok(bytes) = std::fs::read(&file) {
             return Ok(bytes);
         }
+        self.handle.block_on(self.fetch(address))
+    }
+
+    async fn fetch(&self, address: &Remote) -> Result<Vec<u8>, artwork::Error> {
+        let file = self.dir.join(file_name(address.path()));
         let client = self.client.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let bytes =
-            self.handle.block_on(client.ok_or(artwork::Error::Missing)?.image(&address.0)).map_err(|error| {
-                log::debug!("image: {error}");
-                artwork::Error::Missing
-            })?;
+        let bytes = client.ok_or(artwork::Error::Missing)?.image(&address.0).await.map_err(|error| {
+            log::debug!("image: {error}");
+            artwork::Error::Missing
+        })?;
         // Written aside, then moved: a cut leaves no half image.
         let part = file.with_extension(format!("part{:?}", std::thread::current().id()));
         let written = std::fs::create_dir_all(&self.dir)
@@ -635,6 +686,21 @@ impl Images {
             log::warn!("an image cannot be kept: {error}");
         }
         Ok(bytes)
+    }
+
+    /// Brings the posters that were never shown, the newest titles first: a wall has to be there when it is scrolled.
+    async fn posters(&self, db: &Db) {
+        /// About a tenth of the space images may take.
+        const MOST: usize = 1500;
+        let Ok(library) = db.read() else { return };
+        for poster in library.titles.iter().filter_map(|title| title.poster.as_ref()).take(MOST) {
+            let Art::Silo(address) = poster else { continue };
+            if !self.dir.join(file_name(address.path())).exists() {
+                _ = self.fetch(address).await;
+                // What is on screen goes first.
+                tokio::time::sleep(BETWEEN_POSTERS).await;
+            }
+        }
     }
 }
 
