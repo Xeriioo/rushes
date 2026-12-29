@@ -502,7 +502,7 @@ impl Screen {
         let mut lines = vec![head.into_any_element()];
         for (i, r) in requests.iter().enumerate() {
             let row = self.request_row(r, i + 1 == requests.len(), window, cx);
-            lines.push(super::home::opens(("waiting", i), r.title, row, cx));
+            lines.push(self.opens(("waiting", i), r.title, row, cx));
         }
         lines
     }

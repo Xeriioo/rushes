@@ -10,6 +10,7 @@ mod knob;
 mod layout;
 mod meter;
 mod motion;
+mod pad;
 mod picture;
 mod play;
 mod screen;
@@ -65,6 +66,7 @@ fn main() {
         let library = sample.unwrap_or_default();
         let window = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
+                cx.spawn_in(window, async move |screen, cx| pad::run(screen, cx).await).detach();
                 let mut screen = screen::Screen::new(library, backend, settings, window, cx);
                 screen.open_paths(&files, window, cx);
                 screen

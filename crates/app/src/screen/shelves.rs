@@ -65,7 +65,7 @@ impl Screen {
         let (w, _) = size.picture();
         let head = self.line_head(id, name, titles.len(), w, all, cx);
         let strip = self.strip(id, titles.len(), w, size.height(), window, cx, |this, k, window, cx| {
-            this.picture_of(id, titles[k], size, window, cx)
+            this.picture_of(id, titles[k], k, size, window, cx)
         });
         div().child(head).child(strip).into_any_element()
     }
@@ -172,11 +172,13 @@ impl Screen {
             .into_any_element()
     }
 
-    /// The poster of a title, or a scene of it, with its name. A click opens its page.
+    /// The poster of a title, or a scene of it, with its name. A click opens its page. `k` is its place in the line.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn picture_of(
         &self,
         group: &'static str,
         title: usize,
+        k: usize,
         size: Size,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -196,7 +198,7 @@ impl Screen {
         let seen = window.use_keyed_state((group, title), cx, |_, _| Rc::new(Cell::new([0.; 4])));
         let seen = seen.read(cx).clone();
         let away = self.offline && !film.here;
-        let mut tile = Tile::new([0., 0., w, h], if wide { 13. } else { 11. }, image);
+        let mut tile = Tile::new([0., 0., w, h], tile_radius(wide), image);
         tile.progress = film.progress;
         tile.bar = (10., 4.);
         tile.opacity = if away { 0.28 } else { 1. };
@@ -211,6 +213,14 @@ impl Screen {
         tile.captions.push(caption(film.title.clone(), 13.5, 9., t.fg));
         tile.captions.push(caption(note, 12.5, 28., t.muted));
         let place = seen.clone();
+        let leave = seen.clone();
+        let act = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if !wide {
+                this.motion.lift_off(title, leave.get());
+            }
+            this.open_title(title, window, cx);
+        };
+        let spot = self.spot((group, title), tile_radius(wide), Some((k, w + GAP)), cx, act);
         div()
             .id((group, title))
             .debug_selector(|| format!("{group}-{title}"))
@@ -243,6 +253,7 @@ impl Screen {
                 }),
             )
             .child(tile.draw_within(grown, seen, &t))
+            .child(div().absolute().top_0().left_0().w(px(w)).h(px(h)).child(spot))
             // Without artwork the title says what it is.
             .when(missing && !wide, |d| {
                 let name = div().absolute().top_0().left_0().w(px(w)).h(px(h)).p(px(12.));
@@ -250,6 +261,10 @@ impl Screen {
             })
             .into_any_element()
     }
+}
+
+fn tile_radius(wide: bool) -> f32 {
+    if wide { 13. } else { 11. }
 }
 
 fn scene_note(film: &Title) -> String {

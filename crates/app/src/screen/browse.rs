@@ -256,42 +256,47 @@ impl Screen {
             "genres" => Only { genre: Some(name.to_owned()), ..Default::default() },
             _ => Only { maker: Some(name.to_owned()), ..Default::default() },
         };
-        let list = names.iter().take(shown).enumerate().map(|(k, (name, titles))| {
-            let on = use_spring((id, k), if k == chosen { 1. } else { 0. }, Tune::NAV, window, cx).clamp(0., 1.);
-            let wall = only(name);
-            let label = if id == "genres" { data::genre(name).to_owned() } else { name.clone() };
-            div()
-                .id((id, k + NAMES))
-                .debug_selector(|| format!("{id}-{k}"))
-                .role(gpui::accesskit::Role::Button)
-                .aria_label(label.clone())
-                .absolute()
-                .left(px((k / lines) as f32 * column))
-                .top(px((k % lines) as f32 * NAME_H))
-                .w(px(column - 16.))
-                .h(px(NAME_H))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .min_w_0()
-                        .heading(29., "Geist T25")
-                        .line_height(px(NAME_H))
-                        .truncate()
-                        .text_color(mix(t.muted, t.fg, on))
-                        .child(label),
-                )
-                .child(div().flex_none().mt(px(8.)).body(13.5).text_color(t.muted).child(titles.len().to_string()))
-                .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                    if *on && this.browse.pointed.get(id).is_none_or(|p| p.0 != k) && this.drag.is_none() {
-                        this.browse.pointed.insert(id, (k, Some(Entrance::now())));
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| this.open_wall(wall.clone(), window, cx)))
-        });
+        let list =
+            names.iter().take(shown).enumerate().map(|(k, (name, titles))| {
+                let on = use_spring((id, k), if k == chosen { 1. } else { 0. }, Tune::NAV, window, cx).clamp(0., 1.);
+                let wall = only(name);
+                let chosen = wall.clone();
+                let label = if id == "genres" { data::genre(name).to_owned() } else { name.clone() };
+                div()
+                    .id((id, k + NAMES))
+                    .debug_selector(|| format!("{id}-{k}"))
+                    .role(gpui::accesskit::Role::Button)
+                    .aria_label(label.clone())
+                    .absolute()
+                    .left(px((k / lines) as f32 * column))
+                    .top(px((k % lines) as f32 * NAME_H))
+                    .w(px(column - 16.))
+                    .h(px(NAME_H))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .heading(29., "Geist T25")
+                            .line_height(px(NAME_H))
+                            .truncate()
+                            .text_color(mix(t.muted, t.fg, on))
+                            .child(label),
+                    )
+                    .child(div().flex_none().mt(px(8.)).body(13.5).text_color(t.muted).child(titles.len().to_string()))
+                    .child(self.spot((id, k), 0., None, cx, move |this, window, cx| {
+                        this.open_wall(chosen.clone(), window, cx)
+                    }))
+                    .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                        if *on && this.drag.is_none() {
+                            this.point_at_name(id, k);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_wall(wall.clone(), window, cx)))
+            });
         let list: Vec<_> = list.collect();
         let reduced = cx.reduce_motion();
         let height = (lines as f32 * NAME_H).max(GATHERED_W * 1.5);
@@ -326,6 +331,13 @@ impl Screen {
             .child(div().h(px(46.)).section().text_color(t.fg).child(heading.to_owned()))
             .child(div().relative().h(px(height)).children(list).child(gathered))
             .into_any_element()
+    }
+
+    /// The posters of a name gather.
+    pub(super) fn point_at_name(&mut self, id: &'static str, k: usize) {
+        if self.browse.pointed.get(id).is_none_or(|p| p.0 != k) {
+            self.browse.pointed.insert(id, (k, Some(Entrance::now())));
+        }
     }
 
     /// The names of the groups of the wall, over their first line.
