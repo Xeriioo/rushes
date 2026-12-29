@@ -6,8 +6,7 @@ GenericName[fr]=Films et séries
 Comment=Films and series, from Silo and from this PC
 Comment[fr]=Films et séries, depuis Silo et depuis ce PC
 Exec=rushes %F
-# No icon of its own yet: this one is in every theme.
-Icon=applications-multimedia
+Icon=io.github.xeriioo.Rushes
 Terminal=false
 Categories=AudioVideo;Video;Player;
 Keywords=silo;movies;films;series;video;
