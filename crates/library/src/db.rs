@@ -18,7 +18,7 @@ pub(crate) const SILO: &str = "silo";
 const FINISHED: f64 = 0.95;
 
 /// What the user says of a title.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mark {
     Wanted,
     Liked,
@@ -268,6 +268,23 @@ impl Db {
                 // Seen or not, it is no longer in progress.
                 tx.execute("DELETE FROM progress WHERE id = ?1", [id])?;
                 tx.execute("DELETE FROM resume WHERE title = ?1", [id])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Replaces the whole list of a mark. For `Wanted` and `Liked`, which the server can list.
+    pub fn put_marked(&self, mark: Mark, titles: &[CatalogItem]) -> Result<()> {
+        let column = match mark {
+            Mark::Wanted => "wanted",
+            Mark::Liked => "liked",
+            Mark::Seen => "seen",
+        };
+        self.write(|tx| {
+            tx.execute(&format!("UPDATE copy SET {column} = 0 WHERE source = ?1 AND {column} = 1"), [SILO])?;
+            let mut put = tx.prepare(&format!("UPDATE copy SET {column} = 1 WHERE source = ?1 AND id = ?2"))?;
+            for title in titles {
+                put.execute([SILO, &title.content_id])?;
             }
             Ok(())
         })

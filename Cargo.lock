@@ -3165,11 +3165,13 @@ version = "0.1.0"
 dependencies = [
  "jiff 0.2.46",
  "log",
+ "mock-silo",
  "rusqlite",
  "serde",
  "serde_json",
  "silo",
  "thiserror 2.0.27",
+ "tokio",
 ]
 
 [[package]]
@@ -5299,6 +5301,7 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "url",
 ]
 
 [[package]]

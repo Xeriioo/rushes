@@ -171,6 +171,7 @@ impl State {
             self.view = View::Home;
         }
         self.hot = self.hot.and_then(&to);
+        self.starring = self.starring.iter().filter_map(|&t| to(t)).collect();
         self.trail.retain_mut(|place| match to(place.current) {
             Some(title) => {
                 place.current = title;

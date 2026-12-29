@@ -14,17 +14,31 @@ use crate::error::{Error, Result};
 use crate::types::EventsSocketTicket;
 
 /// What to read again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     /// The server answers. Anything may have changed meanwhile.
     Connected,
     /// The server stopped answering.
     Lost,
     Catalog,
-    /// Progress and marks.
-    Marks,
+    /// What the profile may see changed: titles may be gone.
+    Access,
+    /// Progress, and what to go on with.
+    Progress,
+    /// A title was marked, here or on another device.
+    Mark(Mark),
     /// Requests, new episodes.
     News,
+}
+
+/// The marks that changed, and only those.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    pub content_id: String,
+    pub in_watchlist: Option<bool>,
+    pub is_favorite: Option<bool>,
+    pub played: Option<bool>,
 }
 
 const CHANNELS: [&str; 3] = ["catalog", "user_state", "notifications"];
@@ -32,6 +46,9 @@ const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LAST_WAIT: Duration = Duration::from_secs(30);
 /// The server pings well within this.
 const SILENCE: Duration = Duration::from_secs(90);
+
+/// A proxy can take the connection and never answer.
+const OPENING: Duration = Duration::from_secs(15);
 
 /// Without live updates, everything is read again this often.
 const DEAF: Duration = Duration::from_secs(5 * 60);
@@ -41,6 +58,8 @@ struct Frame {
     r#type: String,
     #[serde(default)]
     channel: String,
+    #[serde(default)]
+    data: serde_json::Value,
 }
 
 /// How a connection ended.
@@ -103,14 +122,20 @@ async fn connection(client: &Client, tell: &mut impl FnMut(Change) -> bool) -> R
     let offered = HeaderValue::from_str(&offered).map_err(|error| Error::Unexpected(error.to_string()))?;
     request.headers_mut().insert("Sec-WebSocket-Protocol", offered);
     // From here on nothing says that the server is lost: it just gave the ticket. The next one will tell.
-    let (mut socket, _) = connect_async(request).await.map_err(unexpected)?;
+    let opened = tokio::time::timeout(OPENING, connect_async(request)).await;
+    let (mut socket, _) =
+        opened.map_err(|_| Error::Unexpected("the socket does not open".to_owned()))?.map_err(unexpected)?;
     loop {
         let Ok(message) = tokio::time::timeout(SILENCE, socket.next()).await else { return Ok(End::Later) };
         let text = match message {
             Some(Ok(Message::Text(text))) => text,
             Some(Ok(Message::Close(frame))) => {
                 return match frame.map(|f| u16::from(f.code)) {
-                    Some(4001 | 4003) => Ok(End::Again),
+                    Some(4001) => {
+                        tell(Change::Access);
+                        Ok(End::Again)
+                    }
+                    Some(4003) => Ok(End::Again),
                     // The session was refused. A refresh tells if it is really over.
                     Some(4002) => client.renew_now().await.map(|()| End::Later),
                     _ => Ok(End::Later),
@@ -127,7 +152,10 @@ async fn connection(client: &Client, tell: &mut impl FnMut(Change) -> bool) -> R
                 Change::Connected
             }
             ("event", "catalog") => Change::Catalog,
-            ("event", "user_state") => Change::Marks,
+            ("event", "user_state") => match serde_json::from_value::<Mark>(frame.data) {
+                Ok(mark) if mark.in_watchlist.or(mark.is_favorite).or(mark.played).is_some() => Change::Mark(mark),
+                _ => Change::Progress,
+            },
             ("event", "notifications") => Change::News,
             _ => continue,
         };

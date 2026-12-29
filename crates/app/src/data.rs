@@ -71,7 +71,7 @@ impl Home {
 /// The directors with the most films, until the collections of the server are there.
 fn directors(library: &Library) -> Vec<Collection> {
     let mut found: Vec<Collection> = Vec::new();
-    for (i, t) in library.titles.iter().enumerate().take(2000).filter(|(_, t)| !t.is_series()) {
+    for (i, t) in library.titles.iter().enumerate().take(2000).filter(|(_, t)| !t.is_series() && !t.by.is_empty()) {
         match found.iter_mut().find(|c| c.name == t.by) {
             Some(c) => c.titles.push(i),
             None => found.push(Collection { name: t.by.clone(), titles: vec![i] }),

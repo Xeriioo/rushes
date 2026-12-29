@@ -335,11 +335,18 @@ impl Screen {
             n if crate::i18n::french() => format!("Silo ne répond pas. {n} titres sont sur ce PC."),
             n => format!("Silo does not answer. {n} titles are on this PC."),
         };
-        let again = Button::new("retry", Look::Tile).small().label(tr("Réessayer", "Try again")).on_click(cx.listener(
-            |this, _, _, _| {
-                if let Some(backend) = &mut this.backend {
-                    backend.serve();
-                }
+        let ended = self.hello.ended;
+        let (text, label) = match ended {
+            Some(_) => {
+                (tr("Ta session est terminée.", "Your session is over.").to_owned(), tr("Se connecter", "Sign in"))
+            }
+            None => (text, tr("Réessayer", "Try again")),
+        };
+        let again = Button::new("retry", Look::Tile).small().label(label).on_click(cx.listener(
+            move |this, _, window, cx| match (ended, &mut this.backend) {
+                (Some(step), _) => this.greet(step, window, cx),
+                (None, Some(backend)) => backend.serve(),
+                _ => {}
             },
         ));
         Some(self.bar(opacity, text, Some(again), cx))

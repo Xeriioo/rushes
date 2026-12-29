@@ -10,6 +10,7 @@ description = "Client of a Silo server: sign-in, catalog, marks, live updates"
 futures-util.workspace = true
 log.workspace = true
 reqwest.workspace = true
+url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -19,7 +19,7 @@ use ui::anim::Entrance;
 use ui::input::Changed;
 use ui::{TextField, theme};
 
-use crate::backend::{Backend, Content, News};
+use crate::backend::{Backend, Content, News, Told};
 use crate::data::Home;
 use crate::i18n::tr;
 use crate::layout::{self, Frame, resist};
@@ -101,7 +101,7 @@ enum Axis {
 impl Screen {
     pub fn new(
         library: Library,
-        backend: Option<(Backend, flume::Receiver<News>)>,
+        backend: Option<(Backend, flume::Receiver<Told>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -109,8 +109,8 @@ impl Screen {
         let (backend, news) = backend.unzip();
         let news = cx.spawn_in(window, async move |this, cx| {
             let Some(news) = news else { return };
-            while let Ok(news) = news.recv_async().await {
-                if this.update_in(cx, |this: &mut Self, window, cx| this.hear(news, window, cx)).is_err() {
+            while let Ok((library, news)) = news.recv_async().await {
+                if this.update_in(cx, |this: &mut Self, window, cx| this.hear(library, news, window, cx)).is_err() {
                     break;
                 }
             }
@@ -189,7 +189,12 @@ impl Screen {
         screen
     }
 
-    fn hear(&mut self, news: News, window: &mut Window, cx: &mut Context<Self>) {
+    fn hear(&mut self, library: u32, news: News, window: &mut Window, cx: &mut Context<Self>) {
+        // The session belongs to the server, not to a library.
+        let current = self.backend.as_ref().is_some_and(|b| b.is_current(library));
+        if !current && !matches!(news, News::Session) {
+            return;
+        }
         match news {
             News::Content(content) => self.show(*content, cx),
             News::Online(on) => {
@@ -200,14 +205,25 @@ impl Screen {
                 cx.notify();
             }
             News::Session => self.keep_session(cx),
-            News::SignedOut => self.greet(Step::Browser, window, cx),
-            News::Locked => self.greet(Step::Pin, window, cx),
+            News::SignedOut => self.session_ended(Step::Browser, window, cx),
+            News::Locked => self.session_ended(Step::Pin, window, cx),
+            News::Unreadable => self.complain(
+                tr("La bibliothèque de ce PC ne s’ouvre pas.", "The library on this PC cannot be opened."),
+                cx,
+            ),
         }
+    }
+
+    fn session_ended(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        (self.hello.ended, self.offline) = (Some(step), true);
+        self.greet(step, window, cx);
     }
 
     /// The library was read again. What is on screen stays where it is: only its numbers change.
     fn show(&mut self, content: Content, cx: &mut Context<Self>) {
-        self.whole = content.whole;
+        // Without a server there is no listing to wait for.
+        let alone = self.backend.as_ref().is_some_and(|b| b.account.as_ref().is_some_and(|a| a.server.is_none()));
+        self.whole = content.whole || alone;
         let before = std::mem::replace(&mut self.library, content.library);
         self.home = Home::new(&self.library, &content.requests, &content.calendar);
         let to = |old: usize| self.library.find(&before.titles.get(old)?.id);

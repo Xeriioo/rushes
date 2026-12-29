@@ -5,6 +5,7 @@ use reqwest::header::RETRY_AFTER;
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use url::Host;
 
 use crate::error::{Error, Problem, Result};
 use crate::types::{Refreshed, SystemInfo};
@@ -33,26 +34,51 @@ type Keep = Box<dyn Fn() + Send + Sync>;
 
 struct Session {
     tokens: Mutex<Option<(Tokens, Instant)>>,
-    profile: Mutex<Option<Proof>>,
     /// One refresh at a time: the refresh token is used once.
     refreshing: tokio::sync::Mutex<()>,
     /// Told each time the tokens change, to keep them.
     keep: Keep,
 }
 
-/// Cheap to clone. All clones share the session.
+/// Cheap to clone. All clones share the session. Each keeps its profile: work started for one never goes on as another.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base: Url,
     session: Arc<Session>,
+    profile: Option<Proof>,
+}
+
+/// In whose name a request is sent.
+#[derive(Clone, Copy, PartialEq)]
+enum As {
+    Profile,
+    /// The server checks any profile it is given. Choosing one must work when the last one is locked or gone.
+    Account,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The addresses to try for what was typed: `silo.example.org`, `192.168.1.4:8080`, or a whole address.
+/// Whether an address can only be on the user's own network, where servers often have no certificate.
+fn at_home(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => {
+            let [a, b, ..] = ip.octets();
+            // The last one is the range of private networks such as NetBird and Tailscale.
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || (a == 100 && (64..128).contains(&b))
+        }
+        Some(Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        Some(Host::Domain(name)) => {
+            !name.contains('.') || [".local", ".lan", ".home.arpa", ".internal"].iter().any(|end| name.ends_with(end))
+        }
+        None => false,
+    }
+}
+
+/// The addresses to try for what was typed: `silo.example.org`, `192.168.1.4:8080`, or a whole address. Without
+/// encryption only at home, or when it was typed: the password would be readable on the way.
 pub fn origin(typed: &str) -> Vec<Url> {
     let typed = typed.trim().trim_end_matches('/');
     let parse = |text: String| {
@@ -66,7 +92,8 @@ pub fn origin(typed: &str) -> Vec<Url> {
     if typed.starts_with("http://") || typed.starts_with("https://") {
         return parse(typed.to_owned()).into_iter().collect();
     }
-    [format!("https://{typed}"), format!("http://{typed}")].into_iter().filter_map(parse).collect()
+    let plain = parse(format!("http://{typed}")).filter(at_home);
+    parse(format!("https://{typed}")).into_iter().chain(plain).collect()
 }
 
 fn http() -> Result<reqwest::Client> {
@@ -104,7 +131,7 @@ impl Client {
         Err(last)
     }
 
-    /// `keep` is told each time the tokens or the profile changed and have to be kept.
+    /// `keep` is told each time the tokens changed and have to be kept.
     pub fn new(
         base: Url,
         tokens: Option<Tokens>,
@@ -115,11 +142,10 @@ impl Client {
         let far = Instant::now() + Duration::from_secs(24 * 3600);
         let session = Session {
             tokens: Mutex::new(tokens.map(|t| (t, far))),
-            profile: Mutex::new(profile),
             refreshing: tokio::sync::Mutex::new(()),
             keep: Box::new(keep),
         };
-        Ok(Self { http: http()?, base, session: Arc::new(session) })
+        Ok(Self { http: http()?, base, session: Arc::new(session), profile })
     }
 
     pub fn base(&self) -> &Url {
@@ -134,13 +160,13 @@ impl Client {
         lock(&self.session.tokens).as_ref().map(|(tokens, _)| tokens.clone())
     }
 
-    pub fn set_profile(&self, profile: Option<Proof>) {
-        *lock(&self.session.profile) = profile;
-        (self.session.keep)();
+    /// The same session, for another profile.
+    pub fn acting_as(&self, profile: Option<Proof>) -> Self {
+        Self { profile, ..self.clone() }
     }
 
-    pub fn profile(&self) -> Option<Proof> {
-        lock(&self.session.profile).clone()
+    pub fn profile(&self) -> Option<&Proof> {
+        self.profile.as_ref()
     }
 
     pub(crate) fn set_tokens(&self, tokens: Option<Tokens>, expires_in: u64) {
@@ -166,8 +192,8 @@ impl Client {
     pub async fn media_headers(&self) -> Result<Vec<(String, String)>> {
         let mut headers = vec![("Authorization".to_owned(), format!("Bearer {}", self.access().await?))];
         if let Some(profile) = self.profile() {
-            headers.push(("X-Profile-Id".to_owned(), profile.id));
-            headers.extend(profile.token.map(|token| ("X-Profile-Token".to_owned(), token)));
+            headers.push(("X-Profile-Id".to_owned(), profile.id.clone()));
+            headers.extend(profile.token.clone().map(|token| ("X-Profile-Token".to_owned(), token)));
         }
         Ok(headers)
     }
@@ -180,18 +206,26 @@ impl Client {
     }
 
     pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
-        let answer = self.send(true, || self.http.get(self.with(path, query))).await?;
+        let answer = self.send(As::Profile, true, || self.http.get(self.with(path, query))).await?;
         Ok(answer.json().await?)
     }
 
+    pub(crate) async fn get_as_account<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        Ok(self.send(As::Account, true, || self.http.get(self.url(path))).await?.json().await?)
+    }
+
+    pub(crate) async fn post_as_account<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        Ok(self.send(As::Account, false, || self.http.post(self.url(path)).json(body)).await?.json().await?)
+    }
+
     pub(crate) async fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
-        let answer = self.send(false, || self.http.post(self.url(path)).json(body)).await?;
+        let answer = self.send(As::Profile, false, || self.http.post(self.url(path)).json(body)).await?;
         Ok(answer.json().await?)
     }
 
     /// For the operations that answer nothing.
     pub(crate) async fn tell(&self, method: Method, path: &str) -> Result<()> {
-        self.send(false, || self.http.request(method.clone(), self.url(path))).await.map(drop)
+        self.send(As::Profile, false, || self.http.request(method.clone(), self.url(path))).await.map(drop)
     }
 
     /// Without a session: signing in.
@@ -211,15 +245,15 @@ impl Client {
 
     /// Sends with the session, renews it once if it was refused, and waits when the server asks to. `again` says that
     /// sending twice is harmless.
-    async fn send(&self, again: bool, build: impl Fn() -> RequestBuilder) -> Result<Response> {
+    async fn send(&self, who: As, again: bool, build: impl Fn() -> RequestBuilder) -> Result<Response> {
         let mut renewed = false;
         let mut tries = 0;
         loop {
             let access = self.access().await?;
             let mut request = build().bearer_auth(&access);
-            if let Some(profile) = self.profile() {
-                request = request.header("X-Profile-Id", profile.id);
-                if let Some(token) = profile.token {
+            if let Some(profile) = self.profile().filter(|_| who == As::Profile) {
+                request = request.header("X-Profile-Id", &profile.id);
+                if let Some(token) = &profile.token {
                     request = request.header("X-Profile-Token", token);
                 }
             }
@@ -300,9 +334,15 @@ mod tests {
     #[test]
     fn an_address_is_completed() {
         let all = |typed: &str| origin(typed).iter().map(Url::to_string).collect::<Vec<_>>();
-        assert_eq!(all(" silo.example.org/ "), ["https://silo.example.org/", "http://silo.example.org/"]);
+        assert_eq!(all("http://silo.example.org"), ["http://silo.example.org/"]);
         assert_eq!(all("http://10.0.0.4:8080/activate?x=1"), ["http://10.0.0.4:8080/"]);
         assert_eq!(all("10.0.0.4:8080")[1], "http://10.0.0.4:8080/");
+        // A password never goes out in clear because a certificate is wrong.
+        assert_eq!(all(" silo.example.org/ "), ["https://silo.example.org/"]);
+        assert_eq!(all("8.8.8.8"), ["https://8.8.8.8/"]);
+        for home in ["nas:8080", "silo.local", "100.77.1.2", "[fd00::1]"] {
+            assert_eq!(all(home).len(), 2, "{home}");
+        }
         assert!(all("").is_empty() && all("not an address").is_empty());
     }
 }

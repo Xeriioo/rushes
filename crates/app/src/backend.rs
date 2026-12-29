@@ -1,10 +1,12 @@
 //! Everything slow, away from the window: the network, the database, the files. The window sends work with
 //! [`Backend::run`] and hears about changes as [`News`].
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use library::db::Mark;
 use library::sync;
 use library::{Art, Db, Library, Remote};
 use serde::{Deserialize, Serialize};
@@ -25,7 +27,9 @@ const LISTED: &str = "listed";
 /// Images kept on disk.
 const PICTURES: u64 = 1 << 30;
 
-/// What the window has to know.
+/// What the window has to know, and for which library it was read: news of a library that was left is dropped.
+pub type Told = (u32, News);
+
 pub enum News {
     Content(Box<Content>),
     /// The server answers, or stopped.
@@ -36,6 +40,21 @@ pub enum News {
     SignedOut,
     /// The profile asks for its PIN again.
     Locked,
+    /// The library of this PC cannot be opened.
+    Unreadable,
+}
+
+/// Where the work for one library tells its news.
+#[derive(Clone)]
+struct Teller {
+    news: flume::Sender<Told>,
+    library: u32,
+}
+
+impl Teller {
+    fn send(&self, news: News) {
+        _ = self.news.send((self.library, news));
+    }
 }
 
 #[derive(Default)]
@@ -78,7 +97,7 @@ struct Paths {
 pub struct Backend {
     runtime: Option<Runtime>,
     paths: Paths,
-    news: flume::Sender<News>,
+    news: Teller,
     /// None on the first launch.
     pub account: Option<Account>,
     pub client: Option<Client>,
@@ -120,7 +139,8 @@ impl Paths {
 
 impl Backend {
     /// Reads who the user is, and starts reading what they have.
-    pub fn open(news: flume::Sender<News>) -> std::io::Result<Self> {
+    pub fn open(news: flume::Sender<Told>) -> std::io::Result<Self> {
+        let news = Teller { news, library: 0 };
         let paths = Paths::find();
         std::fs::create_dir_all(&paths.data)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -144,6 +164,9 @@ impl Backend {
     }
 
     fn open_database(&mut self) {
+        // Nothing of the last library may reach the next one, even if that one cannot be opened.
+        self.db = None;
+        self.news.library += 1;
         let Some(account) = self.account.as_ref().filter(|a| a.server.is_none() || a.profile.is_some()) else { return };
         match Db::open(&self.paths.database(account)) {
             Ok(db) => {
@@ -151,8 +174,11 @@ impl Backend {
                 let news = self.news.clone();
                 self.spawn_blocking(move || show(&db, &news));
             }
-            // Shown as an empty library that fills again.
-            Err(error) => log::error!("{error}"),
+            Err(error) => {
+                log::error!("{error}");
+                self.news.send(News::Content(Box::default()));
+                self.news.send(News::Unreadable);
+            }
         }
     }
 
@@ -169,6 +195,11 @@ impl Backend {
         if let Some(runtime) = &self.runtime {
             runtime.spawn_blocking(work);
         }
+    }
+
+    /// Whether `news` are about the library on screen.
+    pub fn is_current(&self, library: u32) -> bool {
+        library == self.news.library
     }
 
     /// Runs `work` away from the window. The answer can be awaited there. None if the app is closing.
@@ -205,7 +236,7 @@ impl Backend {
     /// The session as it has to be kept, None when there is nothing to keep.
     pub fn session(&self) -> Option<Session> {
         let client = self.client.as_ref()?;
-        Some(Session { tokens: client.tokens()?, profile: client.profile() })
+        Some(Session { tokens: client.tokens()?, profile: client.profile().cloned() })
     }
 
     pub fn set_account(&mut self, account: Option<Account>) {
@@ -227,15 +258,33 @@ impl Backend {
         self.stop();
         let news = self.news.clone();
         let (tokens, profile) = session.map_or((None, None), |s| (Some(s.tokens), s.profile));
-        let client = Client::new(server, tokens, profile, move || _ = news.send(News::Session))?;
-        self.client = Some(client.clone());
-        *self.images.client.lock().unwrap_or_else(PoisonError::into_inner) = Some(client.clone());
+        let client = Client::new(server, tokens, profile, move || news.send(News::Session))?;
+        self.set_client(Some(client.clone()));
         Ok(client)
     }
 
-    /// The profile was chosen: opens its library and keeps it up to date from now on.
-    pub fn enter(&mut self, account: Account) {
+    fn set_client(&mut self, client: Option<Client>) {
+        *self.images.client.lock().unwrap_or_else(PoisonError::into_inner) = client.clone();
+        self.client = client;
+    }
+
+    /// Somebody signed in, and did not say yet who watches.
+    pub fn leave_profile(&mut self) {
         self.stop();
+        self.set_client(self.client.as_ref().map(|client| client.acting_as(None)));
+    }
+
+    /// Only the files of this PC from now on.
+    pub fn leave_server(&mut self) {
+        self.stop();
+        self.set_client(None);
+        self.enter(Account::default(), None);
+    }
+
+    /// The profile was chosen: opens its library and keeps it up to date from now on.
+    pub fn enter(&mut self, account: Account, proof: Option<Proof>) {
+        self.stop();
+        self.set_client(self.client.as_ref().map(|client| client.acting_as(proof)));
         if self.account.as_ref() != Some(&account) || self.db.is_none() {
             self.set_account(Some(account));
             self.open_database();
@@ -267,20 +316,20 @@ impl Drop for Backend {
 }
 
 /// Reads the database and shows it.
-fn show(db: &Db, news: &flume::Sender<News>) {
+fn show(db: &Db, news: &Teller) {
     let started = Instant::now();
     let read = || -> library::db::Result<Content> {
         Ok(Content {
             library: db.read()?,
             requests: db.note(sync::REQUESTS)?.unwrap_or_default(),
             calendar: db.note(sync::CALENDAR)?.unwrap_or_default(),
-            whole: db.note::<SystemTime>(LISTED)?.is_some(),
+            whole: db.note::<Option<SystemTime>>(LISTED)?.is_some(),
         })
     };
     match read() {
         Ok(content) => {
             log::debug!("{} titles read in {:?}", content.library.titles.len(), started.elapsed());
-            _ = news.send(News::Content(Box::new(content)));
+            news.send(News::Content(Box::new(content)));
         }
         Err(error) => log::error!("{error}"),
     }
@@ -289,19 +338,23 @@ fn show(db: &Db, news: &flume::Sender<News>) {
 /// What is out of date.
 #[derive(Default)]
 struct Stale {
-    marks: bool,
+    progress: bool,
+    lists: bool,
+    /// Something was written already: only to be shown.
+    shown: bool,
     news: bool,
     catalog: bool,
     all: bool,
 }
 
 /// Follows the server until the session ends.
-async fn serve(client: Client, db: Db, news: flume::Sender<News>) {
+async fn serve(client: Client, db: Db, news: Teller) {
     let (tell, mut changes) = mpsc::unbounded_channel();
     let listening = tokio::spawn(silo::listen(client.clone(), move |change| tell.send(change).is_ok()));
     // Stops with this task.
     let _listening = AbortOnDrop(listening);
     let mut ahead: Option<AbortOnDrop<()>> = None;
+    let mut relist = false;
     loop {
         let first = tokio::select! {
             change = changes.recv() => match change {
@@ -309,42 +362,64 @@ async fn serve(client: Client, db: Db, news: flume::Sender<News>) {
                 // The listener only ends with the session.
                 None => {
                     let locked = matches!(sync::marks(&client, &db).await, Err(sync::Error::Silo(silo::Error::Locked)));
-                    _ = news.send(if locked { News::Locked } else { News::SignedOut });
+                    news.send(if locked { News::Locked } else { News::SignedOut });
                     return;
                 }
             },
             () = tokio::time::sleep(LISTING) => Change::Connected,
         };
+        let at_once = matches!(first, Change::Connected | Change::Lost);
         let mut stale = Stale::default();
+        let mut access = false;
         let mut note = |change| match change {
             Change::Connected => {
-                stale = Stale { marks: true, news: true, catalog: true, all: true };
-                _ = news.send(News::Online(true));
+                stale = Stale { progress: true, lists: true, shown: true, news: true, catalog: true, all: true };
+                news.send(News::Online(true));
             }
-            Change::Lost => _ = news.send(News::Online(false)),
+            Change::Lost => news.send(News::Online(false)),
+            Change::Access => access = true,
             Change::Catalog => stale.catalog = true,
-            Change::Marks => stale.marks = true,
+            Change::Progress => stale.progress = true,
+            Change::Mark(mark) => {
+                let marks =
+                    [(Mark::Wanted, mark.in_watchlist), (Mark::Liked, mark.is_favorite), (Mark::Seen, mark.played)];
+                for (which, on) in marks.into_iter().filter_map(|(which, on)| Some((which, on?))) {
+                    if let Err(error) = db.mark(&mark.content_id, which, on) {
+                        log::error!("{error}");
+                    }
+                    stale.shown = true;
+                    // What to go on with depends on what was seen.
+                    stale.progress |= which == Mark::Seen;
+                }
+            }
             Change::News => stale.news = true,
         };
         note(first);
-        if first != Change::Connected && first != Change::Lost {
+        if !at_once {
             tokio::time::sleep(CALM).await;
         }
         while let Ok(change) = changes.try_recv() {
             note(change);
         }
-        let all = stale.all && listed_ago(&db).is_none_or(|ago| ago >= LISTING);
-        let done = refresh(&client, &db, &news, &stale, all).await;
-        match done {
+        if access {
+            // Kept until a listing succeeds, even across a launch.
+            relist = true;
+            if let Err(error) = db.set_note(LISTED, &None::<SystemTime>) {
+                log::error!("{error}");
+            }
+        }
+        let all = relist || stale.all && listed_ago(&db).is_none_or(|ago| ago >= LISTING);
+        match refresh(&client, &db, &news, &stale, all).await {
             Ok(()) => {
-                if stale.catalog || stale.all {
+                relist = false;
+                if stale.catalog || all {
                     ahead = Some(AbortOnDrop(tokio::spawn(read_ahead(client.clone(), db.clone(), news.clone()))));
                 }
             }
-            Err(error) => log::warn!("the library is not up to date: {error}"),
+            Err(error) => log::warn!("the catalog is not up to date: {error}"),
         }
         // Read again what is on disk even after a failure: a part of it is new.
-        if stale.marks || stale.news || stale.catalog {
+        if stale.progress || stale.lists || stale.shown || stale.news || stale.catalog || all {
             let (db, news) = (db.clone(), news.clone());
             _ = tokio::task::spawn_blocking(move || show(&db, &news)).await;
         }
@@ -354,7 +429,7 @@ async fn serve(client: Client, db: Db, news: flume::Sender<News>) {
 
 /// Time since the last full listing, kept across launches.
 fn listed_ago(db: &Db) -> Option<Duration> {
-    let at = db.note::<SystemTime>(LISTED).ok().flatten()?;
+    let at = db.note::<Option<SystemTime>>(LISTED).ok().flatten().flatten()?;
     at.elapsed().ok()
 }
 
@@ -366,40 +441,57 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-async fn refresh(
-    client: &Client,
-    db: &Db,
-    news: &flume::Sender<News>,
-    stale: &Stale,
-    all: bool,
-) -> library::sync::Result<()> {
-    // One part that a server refuses does not keep the others from being read.
-    let marks = if stale.marks { sync::marks(client, db).await } else { Ok(()) };
-    let requests = if stale.news { sync::news(client, db).await } else { Ok(()) };
+/// Reads what is out of date. The answer is about the catalog: one part that a server refuses, such as requests that
+/// are turned off, does not keep the others from being read.
+async fn refresh(client: &Client, db: &Db, news: &Teller, stale: &Stale, all: bool) -> library::sync::Result<()> {
+    let warn = |part: &str, done: library::sync::Result<()>| {
+        if let Err(error) = done {
+            log::warn!("{part} not up to date: {error}");
+        }
+    };
+    if stale.progress {
+        warn("progress", sync::marks(client, db).await);
+    }
+    if stale.lists {
+        warn("lists", sync::lists(client, db).await);
+    }
+    if stale.news {
+        warn("requests", sync::requests(client, db).await);
+        warn("calendar", sync::calendar(client, db).await);
+    }
     if stale.catalog && !all {
         sync::latest(client, db).await?;
     }
     if all {
         sync::catalog(client, db, || show(db, news)).await?;
-        db.set_note(LISTED, &SystemTime::now())?;
+        db.set_note(LISTED, &Some(SystemTime::now()))?;
     }
-    marks.and(requests)
+    Ok(())
 }
 
 /// Reads the pages of the titles one after the other, for the filter by director and for the offline mode.
-async fn read_ahead(client: Client, db: Db, news: flume::Sender<News>) {
+async fn read_ahead(client: Client, db: Db, news: Teller) {
     const BATCH: usize = 40;
+    // Refused this time: the others must still be read.
+    let mut failed: HashSet<String> = HashSet::new();
     loop {
-        let Ok(ids) = db.without_detail(BATCH) else { return };
+        let Ok(mut ids) = db.without_detail(BATCH + failed.len()) else { return };
+        ids.retain(|id| !failed.contains(id));
         for id in &ids {
             match sync::detail(&client, &db, id).await {
                 Ok(()) => {}
                 Err(sync::Error::Silo(silo::Error::Refused { status: 404, .. } | silo::Error::Unexpected(_))) => {
                     _ = db.skip_detail(id);
                 }
-                Err(error) => {
+                Err(sync::Error::Silo(
+                    error @ (silo::Error::Offline | silo::Error::SignedOut | silo::Error::Locked),
+                )) => {
                     log::debug!("reading ahead stops: {error}");
                     return;
+                }
+                Err(error) => {
+                    log::debug!("a title cannot be read ahead: {error}");
+                    failed.insert(id.clone());
                 }
             }
             tokio::time::sleep(GENTLE).await;

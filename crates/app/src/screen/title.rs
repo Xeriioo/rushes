@@ -1,7 +1,9 @@
 //! The page of a title: its scenes, people, episodes and details. And the page of somebody.
 
+use std::collections::HashMap;
+
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, IntoElement, Window, div, px};
+use gpui::{AnyElement, Context, IntoElement, Task, Window, div, px};
 use library::db::Mark;
 use library::model::Kind;
 use library::sheet::{Episode, Person, SeasonState};
@@ -30,6 +32,10 @@ pub(super) struct Open {
     pub person: Person,
     /// Season being asked for.
     asking: Option<u32>,
+    /// What the server is told, one request at a time per title and mark, and where the user wants it.
+    marking: HashMap<(String, Mark), bool>,
+    /// The disk read again. Apart from the reading that waits for the server, which it must not stop.
+    again: Option<Task<()>>,
 }
 
 impl Screen {
@@ -83,7 +89,7 @@ impl Screen {
         });
         // A title that was never read has no director and no logo yet: the library has them once the page is read.
         let unknown = title.by.is_empty();
-        self.reading = cx.spawn(async move |this, cx| {
+        let reading = cx.spawn(async move |this, cx| {
             let alone = second.is_none();
             if let Some(sheet) = first.await {
                 let known = this.update(cx, |this, cx| this.set_sheet(sheet, alone, cx));
@@ -101,6 +107,11 @@ impl Screen {
                 });
             }
         });
+        if ask {
+            self.reading = reading;
+        } else {
+            self.page.again = Some(reading);
+        }
     }
 
     fn set_sheet(&mut self, sheet: Result<Sheet, String>, last: bool, cx: &mut Context<Self>) {
@@ -288,29 +299,74 @@ impl Screen {
         let (Some(client), Some(db), Some(id)) = (backend.client.clone(), backend.db(), before.silo.clone()) else {
             return;
         };
-        let sent = backend.run(async move {
-            match mark {
-                Mark::Wanted => client.set_watchlist(&id, on).await,
-                Mark::Liked => client.set_favorite(&id, on).await,
-                Mark::Seen => client.set_watched(&id, on).await,
-            }?;
-            let kept = tokio::task::spawn_blocking(move || db.mark(&id, mark, on)).await;
-            if let Ok(Err(error)) = kept {
-                log::error!("{error}");
-            }
-            Ok::<_, silo::Error>(())
-        });
-        cx.spawn(async move |this, cx| {
-            let Some(Err(error)) = sent.await else { return };
-            log::warn!("a mark was refused: {error}");
-            _ = this.update(cx, |this, cx| {
-                if let Some(k) = this.library.find(&before.id) {
-                    this.library.titles[k] = before;
+        // A request is on its way: the next one leaves after it, if it is still needed.
+        if self.page.marking.insert((id.clone(), mark), on).is_none() {
+            self.send_mark(client, db, id, before, mark, on, cx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_mark(
+        &mut self,
+        client: silo::Client,
+        db: library::Db,
+        id: String,
+        before: Title,
+        mark: Mark,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = &self.backend else { return };
+        let sent = {
+            let (client, db, id) = (client.clone(), db.clone(), id.clone());
+            backend.run(async move {
+                match mark {
+                    Mark::Wanted => client.set_watchlist(&id, on).await,
+                    Mark::Liked => client.set_favorite(&id, on).await,
+                    Mark::Seen => client.set_watched(&id, on).await,
+                }?;
+                let kept = tokio::task::spawn_blocking(move || db.mark(&id, mark, on)).await;
+                if let Ok(Err(error)) = kept {
+                    log::error!("{error}");
                 }
-                this.complain(tr("Silo n’a pas enregistré. Réessaie.", "Silo did not save it. Try again."), cx);
+                Ok::<_, silo::Error>(())
+            })
+        };
+        cx.spawn(async move |this, cx| {
+            let sent = sent.await;
+            _ = this.update(cx, |this, cx| {
+                let wanted = this.page.marking.remove(&(id.clone(), mark)).unwrap_or(on);
+                match sent {
+                    Some(Ok(())) if wanted != on => {
+                        this.page.marking.insert((id.clone(), mark), wanted);
+                        this.send_mark(client, db, id, before, mark, wanted, cx);
+                    }
+                    Some(Err(error)) => {
+                        log::warn!("a mark was refused: {error}");
+                        if wanted == on {
+                            this.unmark(&before, mark, !on);
+                        }
+                        this.complain(tr("Silo n’a pas enregistré. Réessaie.", "Silo did not save it. Try again."), cx);
+                    }
+                    _ => {}
+                }
             });
         })
         .detach();
+    }
+
+    /// Puts one mark back. The others may have changed since.
+    fn unmark(&mut self, before: &Title, mark: Mark, was: bool) {
+        let Some(k) = self.library.find(&before.id) else { return };
+        let title = &mut self.library.titles[k];
+        match mark {
+            Mark::Wanted => title.wanted = was,
+            Mark::Liked => title.liked = was,
+            Mark::Seen => {
+                title.seen = was;
+                (title.progress, title.next) = (before.progress, before.next.clone());
+            }
+        }
     }
 
     /// Asks for a season. This may start a download: only ever on a click.
@@ -336,7 +392,17 @@ impl Screen {
                 poster_path: None,
                 seasons: vec![season],
             };
-            client.request(&wanted).await?;
+            match client.request(&wanted).await {
+                Ok(_) => {}
+                // One request at a time per series. It may be this very one, whose answer was lost.
+                Err(error @ silo::Error::Refused { status: 409, .. }) => {
+                    let known = client.request_detail("series", &tmdb.to_string()).await?;
+                    if !known.seasons.iter().any(|s| s.season_number == season && s.requested) {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
             if let Err(error) = db.ask(&id, season) {
                 log::error!("{error}");
             }
@@ -350,7 +416,13 @@ impl Screen {
                     Some(Ok(())) => this.asked(&film.id, season, cx),
                     Some(Err(error)) => {
                         log::warn!("a request was refused: {error}");
-                        this.complain(tr("La demande n’est pas partie. Réessaie.", "Request not sent. Try again."), cx);
+                        let text = match error {
+                            silo::Error::Refused { status: 409, .. } => {
+                                tr("Cette série a déjà une demande en cours.", "This series already has a request.")
+                            }
+                            _ => tr("La demande n’est pas partie. Réessaie.", "Request not sent. Try again."),
+                        };
+                        this.complain(text, cx);
                     }
                     None => {}
                 }
@@ -482,7 +554,7 @@ impl Screen {
         let t = theme(cx);
         let person = &self.page.person;
         let titles = &self.state.starring;
-        let films = titles.iter().all(|&k| self.library.titles[k].kind == Kind::Film);
+        let films = titles.iter().filter_map(|&k| self.library.titles.get(k)).all(|t| t.kind == Kind::Film);
         let (one, many) =
             if films { (("film", "movie"), ("films", "movies")) } else { (("titre", "title"), ("titres", "titles")) };
         let note = format!("{} {}", count(titles.len(), one, many), tr("dans ta bibliothèque", "in your library"));

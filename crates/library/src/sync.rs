@@ -3,7 +3,7 @@
 use silo::Client;
 use silo::types::{CalendarEvent, CatalogItem, ItemDetail, MediaRequest, RequestMediaSeason};
 
-use crate::db::{self, Db};
+use crate::db::{self, Db, Mark};
 use crate::model::Kind;
 use crate::sheet::{SeasonState, seasons_note, tiles_note};
 
@@ -21,8 +21,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub const REQUESTS: &str = "requests";
 pub const CALENDAR: &str = "calendar";
 const ROUND: &str = "round";
-/// How far ahead the calendar looks.
-/// The server refuses a longer range.
+/// How far ahead the calendar looks. The server refuses a longer range.
 const AHEAD_DAYS: i64 = 30;
 
 /// Lists all the titles. `shown` is called each time there is something new to show.
@@ -73,10 +72,22 @@ pub async fn marks(client: &Client, db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// The requests of the profile, and what comes out soon.
-pub async fn news(client: &Client, db: &Db) -> Result<()> {
+/// The watchlist and the favourites, which may have changed on another device while nobody listened.
+pub async fn lists(client: &Client, db: &Db) -> Result<()> {
+    db.put_marked(Mark::Wanted, &client.watchlist().await?)?;
+    db.put_marked(Mark::Liked, &client.favorites().await?)?;
+    Ok(())
+}
+
+/// The requests of the profile.
+pub async fn requests(client: &Client, db: &Db) -> Result<()> {
     let requests: Vec<MediaRequest> = client.my_requests().await?;
     db.set_note(REQUESTS, &requests)?;
+    Ok(())
+}
+
+/// What comes out soon.
+pub async fn calendar(client: &Client, db: &Db) -> Result<()> {
     let today = jiff::Zoned::now().date();
     let end = today.saturating_add(jiff::Span::new().days(AHEAD_DAYS));
     let events: Vec<CalendarEvent> = client.calendar(&today.to_string(), &end.to_string()).await?;

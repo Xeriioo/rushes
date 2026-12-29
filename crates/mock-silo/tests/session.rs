@@ -65,16 +65,21 @@ fn refresh_rotates() {
 fn profile_with_a_pin() {
     let (mock, _media) = start(|_| {});
     let mut client = Client::signed_in(&mock);
+    let pin = json!({ "pin": "1234" });
+    let right = client.post("/profiles/pr-salome/verify-pin", &pin).json();
     client.set("x-profile-id", "pr-salome");
-    let locked = client.get("/progress");
-    assert_eq!(locked.status, 403);
-    assert!(locked.json()["type"].as_str().unwrap().ends_with("/profile_verification_required"));
+    // Naming the locked profile is refused everywhere, even to unlock it.
+    for locked in
+        [client.get("/progress"), client.get("/profiles"), client.post("/profiles/pr-salome/verify-pin", &pin)]
+    {
+        assert_eq!(locked.status, 403);
+        assert!(locked.json()["type"].as_str().unwrap().ends_with("/profile_verification_required"));
+    }
 
-    let wrong = client.post("/profiles/pr-salome/verify-pin", &json!({ "pin": "0000" }));
-    assert_eq!(wrong.json()["valid"], false);
-    let right = client.post("/profiles/pr-salome/verify-pin", &json!({ "pin": "1234" })).json();
     assert_eq!(right["valid"], true);
     client.set("x-profile-token", right["profile_token"].as_str().unwrap());
+    let wrong = client.post("/profiles/pr-salome/verify-pin", &json!({ "pin": "0000" }));
+    assert_eq!(wrong.json()["valid"], false);
     assert_eq!(client.get("/progress").status, 200);
 }
 

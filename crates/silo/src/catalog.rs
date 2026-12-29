@@ -60,6 +60,14 @@ impl Client {
         Ok(self.get::<SectionCollection>("/home/sections", &query).await?.sections)
     }
 
+    pub async fn watchlist(&self) -> Result<Vec<CatalogItem>> {
+        self.all("/watchlist", PAGE).await
+    }
+
+    pub async fn favorites(&self) -> Result<Vec<CatalogItem>> {
+        self.all("/favorites", PAGE).await
+    }
+
     pub async fn progress(&self) -> Result<Vec<ProgressEntry>> {
         self.all("/progress", "100").await
     }

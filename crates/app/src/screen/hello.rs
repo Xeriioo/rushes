@@ -44,11 +44,14 @@ pub(super) struct Hello {
     /// The profile under the pointer or reached with the arrows.
     picked: Option<usize>,
     chosen: Option<Who>,
+    /// The session ended and nobody signed in again: the step to go on with.
+    pub ended: Option<Step>,
     problem: Option<String>,
     busy: bool,
     entered: Entrance,
     /// What was asked to the server. Dropped when the user goes elsewhere.
     task: Option<Task<()>>,
+    keeping: Task<()>,
 }
 
 /// A line of the panel and its height: the panel is as tall as what it holds, and moves when it changes.
@@ -77,10 +80,12 @@ impl Hello {
             profiles: Vec::new(),
             picked: None,
             chosen: None,
+            ended: None,
             problem: None,
             busy: false,
             entered: Entrance::now(),
             task: None,
+            keeping: Task::ready(()),
         }
     }
 }
@@ -318,6 +323,10 @@ impl Screen {
     }
 
     pub(super) fn list_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(backend) = &mut self.backend {
+            backend.leave_profile();
+        }
+        self.keep_session(cx);
         let Some(client) = self.client() else { return };
         self.ask(async move { client.profiles().await }, window, cx, |this, profiles, window, cx| {
             this.hello.profiles = profiles;
@@ -333,9 +342,8 @@ impl Screen {
         if profile.has_pin {
             self.hello.pin.update(cx, |field, cx| field.set_text("", cx));
             self.step(Step::Pin, window, cx);
-        } else if let Some(client) = self.client() {
-            client.set_profile(Some(Proof { id: profile.id, token: None }));
-            self.enter(cx);
+        } else {
+            self.enter(Proof { id: profile.id, token: None }, cx);
         }
     }
 
@@ -345,12 +353,13 @@ impl Screen {
         if pin.is_empty() {
             return;
         }
-        self.ask(async move { client.unlock(&who.id, &pin).await }, window, cx, |this, right, _, cx| {
+        self.ask(async move { client.unlock(&who.id, &pin).await }, window, cx, |this, proof, _, cx| {
             this.hello.pin.update(cx, |field, cx| field.set_text("", cx));
-            if right {
-                this.enter(cx);
-            } else {
-                this.hello.problem = Some(tr("Ce n’est pas le bon code.", "That is not the right PIN.").to_owned());
+            match proof {
+                Some(proof) => this.enter(proof, cx),
+                None => {
+                    this.hello.problem = Some(tr("Ce n’est pas le bon code.", "That is not the right PIN.").to_owned());
+                }
             }
         });
     }
@@ -358,20 +367,22 @@ impl Screen {
     /// Only the files of this PC.
     fn without_server(&mut self, cx: &mut Context<Self>) {
         if let Some(backend) = &mut self.backend {
-            backend.enter(Account::default());
+            backend.leave_server();
         }
         self.arrive(cx);
     }
 
-    fn enter(&mut self, cx: &mut Context<Self>) {
+    fn enter(&mut self, proof: Proof, cx: &mut Context<Self>) {
         let (Some(server), Some(who)) = (self.hello.server.clone(), self.hello.chosen.clone()) else { return };
         if let Some(backend) = &mut self.backend {
-            backend.enter(Account { server: Some(server.to_string()), profile: Some(who) });
+            backend.enter(Account { server: Some(server.to_string()), profile: Some(who) }, Some(proof));
         }
+        self.keep_session(cx);
         self.arrive(cx);
     }
 
     fn arrive(&mut self, cx: &mut Context<Self>) {
+        (self.hello.ended, self.offline) = (None, false);
         self.state.view = View::Home;
         self.state.page = crate::state::Page::Home;
         self.motion.restart();
@@ -408,9 +419,11 @@ impl Screen {
             };
             let session = kept.and_then(|kept| serde_json::from_slice::<Session>(&kept).ok());
             _ = this.update_in(cx, |this, window, cx| {
-                let known =
-                    this.backend.as_ref().is_some_and(|b| b.account.as_ref().is_some_and(|a| a.profile.is_some()));
                 let signed = session.is_some();
+                // The app may have been closed between signing in and choosing who watches.
+                let account = this.backend.as_ref().and_then(|b| b.account.as_ref()?.profile.as_ref());
+                let acting = session.as_ref().and_then(|s| s.profile.as_ref());
+                let known = account.zip(acting).is_some_and(|(a, b)| a.id == b.id);
                 let connected =
                     Url::parse(&server).ok().zip(this.backend.as_mut()).map(|(url, b)| b.connect(url, session));
                 match connected {
@@ -419,16 +432,33 @@ impl Screen {
                             backend.serve();
                         }
                     }
-                    Some(Ok(_)) => this.greet(Step::Browser, window, cx),
+                    Some(Ok(_)) => {
+                        this.greet(Step::Browser, window, cx);
+                        if signed {
+                            this.list_profiles(window, cx);
+                        }
+                    }
                     _ => this.greet(Step::Server, window, cx),
                 }
             });
         }));
     }
 
-    pub(super) fn keep_session(&self, cx: &mut Context<Self>) {
-        let Some(backend) = &self.backend else { return };
-        let Some(server) = backend.client.as_ref().map(|c| c.base().to_string()) else { return };
+    /// Writes the session. One writing at a time, or an old one could land last.
+    pub(super) fn keep_session(&mut self, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.hello.keeping, Task::ready(()));
+        self.hello.keeping = cx.spawn(async move |this, cx| {
+            before.await;
+            let Ok(Some(written)) = this.update(cx, |this, cx| this.write_session(cx)) else { return };
+            if let Err(error) = written.await {
+                log::warn!("the session cannot be kept in the keyring: {error}");
+            }
+        });
+    }
+
+    fn write_session(&self, cx: &mut Context<Self>) -> Option<Task<gpui::Result<()>>> {
+        let backend = self.backend.as_ref()?;
+        let server = backend.client.as_ref()?.base().to_string();
         let kept = backend.session().and_then(|session| serde_json::to_vec(&session).ok());
         if let Some(file) = backend.session_file() {
             let written = match kept {
@@ -438,18 +468,12 @@ impl Screen {
             if let Err(error) = written {
                 log::debug!("session file: {error}");
             }
-            return;
+            return None;
         }
-        let done = match kept {
+        Some(match kept {
             Some(kept) => cx.write_credentials(&server, NAME, &kept),
             None => cx.delete_credentials(&server),
-        };
-        cx.background_spawn(async move {
-            if let Err(error) = done.await {
-                log::warn!("the session cannot be kept in the keyring: {error}");
-            }
         })
-        .detach();
     }
 
     // ---- drawing -------------------------------------------------------------------------

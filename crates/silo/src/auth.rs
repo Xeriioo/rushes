@@ -83,22 +83,20 @@ impl Client {
             log::warn!("the server did not end the session: {error}");
         }
         self.set_tokens(None, 0);
-        self.set_profile(None);
     }
 
     pub async fn profiles(&self) -> Result<Vec<Profile>> {
-        Ok(self.get::<List<Profile>>("/profiles", &[]).await?.items)
+        Ok(self.get_as_account::<List<Profile>>("/profiles").await?.items)
     }
 
-    /// `false` when the PIN is wrong. Never sent twice: each try counts.
-    pub async fn unlock(&self, profile: &str, pin: &str) -> Result<bool> {
+    /// The proof to act as `profile`, None when the PIN is wrong. Never sent twice: each try counts.
+    pub async fn unlock(&self, profile: &str, pin: &str) -> Result<Option<Proof>> {
         let answer: ProfileVerification =
-            self.post(&format!("/profiles/{profile}/verify-pin"), &json!({ "pin": pin })).await?;
+            self.post_as_account(&format!("/profiles/{profile}/verify-pin"), &json!({ "pin": pin })).await?;
         if !answer.valid {
-            return Ok(false);
+            return Ok(None);
         }
         let token = answer.profile_token.ok_or_else(|| Error::Unexpected("no profile token".into()))?;
-        self.set_profile(Some(Proof { id: profile.to_owned(), token: Some(token) }));
-        Ok(true)
+        Ok(Some(Proof { id: profile.to_owned(), token: Some(token) }))
     }
 }

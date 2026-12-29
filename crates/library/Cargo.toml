@@ -15,5 +15,9 @@ serde_json.workspace = true
 silo.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+mock-silo = { path = "../mock-silo" }
+tokio.workspace = true
+
 [lints]
 workspace = true

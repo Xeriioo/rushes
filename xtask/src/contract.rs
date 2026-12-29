@@ -76,7 +76,10 @@ fn literals(source: &str) -> Vec<String> {
     let code = source.split("#[cfg(test)]").next().unwrap_or_default();
     let lines = code.lines().filter(|line| !line.trim_start().starts_with("//"));
     let quoted = lines.flat_map(|line| line.split('"').skip(1).step_by(2));
-    quoted.filter(|text| text.len() > 1 && text.starts_with('/') && !text.starts_with("/api")).map(str::to_owned).collect()
+    quoted
+        .filter(|text| text.len() > 1 && text.starts_with('/') && !text.starts_with("/api"))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether the specification has this path, whatever its parameters are called.

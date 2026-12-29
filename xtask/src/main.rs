@@ -11,7 +11,10 @@ fn main() -> anyhow::Result<()> {
         Some("contract") => contract::run(&args[1..]),
         Some("shot") => shot::run(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask contract <openapi.json>\n       cargo xtask shot [options] <script> [-- program arguments]\n\n{}", shot::HELP);
+            eprintln!(
+                "usage: cargo xtask contract <openapi.json>\n       cargo xtask shot [options] <script> [-- program arguments]\n\n{}",
+                shot::HELP
+            );
             std::process::exit(2);
         }
     }
