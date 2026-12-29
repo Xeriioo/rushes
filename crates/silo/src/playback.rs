@@ -559,6 +559,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_preview_leaves_no_place_behind() {
+        let (_mock, client, file) = ready().await;
+        let before = left_at(&client).await;
+        // The fake film is as long as whatever this machine has for it.
+        let half = client.watch("aiguilles").await.unwrap().versions[0].duration_seconds / 2.;
+        let wanted = Wanted { id: uuid().unwrap(), file: file.clone(), position: half, audio: None, subtitle: None };
+        playing(Attempt::preview(&client, Arc::default(), &wanted).await.unwrap()).discard().await.unwrap();
+        assert_eq!(left_at(&client).await, before);
+        playing(start(&client, &file, half).await).discard().await.unwrap();
+        assert_eq!(left_at(&client).await, Some(half));
+    }
+
+    #[tokio::test]
     async fn only_what_the_server_took_is_settled() {
         let (_mock, client, _) = ready().await;
         let item = |id: &str| ProgressSyncItem {
