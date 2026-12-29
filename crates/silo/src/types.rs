@@ -709,3 +709,49 @@ pub struct ProgressSyncItem {
     pub duration_ms: i64,
     pub updated_at: String,
 }
+
+// ---- copies kept on this PC ---------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadCapability {
+    pub enabled: bool,
+    pub allowed: bool,
+    pub file_delivery: bool,
+    pub quality_presets: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadCreated {
+    pub items: Vec<DownloadEntry>,
+}
+
+/// What the server knows of one copy on one device.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DownloadEntry {
+    pub id: String,
+    /// The film, or the series.
+    pub content_id: String,
+    pub episode_id: Option<String>,
+    pub file_size: u64,
+    /// preparing, ready, downloading, completed, failed, cancelled or revoked.
+    pub status: String,
+    /// Changes when the file is replaced by another.
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DownloadManifest {
+    pub container: String,
+    pub file_size: u64,
+    #[serde(default)]
+    pub subtitles: Vec<OfflineSubtitle>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct OfflineSubtitle {
+    pub language: String,
+    pub format: String,
+    pub forced: bool,
+    pub hearing_impaired: bool,
+    pub fetch_url: String,
+}
