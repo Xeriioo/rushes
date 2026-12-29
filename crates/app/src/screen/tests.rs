@@ -16,6 +16,7 @@ use crate::backend::{Account, Session, Who};
 use crate::settings::Show;
 
 mod player;
+mod together;
 
 const PROFILE: &str = "pr-camille";
 

@@ -2,7 +2,7 @@
 //! Numbers are those of the prototype at 1440 × 900 (design/DESIGN.md), anchored to the edge they belong to.
 
 use crate::screen::SUBTITLES;
-use crate::state::{Page, State, Strip, View};
+use crate::state::{Page, Room, State, Strip, View};
 
 /// The menu of a poster: its width, its lines, the room around them and to the edges of the window.
 pub const MENU_W: f32 = 236.;
@@ -15,6 +15,12 @@ pub const CORNER_W: f32 = 320.;
 pub const CORNER_PAD: f32 = 7.;
 pub const CORNER_BAR: f32 = 48.;
 const CORNER_EDGE: f32 = 20.;
+
+/// The room this window is in, over the pages: how far it is from the top right corner, its two widths, its first line.
+pub const ROOM_EDGE: f32 = 20.;
+pub const ROOM_W: f32 = 340.;
+pub const ROOM_FOLDED: f32 = 236.;
+pub const ROOM_HEAD: f32 = 52.;
 
 pub const LEFT: f32 = 100.;
 pub const RIGHT: f32 = 40.;
@@ -140,6 +146,9 @@ pub struct Goals {
     pub page: f32,
     /// The line that shows what the settings of the subtitles do.
     pub sample: f32,
+    /// The room, and what is under its first line.
+    pub room: f32,
+    pub room_open: f32,
 }
 
 /// `aspect` is width over height of the film.
@@ -215,6 +224,8 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         grip: show(!s.scenes),
         page: show(home && s.open),
         sample: show(home && s.open && s.page == Page::Settings && s.section == SUBTITLES),
+        room: show(s.room != Room::None && (home || title) && !s.idle),
+        room_open: show(s.room == Room::Open),
     }
 }
 

@@ -21,6 +21,7 @@ mod shelves;
 #[cfg(test)]
 mod tests;
 mod title;
+mod together;
 mod walk;
 
 use std::collections::HashMap;
@@ -91,6 +92,8 @@ pub struct Screen {
     filter: Entity<TextField>,
     asks: requests::Page,
     find: find::Find,
+    /// The room this window is in, with those who watch the same film.
+    together: together::Company,
     local: local::Page,
     /// The server lets films be kept on this PC.
     keeps: bool,
@@ -118,6 +121,9 @@ pub struct Screen {
     left: Option<(String, f64)>,
     /// Changes with whoever watches: an answer that was meant for somebody else is dropped.
     viewer: u32,
+    /// Films play without mpv: see [`Screen::play_on`].
+    #[cfg(test)]
+    pretends: Option<film::Pretence>,
     /// The menu of a poster.
     quick: Option<quick::Quick>,
     hover: Option<Task<()>>,
@@ -255,6 +261,7 @@ impl Screen {
             filter,
             asks,
             find,
+            together: together::Company::default(),
             local,
             keeps: false,
             lines: HashMap::new(),
@@ -272,6 +279,8 @@ impl Screen {
             next: None,
             left: None,
             viewer: 0,
+            #[cfg(test)]
+            pretends: None,
             quick: None,
             hover: None,
             hovered: None,
@@ -298,6 +307,7 @@ impl Screen {
 
     /// The app closes: the server is told where the film was left.
     fn end_film(&mut self) {
+        self.together.party = None;
         self.playing = None;
         self.preview.take_engine();
         self.leaving = None;
@@ -318,6 +328,7 @@ impl Screen {
             News::Online(on) => {
                 if on {
                     ui::art::retry(cx);
+                    self.read_rooms(cx);
                 }
                 let back = std::mem::replace(&mut self.offline, !on) && on;
                 if back && self.state.open && self.state.page == Page::Requests {
@@ -611,6 +622,7 @@ impl Screen {
         }
         window.focus(&self.focus, cx);
         self.hover = None;
+        self.fold_company(cx);
         if self.press_line(event.position, cx) {
             return;
         }
@@ -866,7 +878,7 @@ impl Screen {
             "escape" if scenes => self.show_scenes(false, cx),
             "escape" if self.playing.as_ref().is_some_and(|p| p.keys) => self.toggle_keys(cx),
             "escape" if !end && self.leave_panel(cx) => {}
-            "escape" => self.quit_film(window, cx),
+            "escape" => self.leave_film(window, cx),
             "enter" if end => self.play_next(window, cx),
             _ if end => return false,
             "enter" if scenes => match self.state.hot_card {
@@ -894,6 +906,7 @@ impl Screen {
             "q" => self.toggle_menu(Panel::Quality, cx),
             "i" => self.toggle_menu(Panel::Facts, cx),
             "?" => self.toggle_keys(cx),
+            "t" => self.show_company(window, cx),
             _ => return false,
         }
         true
@@ -1019,7 +1032,7 @@ impl Screen {
             return;
         }
         let stroke = &event.keystroke;
-        if self.quick_key(&stroke.key, window, cx) {
+        if self.quick_key(&stroke.key, window, cx) || self.company_key(event, window, cx) {
             return cx.stop_propagation();
         }
         if stroke.modifiers.control && stroke.key == "k" {
@@ -1267,6 +1280,7 @@ impl Render for Screen {
             .child(self.rail(cx))
             .children(self.back(cx))
             .children(self.corner(cx))
+            .children(self.company_panel(window, cx))
             .children(self.quick_menu(window, cx))
             .children(self.find_panel(window, cx))
             .children(self.notice(window, cx))

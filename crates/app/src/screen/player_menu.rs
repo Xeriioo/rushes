@@ -3,18 +3,19 @@
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, MouseButton, SharedString, Window, div, px};
+use gpui::{AnyElement, Context, MouseButton, Rgba, SharedString, Window, div, px};
 use player::TrackKind;
 use silo::playback::AUTO;
 use silo::types::WatchFileVersion;
 use ui::anim::{ease_out, use_spring};
-use ui::icon;
 use ui::spring::Tune;
 use ui::theme::{Type, over};
+use ui::{Button, Look, icon};
 
 use super::Screen;
 use super::film::{Playing, SPEEDS, Search, Sleep, Subtitle, speed_text};
 use super::knobs::On;
+use super::together::Wish;
 use crate::data::language;
 use crate::i18n::tr;
 use crate::knob::{self, DELAY, Kind, Knob, PICTURE, STYLE};
@@ -25,6 +26,8 @@ const WIDTH: f32 = 356.;
 const ROW_H: f32 = 40.;
 const FACT_H: f32 = 36.;
 const HEAD_H: f32 = 34.;
+const MAIN_H: f32 = 54.;
+const GAP_H: f32 = 10.;
 const PAD: f32 = 8.;
 /// What the menu leaves free at the top of the window.
 const MENU_ROOM: f32 = 80.;
@@ -51,6 +54,8 @@ pub(super) enum Panel {
     Speed,
     Sleep,
     Facts,
+    /// Who watches with us.
+    Company,
 }
 
 impl Panel {
@@ -66,6 +71,7 @@ impl Panel {
             Self::Speed => tr("Vitesse", "Speed"),
             Self::Sleep => tr("Minuterie", "Sleep timer"),
             Self::Facts => tr("Infos", "Info"),
+            Self::Company => tr("Ensemble", "Together"),
         }
     }
 }
@@ -86,6 +92,31 @@ pub(super) enum Line {
     Turn(Turn, String),
     Do(&'static str, Pick),
     Fact(&'static str, String),
+    /// Does something with what is on its right.
+    Give(&'static str, String, Pick),
+    /// What the panel is there for.
+    Main(String, Pick),
+    /// Something to read aloud, copied by a click.
+    Code(&'static str, String, Pick),
+    /// Somebody, and what they are doing.
+    Who(String, &'static str),
+    Name(String),
+    Gap,
+}
+
+/// The colours of a menu, over a film or over a page.
+#[derive(Clone, Copy)]
+pub(super) struct Ink {
+    pub text: Rgba,
+    pub muted: Rgba,
+    pub hover: Rgba,
+    pub main: Look,
+}
+
+impl Ink {
+    fn over_film() -> Self {
+        Self { text: over::text(), muted: over::muted(), hover: over::row_hover(), main: Look::White }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +143,7 @@ pub(super) enum Pick {
     ResetStyle,
     ResetPicture,
     Keys,
+    Company(Wish),
     Nothing,
 }
 
@@ -120,15 +152,39 @@ impl Line {
         Self::Pick { name: name.into(), note: String::new(), on, pick }
     }
 
-    /// Whether the arrows stop on it.
-    pub fn answers(&self) -> bool {
-        !matches!(self, Self::Head(_) | Self::Fact(..))
+    /// What it does when it is chosen.
+    pub fn deed(self) -> Option<Pick> {
+        match self {
+            Self::Pick { pick, .. } | Self::Do(_, pick) | Self::Give(_, _, pick) => Some(pick),
+            Self::Main(_, pick) | Self::Code(_, _, pick) => Some(pick),
+            _ => None,
+        }
     }
 
-    fn height(&self) -> f32 {
+    /// Whether the arrows stop on it.
+    pub fn answers(&self) -> bool {
+        !matches!(self, Self::Head(_) | Self::Fact(..) | Self::Who(..) | Self::Name(_) | Self::Gap)
+    }
+
+    #[cfg(test)]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Head(name) | Self::Fact(name, _) | Self::Do(name, _) | Self::Give(name, ..) => name,
+            Self::Go(panel, _) => panel.name(),
+            Self::Pick { name, .. } | Self::Who(name, _) | Self::Name(name) | Self::Main(name, _) => name,
+            Self::Code(name, ..) => name,
+            Self::Gap => "",
+            Self::Knob(knob) => knob.name(),
+            Self::Turn(..) => "",
+        }
+    }
+
+    pub fn height(&self) -> f32 {
         match self {
             Self::Head(_) => HEAD_H,
-            Self::Fact(..) => FACT_H,
+            Self::Fact(..) | Self::Who(..) | Self::Name(_) => FACT_H,
+            Self::Main(..) => MAIN_H,
+            Self::Gap => GAP_H,
             _ => ROW_H,
         }
     }
@@ -227,7 +283,11 @@ impl Screen {
                     Some(Line::Turn(turn, _)) => self.turn(turn, forward, cx),
                     Some(_) | None if key == "left" => _ = self.leave_panel(cx),
                     Some(Line::Go(panel, _)) => self.open_panel(panel, cx),
-                    Some(Line::Pick { pick, .. } | Line::Do(_, pick)) if key == "enter" => self.pick(pick, window, cx),
+                    Some(line) if key == "enter" => {
+                        if let Some(pick) = line.deed() {
+                            self.pick(pick, window, cx);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -246,7 +306,7 @@ impl Screen {
         }
     }
 
-    fn pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
         match pick {
             Pick::Audio(k) => self.choose_audio(k, cx),
             Pick::Subtitle(s) => self.choose_subtitle(s, cx),
@@ -267,6 +327,7 @@ impl Screen {
             }
             Pick::ResetPicture => self.set(|s| knob::reset(&PICTURE, s), window, cx),
             Pick::Keys => self.toggle_keys(cx),
+            Pick::Company(wish) => self.wish(wish, window, cx),
             Pick::Nothing => {}
         }
     }
@@ -297,8 +358,14 @@ impl Screen {
                     Line::Go(Panel::Subtitles, Knob::Size.text(s.style.size)),
                     Line::Go(Panel::Sound, if p.mute { tr("Coupé", "Muted").into() } else { volume(s.volume) }),
                     Line::Go(Panel::Picture, Knob::Shape.text(Knob::Shape.get(s))),
-                    Line::Go(Panel::Speed, speed_text(p.speed)),
-                    Line::Go(Panel::Sleep, sleep_text(p.sleep, p.what.episode.is_some())),
+                ]);
+                // Everyone goes at the same speed.
+                if !p.shared {
+                    lines.push(Line::Go(Panel::Speed, speed_text(p.speed)));
+                }
+                lines.push(Line::Go(Panel::Sleep, sleep_text(p.sleep, p.what.episode.is_some())));
+                lines.extend(self.company_line(p));
+                lines.extend([
                     Line::Go(Panel::Facts, String::new()),
                     Line::Do(tr("Raccourcis", "Shortcuts"), Pick::Keys),
                 ]);
@@ -362,6 +429,7 @@ impl Screen {
                 lines
             }
             Panel::Facts => facts(p),
+            Panel::Company => self.company_lines(),
         }
     }
 
@@ -403,7 +471,7 @@ impl Screen {
         };
         let mut rows = Vec::with_capacity(lines.len());
         for (k, line) in lines.into_iter().enumerate() {
-            rows.push(self.menu_line(k, line, p.row == Some(k), cx));
+            rows.push(self.menu_line(k, line, p.row == Some(k), Ink::over_film(), cx));
         }
         let panel = div()
             .id("player-menu")
@@ -467,7 +535,7 @@ impl Screen {
             .into_any_element()
     }
 
-    fn menu_line(&self, k: usize, line: Line, hot: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn menu_line(&self, k: usize, line: Line, hot: bool, ink: Ink, cx: &mut Context<Self>) -> AnyElement {
         let tall = line.height();
         let base = |name: SharedString| {
             div()
@@ -480,16 +548,16 @@ impl Screen {
                 .gap(px(10.))
                 .rounded(px(10.))
                 .medium(14.5)
-                .when(hot, |d| d.bg(over::row_hover()))
+                .when(hot, |d| d.bg(ink.hover))
                 .child(div().flex_1().min_w_0().truncate().child(name))
         };
         let note = |text: String| {
-            div().flex_none().max_w(px(WIDTH * 0.5)).truncate().body(14.).text_color(over::muted()).child(text)
+            div().flex_none().max_w(px(WIDTH * 0.5)).truncate().body(14.).text_color(ink.muted).child(text)
         };
-        let press = |row: gpui::Stateful<gpui::Div>| row.cursor_pointer().hover(|s| s.bg(over::row_hover()));
+        let press = |row: gpui::Stateful<gpui::Div>| row.cursor_pointer().hover(|s| s.bg(ink.hover));
         match line {
             Line::Head(text) => {
-                let text = div().pt(px(10.)).px(px(12.)).body(13.).text_color(over::muted()).child(text);
+                let text = div().pt(px(10.)).px(px(12.)).body(13.).text_color(ink.muted).child(text);
                 div().h(px(tall)).child(text).into_any_element()
             }
             Line::Fact(name, value) => div()
@@ -500,14 +568,67 @@ impl Screen {
                 .justify_between()
                 .gap(px(20.))
                 .body(14.)
-                .child(div().flex_none().text_color(over::muted()).child(name))
+                .child(div().flex_none().text_color(ink.muted).child(name))
                 .child(div().min_w_0().truncate().child(value))
+                .into_any_element(),
+            Line::Who(name, does) => div()
+                .h(px(tall))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(20.))
+                .medium(14.5)
+                .child(div().min_w_0().truncate().child(name))
+                .child(note(does.to_owned()))
+                .into_any_element(),
+            Line::Name(name) => div()
+                .h(px(tall))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .body(14.)
+                .text_color(ink.muted)
+                .child(div().min_w_0().truncate().child(name))
+                .into_any_element(),
+            Line::Gap => div().h(px(tall)).into_any_element(),
+            Line::Main(name, pick) => div()
+                .debug_selector(move || format!("line-{k}"))
+                .h(px(tall))
+                .flex()
+                .items_center()
+                .child(div().w_full().p(px(3.)).rounded(px(15.)).when(hot, |d| d.bg(ink.muted)).child(
+                    Button::new(("main", k), ink.main).icon("play").label(name).wide().on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            window.focus(&this.focus, cx);
+                            this.pick(pick.clone(), window, cx);
+                        },
+                    )),
+                ))
+                .into_any_element(),
+            Line::Code(name, value, pick) => press(base(name.into()))
+                .role(gpui::accesskit::Role::MenuItem)
+                .aria_label(format!("{name} {value}"))
+                .child(div().flex_none().mono(16.).text_color(ink.text).child(value))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.pick(pick.clone(), window, cx);
+                }))
+                .into_any_element(),
+            Line::Give(name, value, pick) => press(base(name.into()))
+                .role(gpui::accesskit::Role::MenuItem)
+                .aria_label(format!("{name} {value}"))
+                .child(note(value))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.pick(pick.clone(), window, cx);
+                }))
                 .into_any_element(),
             Line::Go(panel, value) => press(base(panel.name().into()))
                 .role(gpui::accesskit::Role::MenuItem)
                 .aria_label(panel.name())
                 .child(note(value))
-                .child(icon("right", 16., over::muted()))
+                .child(icon("right", 16., ink.muted))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus, cx);
                     this.open_panel(panel, cx);
@@ -517,7 +638,7 @@ impl Screen {
                 .role(gpui::accesskit::Role::RadioButton)
                 .aria_label(name)
                 .children((!more.is_empty()).then(|| note(more)))
-                .child(div().size(px(16.)).flex_none().children(on.then(|| icon("check", 16., over::text()))))
+                .child(div().size(px(16.)).flex_none().children(on.then(|| icon("check", 16., ink.text))))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus, cx);
                     this.pick(pick.clone(), window, cx);
@@ -621,7 +742,8 @@ fn in_use(p: &Playing, label: &str) -> bool {
 fn quality_lines(p: &Playing) -> Vec<Line> {
     let mut lines = Vec::new();
     let versions: Vec<&WatchFileVersion> = p.versions().collect();
-    if versions.len() > 1 {
+    // The file of a room is the same for everyone.
+    if versions.len() > 1 && !p.shared {
         let here = p.version().map(|v| v.file_id.as_str());
         lines.push(Line::Head(tr("Fichier", "File")));
         lines.extend(versions.into_iter().map(|v| Line::Pick {
