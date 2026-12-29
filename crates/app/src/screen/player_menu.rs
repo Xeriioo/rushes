@@ -657,7 +657,9 @@ fn received(p: &Playing) -> String {
     let (recipe, source) = (&load.recipe, &load.source);
     let height = recipe.height.or(source.height);
     let width = recipe.width.or(source.width.filter(|_| recipe.height.is_none() || recipe.height == source.height));
-    let size = height.map(|h| resolution(width.unwrap_or(h * 16 / 9), h));
+    // A wide film has fewer lines than its quality says: the name is the one that was chosen.
+    let rung = load.active.as_ref().and_then(|active| load.qualities.iter().find(|q| q.label == *active)?.height);
+    let size = rung.map(lines_name).or_else(|| height.map(|h| resolution(width.unwrap_or(h * 16 / 9), h)));
     let codec = recipe.video_codec.as_ref().or(source.video_codec.as_ref()).map(|c| codec_name(c));
     let speed = recipe.bitrate_kbps.or(source.bitrate_kbps).filter(|n| *n > 0).map(rate);
     [size, codec, speed].into_iter().flatten().collect::<Vec<_>>().join(", ")

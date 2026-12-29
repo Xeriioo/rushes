@@ -578,7 +578,7 @@ impl Screen {
             let title = self.library.titles.get(self.state.current).filter(|_| self.backend.is_none())?;
             Some(f64::from(title.progress * title.minutes) * 60.)
         };
-        let shown = || self.preview.going_on(self.library.titles.get(self.state.current)?);
+        let shown = || self.preview.going_on(self.library.titles.get(self.state.current)?, &what.id);
         let from = match self.settings.resume {
             true => from.or_else(shown).or(known).or_else(sample),
             false => from.or(Some(0.)),
@@ -1418,6 +1418,10 @@ impl Screen {
     /// Another file of the same film, with the sound in the same language.
     pub(super) fn choose_version(&mut self, file: &str, cx: &mut Context<Self>) {
         let Some(p) = &mut self.playing else { return };
+        // Before the first image, the place to start at is only known by the server.
+        if p.load.is_none() || p.gone {
+            return;
+        }
         let here = p.version().map(|v| v.file_id.clone());
         let Some(wanted) = p.versions().find(|v| v.file_id == file && here.as_deref() != Some(file)) else { return };
         let spoken = |of: &WatchFileVersion, k: usize| of.audio_tracks.get(k)?.language.as_deref().map(language);

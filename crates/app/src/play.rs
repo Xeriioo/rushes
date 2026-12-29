@@ -403,8 +403,8 @@ struct Server {
     /// The version of the film that plays.
     file: String,
     quality: String,
-    /// The version that played before the user asked for this one.
-    before: Option<String>,
+    /// The version that played before the user asked for this one, with its tracks.
+    before: Option<(String, SelectedTracksV3)>,
 }
 
 impl Server {
@@ -456,8 +456,13 @@ impl Server {
                     }
                     Some((Order::Version(file, position, audio), _)) => {
                         // Closed first: the account may only have the right to a few at a time.
-                        _ = self.leave(attempt.take(), position, Again::Lost).await;
-                        self.before = Some(std::mem::replace(&mut self.file, file));
+                        let tracks = match self.leave(attempt.take(), position, Again::Lost).await {
+                            Again::Tracks(tracks) => tracks,
+                            _ => SelectedTracksV3::default(),
+                        };
+                        let last = std::mem::replace(&mut self.file, file);
+                        // One that never played is not worth coming back to.
+                        self.before.get_or_insert((last, tracks));
                         pending = Some(Pending::new(Again::Tracks(heard(audio)), position));
                     }
                     Some((order, _)) => {
@@ -592,11 +597,17 @@ impl Server {
                 self.load(&attempt, None)?;
                 Ok(attempt)
             }
+            // The film before this one may still be closing, for an account with the right to one at a time.
+            Ok(Opened::Refused(terminal)) if terminal.retryable && asked.since() < BRIEF => {
+                log::info!("not yet: {} {}", terminal.reason, terminal.message);
+                Err(Turn::Later)
+            }
             Ok(Opened::Refused(terminal)) => {
                 log::warn!("refused: {} {}", terminal.reason, terminal.message);
                 // Better the film as it can be than no film.
+                let mut tracks = SelectedTracksV3 { subtitle: tracks.subtitle, ..heard(audio) };
                 if let Some(before) = self.before.take() {
-                    self.file = before;
+                    (self.file, tracks) = before;
                 } else if self.quality != AUTO {
                     self.quality = AUTO.to_owned();
                 } else {
@@ -604,12 +615,14 @@ impl Server {
                     return Err(Turn::Over);
                 }
                 self.tell(Told::Instead);
-                asked.why = Again::Tracks(SelectedTracksV3 { subtitle: tracks.subtitle, ..heard(audio) });
+                asked.why = Again::Tracks(tracks);
                 Err(Turn::Now)
             }
             Err(Error::Refused { status: 404, detail, .. }) if self.before.is_some() => {
                 log::warn!("this version is gone: {detail}");
-                self.file = self.before.take().unwrap_or_default();
+                if let Some((file, tracks)) = self.before.take() {
+                    (self.file, asked.why) = (file, Again::Tracks(tracks));
+                }
                 self.tell(Told::Instead);
                 Err(Turn::Now)
             }
@@ -629,6 +642,10 @@ impl Server {
                 self.quality = running.quality().to_owned();
                 let kept = before.filter(|_| chosen(&asked.why));
                 self.load(running, kept).map_or_else(|turn| turn, |()| Turn::Done)
+            }
+            Ok(Some(terminal)) if terminal.retryable && asked.since() < BRIEF => {
+                log::info!("not yet: {} {}", terminal.reason, terminal.message);
+                Turn::Later
             }
             Ok(Some(terminal)) if chosen(&asked.why) => {
                 log::info!("kept as it was: {} {}", terminal.reason, terminal.message);
@@ -889,6 +906,32 @@ mod tests {
         assert_eq!(second.source.media_file_id, other);
         assert_eq!(what(&second), ("480p", Some("480p"), 70.));
         assert_eq!(run.mock.state()["playback_sessions"].as_array().unwrap().len(), 1, "the first one is closed");
+        run.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_that_does_not_come_leaves_the_first_one_as_it_was() {
+        let run = Run::start(PlaybackMode::Direct, "orbite-basse", AUTO).await;
+        let (first, before) = run.load().await;
+        let Some(Told::Detail(detail)) = before.into_iter().next() else { panic!("no detail") };
+        run.orders.send(Order::Chose(heard(Some(1)))).unwrap();
+        run.mock.fail("/playback/start", 404, 1);
+        run.orders.send(Order::Version(detail.versions[1].file_id.clone(), 70., Some(0))).unwrap();
+        let (back, said) = run.load().await;
+        assert!(matches!(said[..], [Told::Instead]));
+        assert_eq!(back.source.media_file_id, first.source.media_file_id);
+        assert_eq!((back.audio, what(&back)), (Some(1), (AUTO, None, 70.)));
+        run.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_for_now_is_asked_again() {
+        let run = Run::start(PlaybackMode::Busy, "aiguilles", "480p").await;
+        while !matches!(run.hear().await, Told::Waiting) {}
+        run.mock.set_playback(PlaybackMode::Direct);
+        let (load, said) = run.load().await;
+        assert!(!said.iter().any(|t| matches!(t, Told::Instead)));
+        assert_eq!(what(&load), ("480p", Some("480p"), 20.));
         run.stop().await;
     }
 }

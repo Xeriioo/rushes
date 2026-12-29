@@ -126,6 +126,7 @@ struct Request<'a> {
     node: Node<'a>,
     number: u32,
     position: f64,
+    audio: Option<i64>,
     subtitle: Option<usize>,
     features: &'a [String],
     mode: PlaybackMode,
@@ -210,6 +211,9 @@ fn plan(app: &App, request: &Request<'_>) -> Value {
         None => json!({ "mode": "off", "inventory": inventory }),
     };
     let mut selected_tracks = json!({});
+    if let Some(index) = request.audio {
+        selected_tracks["audio"] = json!({ "id": format!("audio:{index}"), "index": index });
+    }
     if let Some((index, item)) = selected {
         selected_tracks["subtitle"] = json!({ "id": item["track_id"], "index": index });
     }
@@ -337,14 +341,18 @@ fn playable(session: &str, plan: Value) -> Value {
 }
 
 fn refusal() -> Value {
+    refused("transcoding_disabled", "This file needs a conversion the server has turned off.", false)
+}
+
+fn refused(reason: &str, message: &str, retryable: bool) -> Value {
     json!({
         "protocol_version": 3,
         "server_features": FEATURES,
         "outcome": "adaptation_unavailable",
         "terminal": {
-            "reason": "transcoding_disabled",
-            "message": "This file needs a conversion the server has turned off.",
-            "retryable": false,
+            "reason": reason,
+            "message": message,
+            "retryable": retryable,
         },
     })
 }
@@ -401,6 +409,10 @@ async fn start(
             "This playback_attempt_id was used for a different request.",
         ));
     }
+    if mode == PlaybackMode::Busy {
+        let busy = refused("stream_limit_reached", "Too many streams are open.", true);
+        return Ok((StatusCode::CREATED, Json(busy)));
+    }
     if mode == PlaybackMode::Refuse {
         // A refusal is a decision, not an HTTP error.
         return Ok((StatusCode::CREATED, Json(refusal())));
@@ -418,6 +430,7 @@ async fn start(
                 node,
                 number: 1,
                 position: started_at,
+                audio: input.audio_track_index,
                 subtitle: subtitle_choice(input.subtitle_track_id.as_deref(), input.subtitle_track_index),
                 features: &input.client_features,
                 mode,
@@ -547,6 +560,7 @@ async fn replan(
                 node,
                 number,
                 position: input.position_seconds,
+                audio: input.selected_tracks["audio"]["index"].as_i64(),
                 subtitle: subtitle_choice(subtitle["id"].as_str(), subtitle["index"].as_i64()),
                 features: &features,
                 mode,

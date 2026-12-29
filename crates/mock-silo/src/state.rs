@@ -30,6 +30,8 @@ pub enum PlaybackMode {
     FailThenRepair,
     /// The file as it is, and a refusal for any other quality.
     RefuseQuality,
+    /// A refusal for now: the account already watches as many films as it may.
+    Busy,
 }
 
 /// One received request.
