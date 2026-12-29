@@ -116,6 +116,7 @@ impl Button {
             Look::White => (over::primary(), over::primary_hover(), over::on_primary()),
             Look::Dark if self.on => (over::primary(), over::primary_hover(), over::on_primary()),
             Look::Dark => (over::tile(), over::tile_hover(), over::text()),
+            Look::Clear if self.on => (over::hover(), over::hover(), over::text()),
             Look::Clear => (clear, over::hover(), over::text()),
             Look::Panel => (t.panel, mix(t.panel, t.fg, 0.09), t.fg),
         }

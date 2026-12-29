@@ -47,7 +47,15 @@ pub fn run(args: &[String]) -> Result<()> {
         };
         let required = |field: &str| schema["required"].as_array().is_some_and(|r| r.iter().any(|v| v == field));
         let whole = has(&item.attrs, "default");
+        // What is only sent may leave out what is optional, and must have the rest.
+        let read = derives(&item.attrs, "Deserialize");
         let Fields::Named(named) = item.fields else { continue };
+        if !read {
+            let ours: Vec<String> = named.named.iter().filter_map(|f| Some(f.ident.as_ref()?.to_string())).collect();
+            let sent = |field: &&Value| ours.iter().any(|o| field.as_str() == Some(o.trim_start_matches("r#")));
+            let missing = schema["required"].as_array().into_iter().flatten().filter(|field| !sent(field));
+            wrong.extend(missing.map(|field| format!("{name} does not send {field}")));
+        }
         for field in named.named {
             let ident = field.ident.context("a field has a name")?.to_string();
             let field_name = ident.trim_start_matches("r#");
@@ -57,7 +65,8 @@ pub fn run(args: &[String]) -> Result<()> {
             fields += 1;
             if !properties.contains_key(field_name) {
                 wrong.push(format!("{name}.{field_name} does not exist"));
-            } else if !(whole || optional(&field.ty) || has(&field.attrs, "default") || has(&field.attrs, "skip_ser"))
+            } else if read
+                && !(whole || optional(&field.ty) || has(&field.attrs, "default") || has(&field.attrs, "skip_ser"))
                 && !required(field_name)
             {
                 wrong.push(format!("{name}.{field_name} may be absent, and we need it"));
@@ -94,6 +103,11 @@ fn known_path(spec: &Value, path: &str) -> bool {
 
 fn optional(ty: &Type) -> bool {
     matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|s| s.ident == "Option"))
+}
+
+fn derives(attributes: &[Attribute], word: &str) -> bool {
+    use quote::ToTokens;
+    attributes.iter().filter(|a| a.path().is_ident("derive")).any(|a| a.to_token_stream().to_string().contains(word))
 }
 
 fn has(attributes: &[Attribute], word: &str) -> bool {

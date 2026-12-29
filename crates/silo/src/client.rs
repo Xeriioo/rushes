@@ -188,16 +188,6 @@ impl Client {
         self.base.join(address).map_err(|error| Error::Unexpected(error.to_string()))
     }
 
-    /// The headers that authorise a media request, for the player. Only for addresses of this server.
-    pub async fn media_headers(&self) -> Result<Vec<(String, String)>> {
-        let mut headers = vec![("Authorization".to_owned(), format!("Bearer {}", self.access().await?))];
-        if let Some(profile) = self.profile() {
-            headers.push(("X-Profile-Id".to_owned(), profile.id.clone()));
-            headers.extend(profile.token.clone().map(|token| ("X-Profile-Token".to_owned(), token)));
-        }
-        Ok(headers)
-    }
-
     /// Bytes of an image. Its address is signed: no session is sent, and it may be on another host.
     pub async fn image(&self, address: &str) -> Result<Vec<u8>> {
         let answer = self.http.get(self.absolute(address)?).send().await?;
@@ -226,6 +216,33 @@ impl Client {
     /// For the operations that answer nothing.
     pub(crate) async fn tell(&self, method: Method, path: &str) -> Result<()> {
         self.send(As::Profile, false, || self.http.request(method.clone(), self.url(path))).await.map(drop)
+    }
+
+    /// Same, with a body.
+    pub(crate) async fn tell_with(&self, method: Method, path: &str, body: &impl Serialize) -> Result<()> {
+        let build = || self.http.request(method.clone(), self.url(path)).json(body);
+        self.send(As::Profile, false, build).await.map(drop)
+    }
+
+    /// Same, with an answer.
+    pub(crate) async fn answer_with<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T> {
+        let build = || self.http.request(method.clone(), self.url(path)).json(body);
+        Ok(self.send(As::Profile, false, build).await?.json().await?)
+    }
+
+    /// Bytes that belong to a film being played, at an address the server gave. The session only goes to its own server.
+    pub(crate) async fn media(&self, address: &str) -> Result<Vec<u8>> {
+        let url = self.absolute(address)?;
+        let answer = match url.origin() == self.base.origin() {
+            true => self.send(As::Profile, true, || self.http.get(url.clone())).await?,
+            false => checked(self.http.get(url).send().await?).await?,
+        };
+        Ok(answer.bytes().await?.to_vec())
     }
 
     /// Without a session: signing in.

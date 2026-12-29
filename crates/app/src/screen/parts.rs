@@ -46,7 +46,7 @@ impl Screen {
             Some(logo) => logo,
             None => div().w(px(760.)).display().line_clamp(3).child(film.title.clone()),
         };
-        let at_home = self.state.view != View::Title;
+        let at_home = !matches!(self.state.view, View::Title | View::Play | View::End);
         let meta = if at_home && film.progress > 0. { data::left(film) } else { data::facts(film) };
         let play = match film.progress {
             p if p <= 0. => tr("Regarder", "Watch").to_owned(),
@@ -63,7 +63,13 @@ impl Screen {
             .top(px(m.actions_y.get()))
             .flex()
             .gap(px(8.))
-            .child(Button::new("play", Look::White).icon("play").label(play))
+            .child(
+                Button::new("play", Look::White)
+                    .icon("play")
+                    .label(play)
+                    .disabled(!self.playable(film))
+                    .on_click(cx.listener(|this, _, window, cx| this.watch(window, cx))),
+            )
             .when(at_home, |d| {
                 d.child(
                     Button::new("page", Look::Dark)

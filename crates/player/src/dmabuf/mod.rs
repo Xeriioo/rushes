@@ -151,7 +151,8 @@ impl FrameProducerBuilder<'_> {
         self.on_frame = Arc::new(f);
         self
     }
-    /// Start the render thread; errors from GBM/EGL/GL setup are returned here.
+    /// Start the render thread; errors from GBM/EGL/GL setup are returned here. There is one producer at a time in a
+    /// process: this waits for the last one to be dropped, and fails if it is not after a few seconds.
     pub fn build(self) -> Result<FrameProducer> {
         if self.player.backend != Backend::Embedded {
             return Err(PlayerError::WrongBackend(self.player.backend));

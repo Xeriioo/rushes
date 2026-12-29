@@ -14,20 +14,25 @@ artwork = { path = "crates/artwork" }
 library = { path = "crates/library" }
 silo = { path = "crates/silo" }
 player = { path = "crates/player" }
+stage = { path = "crates/stage" }
 ui = { path = "crates/ui" }
 
 gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
 
 anyhow = "1"
+ashpd = { version = "0.14.3", default-features = false, features = ["inhibit", "async-io"] }
 env_logger = "0.11"
 flume = "0.12"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
 glow = "0.18"
 jiff = "0.2"
 libmpv2 = "7.0.1"
+libloading = "0.8"
 libmpv2-sys = "4.0.1"
 log = "0.4"
+mpris-server = { version = "0.11.0", default-features = false }
 url = "2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream", "gzip"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

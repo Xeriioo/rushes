@@ -6,7 +6,7 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use glow::HasContext;
@@ -106,6 +106,26 @@ impl Gpu {
         let probe = Slot::new(&device, &display, &context, &gl, (64, 64), modifiers)?;
         probe.delete(&gl);
         Ok(Gpu { gl, context, display, device, node: node.clone() })
+    }
+}
+
+/// Two of these threads at work in one process crash inside Mesa's Intel driver (25.0.7), whatever they render: the
+/// next one waits for the last one to be gone.
+static TURN: Mutex<()> = Mutex::new(());
+/// Closing a film takes a few tenths of a second.
+const TURN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn turn() -> Result<MutexGuard<'static, ()>> {
+    let since = Instant::now();
+    loop {
+        match TURN.try_lock() {
+            Ok(turn) => return Ok(turn),
+            Err(TryLockError::Poisoned(turn)) => return Ok(turn.into_inner()),
+            Err(TryLockError::WouldBlock) if since.elapsed() > TURN_TIMEOUT => {
+                return Err(render_err("another player is still rendering"));
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
     }
 }
 
@@ -212,6 +232,14 @@ fn run(
     ready: std::sync::mpsc::SyncSender<Result<DrmDevice>>,
 ) {
     let Setup { modifiers, device, on_frame, explicit_sync } = setup;
+    // Held until everything below is dropped.
+    let _turn = match turn() {
+        Ok(turn) => turn,
+        Err(e) => {
+            _ = ready.send(Err(e));
+            return;
+        }
+    };
     let setup = || -> Result<(Gpu, MpvRender)> {
         let gpu = Gpu::select(device, &modifiers)?;
         // SAFETY: the GL context of `gpu` is current on this thread, which uses and drops the render

@@ -105,7 +105,12 @@ pub struct Backend {
     /// For the images, which are asked for from other threads.
     images: Arc<Images>,
     service: Option<tokio::task::JoinHandle<()>>,
+    /// The last film played, until the server knows where it was left.
+    film: Option<tokio::task::JoinHandle<()>>,
 }
+
+/// How long closing the app waits for the server to be told where the film was left.
+const GOODBYE: Duration = Duration::from_secs(1);
 
 impl Paths {
     fn find() -> Self {
@@ -155,8 +160,17 @@ impl Backend {
             handle: runtime.handle().clone(),
             client: Mutex::default(),
         });
-        let mut backend =
-            Self { runtime: Some(runtime), paths, news, account, client: None, db: None, images, service: None };
+        let mut backend = Self {
+            runtime: Some(runtime),
+            paths,
+            news,
+            account,
+            client: None,
+            db: None,
+            images,
+            service: None,
+            film: None,
+        };
         backend.open_database();
         let dir = backend.images.dir.clone();
         backend.spawn_blocking(move || prune(&dir));
@@ -212,6 +226,25 @@ impl Backend {
             runtime.spawn(async move { _ = send.send(work.await) });
         }
         async move { receive.await.ok() }
+    }
+
+    /// Same as [`Backend::run`], for a film: closing the app gives it the time to end.
+    pub fn run_film<F: Future<Output = ()> + Send + 'static>(&mut self, film: F) -> impl Future<Output = ()> + use<F> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.film = self.runtime.as_ref().map(|runtime| {
+            runtime.spawn(async move {
+                film.await;
+                _ = send.send(());
+            })
+        });
+        async move { _ = receive.await }
+    }
+
+    /// Waits for the film that was just left, not for long.
+    pub fn say_goodbye(&mut self) {
+        if let (Some(runtime), Some(film)) = (&self.runtime, self.film.take()) {
+            _ = runtime.block_on(async { tokio::time::timeout(GOODBYE, film).await });
+        }
     }
 
     /// Reads the library again and shows it.

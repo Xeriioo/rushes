@@ -9,6 +9,7 @@ description = "Safe libmpv wrapper: typed commands and events, dma-buf frame pro
 [dependencies]
 flume.workspace = true
 glow.workspace = true
+libloading.workspace = true
 libmpv2.workspace = true
 libmpv2-sys.workspace = true
 serde.workspace = true

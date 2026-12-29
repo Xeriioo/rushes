@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 
 use serde::Deserialize;
+use silo::types::{WatchTrickplay, WatchTrickplaySheet};
 
 use crate::model::{Art, Kind, Library, Next, Scene, Title};
 use crate::sheet::{Episode, Member, Season, SeasonState, Sheet};
@@ -81,6 +82,20 @@ pub fn load(root: &Path) -> io::Result<Library> {
     });
     let mut library = Library::new(titles.collect());
     library.resume = library.started();
+    let tiles = root.join("img/tos-sprite.jpg");
+    if let Some(film) = library.titles.iter().find(|t| t.id == "tos" && tiles.exists()) {
+        let count = 120;
+        let trickplay = WatchTrickplay {
+            interval_ms: (film.minutes * 60_000.) as u32 / count,
+            sheets: vec![WatchTrickplaySheet { index: 0, url: tiles.to_string_lossy().into_owned() }],
+            thumbnail_count: count,
+            thumbnail_width: 240,
+            thumbnail_height: 100,
+            tile_columns: 12,
+            tile_rows: 10,
+        };
+        library.tiles.insert(film.id.clone(), trickplay);
+    }
     for t in &library.titles {
         let mut sheet = Sheet { id: t.id.clone(), scenes: t.scenes.clone(), read: true, ..Default::default() };
         sheet.facts.resolution = "1080p".into();

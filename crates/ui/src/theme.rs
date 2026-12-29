@@ -88,6 +88,19 @@ pub mod over {
     pub fn hover() -> Rgba {
         rgba(0xffffff1f)
     }
+    /// Menus of the player, their border, the line under the pointer and secondary text.
+    pub fn panel() -> Rgba {
+        rgb(0x1b1b1b)
+    }
+    pub fn line() -> Rgba {
+        rgb(0x333333)
+    }
+    pub fn row_hover() -> Rgba {
+        rgb(0x2a2a2a)
+    }
+    pub fn muted() -> Rgba {
+        rgb(0x9b9b9b)
+    }
     /// Progress bars on artwork.
     pub fn track() -> Rgba {
         rgba(0xffffff55)

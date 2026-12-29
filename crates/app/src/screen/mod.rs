@@ -1,9 +1,12 @@
 //! The window: turns what the user does into changes of the state, and draws what the springs say.
 
+mod controls;
+mod film;
 mod hello;
 mod home;
 mod parts;
 mod posters;
+mod preview;
 mod title;
 
 use std::time::{Duration, Instant};
@@ -21,6 +24,8 @@ use ui::{TextField, theme};
 
 use crate::backend::{Backend, Content, News, Told};
 use crate::data::Home;
+use crate::desktop::Desktop;
+use crate::engine;
 use crate::i18n::tr;
 use crate::layout::{self, Frame, resist};
 use crate::meter;
@@ -39,6 +44,9 @@ const SLOP: f32 = 7.;
 const WHEEL_PAUSE: Duration = Duration::from_millis(500);
 /// How long an error stays.
 const TROUBLE: Duration = Duration::from_secs(6);
+
+/// How long the app waits for mpv before it ends.
+const GOODBYE: Duration = Duration::from_secs(2);
 
 pub struct Screen {
     library: Library,
@@ -61,6 +69,22 @@ pub struct Screen {
     filter: Entity<TextField>,
     focus: FocusHandle,
     drag: Option<Drag>,
+    /// Before the backend: it is told where the film was left.
+    playing: Option<film::Playing>,
+    /// Media keys, and the screen that stays on. From the first film.
+    desktop: Option<Desktop>,
+    /// The film that runs behind the picture.
+    preview: preview::Preview,
+    /// Pixels of the screen for one of the layout.
+    scale: f32,
+    /// Width over height of the film, once known.
+    aspect: Option<f32>,
+    /// The last picture of a film that was left, while the still comes back.
+    leaving: Option<(stage::Picture, Instant)>,
+    flight: Option<film::Flight>,
+    next: Option<film::Next>,
+    /// The last film and where it was left: the database learns it a little later.
+    left: Option<(String, f64)>,
     hover: Option<Task<()>>,
     /// Poster of the row under the pointer.
     hovered: Option<usize>,
@@ -137,11 +161,21 @@ impl Screen {
             // What had the keyboard is gone, a button for one: the arrows still have to work.
             cx.on_focus_lost(window, |this: &mut Self, window, cx| window.focus(&this.focus, cx)),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+                this.preview.away = (!window.is_window_active()).then(Instant::now);
+                this.aim_preview(cx);
+            }),
+            cx.on_app_quit(|this, _| {
+                this.end_film();
+                async {}
+            }),
         ];
         let idle = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
+                let battery = cx.background_executor().spawn(async { preview::on_battery() }).await;
                 let alive = this.update(cx, |this: &mut Self, cx| {
+                    this.watch_preview(battery, cx);
                     let s = &this.state;
                     let calm = s.view == View::Home && !s.open && !s.idle && !s.row.is_empty();
                     if calm && this.last_input.elapsed() > idle_after() {
@@ -153,6 +187,12 @@ impl Screen {
                     break;
                 }
             }
+        });
+        // Closing the window drops the screen before the app quits, and the graphics device with it.
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            _ = this.update(cx, |this, _| this.end_film());
+            true
         });
         let mut screen = Self {
             library,
@@ -170,6 +210,15 @@ impl Screen {
             filter,
             focus,
             drag: None,
+            playing: None,
+            desktop: None,
+            preview: preview::Preview::default(),
+            scale: 1.,
+            aspect: None,
+            leaving: None,
+            flight: None,
+            next: None,
+            left: None,
             hover: None,
             hovered: None,
             side: 0.,
@@ -187,6 +236,17 @@ impl Screen {
         screen.changed(cx);
         screen.resume_session(window, cx);
         screen
+    }
+
+    /// The app closes: the server is told where the film was left.
+    fn end_film(&mut self) {
+        self.playing = None;
+        self.preview.take_engine();
+        self.leaving = None;
+        if let Some(backend) = &mut self.backend {
+            backend.say_goodbye();
+        }
+        engine::wait_closed(GOODBYE);
     }
 
     fn hear(&mut self, library: u32, news: News, window: &mut Window, cx: &mut Context<Self>) {
@@ -216,6 +276,10 @@ impl Screen {
 
     fn session_ended(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
         (self.hello.ended, self.offline) = (Some(step), true);
+        // The film has its own address: it goes on, and signing in comes after it.
+        if self.playing.is_some() {
+            return cx.notify();
+        }
         self.greet(step, window, cx);
     }
 
@@ -228,7 +292,7 @@ impl Screen {
         self.home = Home::new(&self.library, &content.requests, &content.calendar);
         let to = |old: usize| self.library.find(&before.titles.get(old)?.id);
         // At rest on the first poster, it stays on the first: what was watched last comes there.
-        let first = self.state.focus == 0 && self.state.view != View::Title && self.state.page != Page::Person;
+        let first = self.state.focus == 0 && self.state.view == View::Home && self.state.page != Page::Person;
         let empty = self.state.row.is_empty();
         self.state.renumber(to, self.home.row());
         if first {
@@ -236,7 +300,7 @@ impl Screen {
         }
         self.motion.renumber(to);
         self.picture.renumber(to);
-        if self.state.view == View::Title && !self.page.sheet.id.is_empty() {
+        if matches!(self.state.view, View::Title | View::Play | View::End) && !self.page.sheet.id.is_empty() {
             self.read_again(cx);
         }
         if empty {
@@ -257,7 +321,7 @@ impl Screen {
         self.refresh_person();
         self.state.refresh(&self.library, &self.home.recent);
         self.refresh_cards();
-        self.motion.aim(&self.state, frame, ASPECT);
+        self.motion.aim(&self.state, frame, self.aspect());
         let page = self.state.open.then_some(self.state.page);
         if page != self.last_page {
             self.last_page = page;
@@ -269,6 +333,7 @@ impl Screen {
             Some(title) => self.picture.show(current, title.backdrop.clone(), self.side),
             None => self.picture.show(usize::MAX, Some(Art::Welcome), 0.),
         }
+        self.aim_preview(cx);
         cx.notify();
     }
 
@@ -371,6 +436,11 @@ impl Screen {
         let (x, y) = (self.pointer.x.into(), self.pointer.y.into());
         match self.state.view {
             View::Title => self.motion.card_at(x, y).is_some(),
+            View::Play => {
+                let line = self.playing.as_ref().is_some_and(|p| p.line.busy());
+                line || self.state.scenes && self.motion.card_at(x, y).is_some()
+            }
+            View::End => false,
             _ => self.motion.poster_at(x, y).is_some(),
         }
     }
@@ -400,10 +470,13 @@ impl Screen {
         }
         window.focus(&self.focus, cx);
         self.hover = None;
+        if self.press_line(event.position, cx) {
+            return;
+        }
         self.drag = Some(Drag {
             from: (event.position.x.into(), event.position.y.into()),
             scroll: (
-                if self.state.view == View::Title { self.motion.tx.get() } else { self.motion.sx.get() },
+                if self.state.view != View::Home { self.motion.tx.get() } else { self.motion.sx.get() },
                 self.motion.sy.get(),
             ),
             axis: None,
@@ -419,6 +492,9 @@ impl Screen {
         }
         self.pointer = event.position;
         self.wake(cx);
+        if self.move_on_line(event.position, event.dragging(), cx) {
+            return;
+        }
         if self.drag.is_some() && !event.dragging() {
             // The button was released outside of the window.
             self.release(cx);
@@ -434,12 +510,14 @@ impl Screen {
         let f = self.motion.frame;
         let page_max = self.page_max();
         let s = &mut self.state;
-        let Some(drag) = self.drag.as_mut().filter(|_| matches!(s.view, View::Home | View::Title)) else { return };
+        let Some(drag) = self.drag.as_mut().filter(|_| matches!(s.view, View::Home | View::Title) || s.scenes) else {
+            return;
+        };
         let (dx, dy) = (f32::from(to.x) - drag.from.0, f32::from(to.y) - drag.from.1);
         let axis = *match &mut drag.axis {
             Some(axis) => axis,
             None if dx.hypot(dy) < SLOP => return,
-            axis if s.view == View::Title => axis.insert(Axis::Cards),
+            axis if s.view != View::Home => axis.insert(Axis::Cards),
             axis => axis.insert(match (s.open, dx.abs() > dy.abs()) {
                 (false, true) => Axis::Row,
                 (false, false) => Axis::Drawer,
@@ -477,11 +555,14 @@ impl Screen {
                 });
             }
         }
-        self.motion.aim(&self.state, f, ASPECT);
+        self.motion.aim(&self.state, f, self.aspect());
         cx.notify();
     }
 
     fn mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.release_line(cx) {
+            return;
+        }
         let clicked = self.drag.as_ref().is_some_and(|d| d.axis.is_none());
         self.release(cx);
         if clicked {
@@ -530,11 +611,13 @@ impl Screen {
 
     fn click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (x, y) = (self.pointer.x.into(), self.pointer.y.into());
-        if self.state.view == View::Title {
-            if let Some(k) = self.motion.card_at(x, y) {
-                self.open_card(k, cx);
-            }
-            return;
+        let card = self.motion.card_at(x, y);
+        match (self.state.view, card) {
+            (View::Title, Some(k)) => return self.open_card(k, window, cx),
+            (View::Play, Some(k)) if self.state.scenes => return self.open_card(k, window, cx),
+            (View::Play, _) => return self.click_film(y, window, cx),
+            (View::Title | View::End, _) => return,
+            _ => {}
         }
         let Some(title) = self.motion.poster_at(x, y) else { return };
         match self.state.view {
@@ -548,8 +631,113 @@ impl Screen {
         }
     }
 
+    // ---- over a film ---------------------------------------------------------------------
+
+    fn controls_on(&self) -> bool {
+        self.state.view == View::Play && !self.state.scenes
+    }
+
+    fn press_line(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let b = layout::timeline(self.motion.frame);
+        let on = self.controls_on();
+        let Some(p) = self.playing.as_mut().filter(|_| on) else { return false };
+        let before = p.position();
+        let held = p.menu.is_none() && p.line.press(at.x.into(), at.y.into(), b);
+        if held {
+            p.taken = Some(before);
+            let share = p.line.held().unwrap_or(0.);
+            let to = f64::from(share) * p.duration();
+            self.seek_to(to, true, cx);
+        }
+        held
+    }
+
+    /// Returns whether the pointer is busy with the line of time.
+    fn move_on_line(&mut self, at: Point<Pixels>, pressed: bool, cx: &mut Context<Self>) -> bool {
+        if self.playing.as_ref().is_some_and(|p| p.line.held().is_some()) && !pressed {
+            // The button was released outside of the window.
+            self.release_line(cx);
+        }
+        let b = layout::timeline(self.motion.frame);
+        let on = self.controls_on() && self.drag.is_none();
+        let Some(p) = self.playing.as_mut().filter(|_| on) else { return false };
+        cx.notify();
+        let seek = p.line.point(at.x.into(), at.y.into(), b).map(|share| f64::from(share) * p.duration());
+        let held = p.line.held().is_some();
+        if let Some(to) = seek {
+            self.seek_to(to, true, cx);
+        }
+        held
+    }
+
+    fn release_line(&mut self, cx: &mut Context<Self>) -> bool {
+        let released = self.playing.as_mut().and_then(|p| Some(f64::from(p.line.release()?) * p.duration()));
+        if let Some(to) = released {
+            self.seek(to, cx);
+        }
+        released.is_some()
+    }
+
+    fn click_film(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.scenes {
+            if y < self.motion.drawer.get() {
+                self.show_scenes(false, cx);
+            }
+            return;
+        }
+        match self.playing.as_mut().and_then(|p| p.menu.take()) {
+            Some(_) => cx.notify(),
+            None => self.toggle_play(window, cx),
+        }
+    }
+
+    fn wheel_on_film(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        if self.state.scenes && dx.abs() > dy.abs() {
+            return self.scroll_cards(dx, cx);
+        }
+        if dy.abs() > 4. && self.last_wheel.elapsed() > WHEEL_PAUSE {
+            self.show_scenes(dy > 0., cx);
+        }
+        self.last_wheel = Instant::now();
+    }
+
+    /// Returns whether the key means something.
+    fn film_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (end, scenes) = (self.state.view == View::End, self.state.scenes);
+        if matches!(key, "up" | "down" | "enter") && !scenes && !end && self.menu_key(key, cx) {
+            return true;
+        }
+        match key {
+            "escape" if scenes => self.show_scenes(false, cx),
+            "escape" => match self.playing.as_mut().filter(|_| !end).and_then(|p| p.menu.take()) {
+                Some(_) => cx.notify(),
+                None => self.quit_film(window, cx),
+            },
+            "enter" if end => self.play_next(window, cx),
+            _ if end => return false,
+            "enter" if scenes => match self.state.hot_card {
+                Some(k) => self.open_card(k, window, cx),
+                None => return false,
+            },
+            "right" | "left" if scenes => self.walk_cards(key == "right", cx),
+            "space" => self.toggle_play(window, cx),
+            "right" => self.jump(film::JUMP, cx),
+            "left" => self.jump(-film::JUMP, cx),
+            "down" | "up" => self.show_scenes(key == "down", cx),
+            "c" => self.toggle_menu(film::Menu::Tracks, cx),
+            "m" => self.toggle_mute(cx),
+            "f" => self.toggle_full(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn aspect(&self) -> f32 {
+        self.aspect.unwrap_or(ASPECT)
+    }
+
     fn hover_at(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.view == View::Title {
+        if self.state.view == View::Title || self.state.scenes {
             let under = self.motion.card_at(at.x.into(), at.y.into());
             if under != self.state.hot_card {
                 self.state.hot_card = under;
@@ -588,11 +776,14 @@ impl Screen {
 
     fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.wake(cx);
-        if !matches!(self.state.view, View::Home | View::Title) || self.drag.is_some() {
+        if !matches!(self.state.view, View::Home | View::Title | View::Play) || self.drag.is_some() {
             return;
         }
         let delta = event.delta.pixel_delta(px(40.));
         let (dx, dy) = (-f32::from(delta.x), -f32::from(delta.y));
+        if self.state.view == View::Play {
+            return self.wheel_on_film(dx, dy, cx);
+        }
         if self.state.view == View::Title {
             return self.scroll_cards(if dx.abs() > dy.abs() { dx } else { dy }, cx);
         }
@@ -641,10 +832,18 @@ impl Screen {
             (View::Hello, "tab") => self.hello_tab(window, cx),
             (View::Title, "escape" | "up") => self.back_up(cx),
             (View::Title, "right" | "left") => self.walk_cards(stroke.key == "right", cx),
+            // A button that has the keyboard answers by itself.
+            (_, "enter" | "space") if !typing && !self.focus.is_focused(window) => return,
             (View::Title, "enter") => match self.state.hot_card {
-                Some(k) => self.open_card(k, cx),
-                None => return,
+                Some(k) => self.open_card(k, window, cx),
+                None => self.watch(window, cx),
             },
+            (View::Title, "space") => self.watch(window, cx),
+            (View::Play | View::End, _) => {
+                if !self.film_key(&stroke.key, window, cx) {
+                    return;
+                }
+            }
             (View::Home, "escape") if open && self.state.page == Page::Person => self.back_up(cx),
             (View::Home, "escape") => self.close(window, cx),
             (View::Home, "enter") if typing => {
@@ -725,16 +924,33 @@ impl Render for Screen {
         let reduced = cx.reduce_motion();
         let size = window.viewport_size();
         let frame = Frame { w: size.width.into(), h: size.height.into() };
+        self.scale = window.scale_factor();
         if frame != self.motion.frame {
-            self.motion.aim(&self.state, frame, ASPECT);
+            self.motion.aim(&self.state, frame, self.aspect());
             self.changed(cx);
         }
+        if self.page.play && self.state.view == View::Title {
+            if self.what(self.state.current).is_some() {
+                self.watch(window, cx);
+            } else if !self.unread() {
+                self.page.play = false;
+            }
+        }
         let moving = self.motion.step(&self.state, reduced) | self.picture.step(reduced);
+        let moving = moving | self.step_film(reduced, cx) | self.preview.fading();
         let entering = !reduced && !(self.title_in.done(600) && self.page_in.done(1300));
         if moving || entering {
             window.request_animation_frame();
         }
         let t = theme(cx);
+        let black = self.motion.black.alpha();
+        let film = self.playing.as_ref().and_then(|p| p.picture()).or_else(|| self.preview.picture());
+        // Under a film that comes in, the last picture stays whole. Over a still, it goes.
+        let last = self.leaving.as_ref().map(|(picture, since)| {
+            let gone = (since.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.);
+            (picture.clone(), if film.is_some() { 1. } else { 1. - gone })
+        });
+        let films: Vec<_> = last.into_iter().chain(film).collect();
         let pointing = self.drag.is_none() && self.pointed();
         let root = div()
             .id("root")
@@ -749,12 +965,16 @@ impl Render for Screen {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
-            .child(self.picture.render(self.motion.picture(), reduced, window, cx))
+            .children((black > 0.01).then(|| div().absolute().inset_0().bg(gpui::black()).opacity(black)))
+            .child(self.picture.render(self.motion.picture(), films, reduced, window, cx))
             .child(picture::shade(self.motion.shade.alpha()))
             .child(self.title_block(window, cx))
             .child(self.drawer(window, cx))
             .child(self.posters(window, cx))
             .children(self.cards(window, cx))
+            .children(self.flying_card(window, cx))
+            .children(self.next_block(cx))
+            .children(self.player_controls(window, cx))
             .child(self.rail(cx))
             .children(self.back(cx))
             .children(self.notice(window, cx))

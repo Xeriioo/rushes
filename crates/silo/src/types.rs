@@ -376,3 +376,266 @@ pub struct EventsSocketTicket {
     pub ticket: String,
     pub protocol: String,
 }
+
+// ---- playback ----------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PlaybackCapabilities {
+    pub installation_id: Option<String>,
+    pub allowed: bool,
+    pub state: String,
+    pub features: Vec<String>,
+}
+
+/// The answer to a start or to a replan. A refusal to play is an answer too, not an error.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PlaybackDecision {
+    pub outcome: String,
+    pub session_id: Option<String>,
+    pub playback_plan: Option<PlaybackPlan>,
+    pub terminal: Option<TerminalV3>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TerminalV3 {
+    /// Stable. `message` is in English, for a log.
+    pub reason: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PlaybackPlan {
+    pub plan_id: String,
+    /// Sent back as it came, never read.
+    pub plan_attempt_key: String,
+    pub session_id: Option<String>,
+    /// original_http, server_remux_progressive, server_remux_hls or server_transcode_hls.
+    pub delivery: String,
+    pub stream: StreamV3,
+    pub timeline: TimelineV3,
+    pub selected_tracks: SelectedTracksV3,
+    pub effective_recipe: EffectiveRecipeV3,
+    pub subtitle: SubtitleDecisionV3,
+    pub source: PlaybackSource,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct StreamV3 {
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TimelineV3 {
+    pub player_start_seconds: f64,
+    /// Added to what the player says to know where the film is.
+    pub timeline_offset_seconds: f64,
+    pub can_seek_anywhere: bool,
+    pub seek_window_start_seconds: Option<f64>,
+    pub seek_window_end_seconds: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SelectedTracksV3 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<TrackIdentityV3>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<TrackIdentityV3>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackIdentityV3 {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct EffectiveRecipeV3 {
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub height: Option<u32>,
+    pub bitrate_kbps: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SubtitleDecisionV3 {
+    /// off, render, convert or burn_in.
+    pub mode: String,
+    pub track_id: Option<String>,
+    pub artifact: Option<SubtitleArtifactV3>,
+    #[serde(default)]
+    pub inventory: Vec<SubtitleInventoryItemV3>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SubtitleArtifactV3 {
+    pub url: String,
+    pub format: String,
+    pub timing_origin_seconds: f64,
+}
+
+/// One subtitle track of the file, next to it or downloaded.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct SubtitleInventoryItemV3 {
+    pub track_id: String,
+    pub combined_index: i64,
+    /// external, embedded or downloaded.
+    pub source: String,
+    /// sidecar, or burn_in_only for the ones made of images.
+    pub delivery: String,
+    pub codec: Option<String>,
+    /// Number of the stream in the file, for an embedded one.
+    pub stream_index: Option<i64>,
+    pub label: Option<String>,
+    pub language: Option<String>,
+    pub forced: bool,
+    pub default: bool,
+    pub hearing_impaired: bool,
+    #[serde(default)]
+    pub unplayable: bool,
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PlaybackSource {
+    pub media_file_id: String,
+    /// The length of the film. What the player says is only the length of what it was sent.
+    pub duration_seconds: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_layout: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub dynamic_range: Option<String>,
+}
+
+/// applied, stale_sample, replayed or stopped.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PlaybackMutation {
+    pub outcome: String,
+    /// The request that ended the session: another one may have been first.
+    pub stop_id: Option<String>,
+}
+
+/// What is needed to play a title, read just before.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WatchDetail {
+    pub content_id: String,
+    pub series_id: Option<String>,
+    pub versions: Vec<WatchFileVersion>,
+    /// BCP 47, empty for none.
+    pub effective_subtitle_language: Option<String>,
+    pub effective_subtitle_mode: Option<String>,
+    pub effective_subtitle_track_signature: Option<WatchSubtitleSignature>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchSubtitleSignature {
+    pub language: Option<String>,
+    pub label: Option<String>,
+    pub forced: bool,
+    pub hearing_impaired: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WatchFileVersion {
+    pub file_id: String,
+    pub resolution: String,
+    pub duration_seconds: f64,
+    #[serde(default)]
+    pub audio_tracks: Vec<WatchAudioTrack>,
+    pub effective_audio_track_index: Option<i64>,
+    pub intro: Option<WatchMarker>,
+    pub credits: Option<WatchMarker>,
+    pub recap: Option<WatchMarker>,
+    /// Whether the server has images for seeking in this file.
+    #[serde(default)]
+    pub trickplay_available: bool,
+}
+
+/// Named by its place in the list.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct WatchAudioTrack {
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub embedded_title: Option<String>,
+    pub codec: Option<String>,
+    pub channels: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct WatchMarker {
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AudioPreferenceUpdate {
+    pub audio_track_index: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_language: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SubtitlePreferenceUpdate {
+    /// -1 for no subtitles.
+    pub subtitle_track_index: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_mode: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SubtitleSearchResult {
+    pub id: String,
+    pub provider: String,
+    pub language: String,
+    pub release_name: String,
+    pub score: f64,
+    pub hearing_impaired: bool,
+}
+
+/// One of the results, asked for as the search gave it.
+#[derive(Clone, Debug, Serialize)]
+pub struct SubtitleDownloadBody {
+    pub media_file_id: String,
+    pub provider: String,
+    pub subtitle_id: String,
+    pub language: String,
+    pub release_name: String,
+    pub score: f64,
+    pub hearing_impaired: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProgressSyncBatchResult {
+    pub items: Vec<ProgressSyncResult>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProgressSyncResult {
+    pub index: usize,
+    /// success or failure.
+    pub status: String,
+    pub failure: Option<BulkItemFailure>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkItemFailure {
+    pub status: u16,
+}
+
+/// Where a title was left while the server did not listen.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProgressSyncItem {
+    pub media_item_id: String,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub updated_at: String,
+}
