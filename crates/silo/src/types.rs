@@ -553,6 +553,9 @@ pub struct WatchFileVersion {
     pub intro: Option<WatchMarker>,
     pub credits: Option<WatchMarker>,
     pub recap: Option<WatchMarker>,
+    /// Whether the server has images for seeking in this file.
+    #[serde(default)]
+    pub trickplay_available: bool,
 }
 
 /// Named by its place in the list.

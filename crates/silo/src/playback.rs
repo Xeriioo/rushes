@@ -203,6 +203,17 @@ pub fn uuid() -> Result<String> {
 
 impl Attempt {
     pub async fn start(client: &Client, machine: Arc<Machine>, wanted: &Wanted) -> Result<Opened> {
+        Self::open(client, machine, wanted, true).await
+    }
+
+    /// For what is shown without being watched: the server saves no resume point and no history line for this session.
+    /// Not sending progress is not enough, a session stopped without any still keeps its start position. End it with
+    /// `discard`.
+    pub async fn preview(client: &Client, machine: Arc<Machine>, wanted: &Wanted) -> Result<Opened> {
+        Self::open(client, machine, wanted, false).await
+    }
+
+    async fn open(client: &Client, machine: Arc<Machine>, wanted: &Wanted, remembered: bool) -> Result<Opened> {
         let can = client.playback_capabilities().await?;
         let refused = |reason: &str| {
             Ok(Opened::Refused(TerminalV3 { reason: reason.into(), message: String::new(), retryable: false }))
@@ -234,6 +245,9 @@ impl Attempt {
         }
         if let Some(subtitle) = &wanted.subtitle {
             body["subtitle_track_id"] = subtitle.id.clone().into();
+        }
+        if !remembered {
+            body["progress_persistence"] = "client".into();
         }
         let decision: PlaybackDecision = client.post("/playback/start", &body).await?;
         let (session, plan) = match taken(decision)? {
@@ -348,6 +362,16 @@ impl Attempt {
             "position": position.max(0.),
             "is_paused": true,
         });
+        self.end(body).await
+    }
+
+    /// Ends a `preview`, without saying where it got.
+    pub async fn discard(self) -> Result<()> {
+        let body = json!({ "installation_id": self.installation, "stop_id": self.stop });
+        self.end(body).await.map(drop)
+    }
+
+    async fn end(&self, body: Value) -> Result<bool> {
         let path = format!("/playback/{}", self.session);
         let mut wait = Duration::from_secs(1);
         loop {
@@ -532,6 +556,19 @@ mod tests {
         client.tell_with(Method::DELETE, &format!("/playback/{}", attempt.session), &end).await.unwrap();
         assert!(!attempt.stop(900.).await.unwrap());
         assert_eq!(left_at(&client).await, Some(50.));
+    }
+
+    #[tokio::test]
+    async fn only_a_preview_leaves_no_place_behind() {
+        let (_mock, client, file) = ready().await;
+        let before = left_at(&client).await;
+        // The fake film is as long as whatever this machine has for it.
+        let half = client.watch("aiguilles").await.unwrap().versions[0].duration_seconds / 2.;
+        let wanted = Wanted { id: uuid().unwrap(), file: file.clone(), position: half, audio: None, subtitle: None };
+        playing(Attempt::preview(&client, Arc::default(), &wanted).await.unwrap()).discard().await.unwrap();
+        assert_eq!(left_at(&client).await, before);
+        playing(start(&client, &file, half).await).discard().await.unwrap();
+        assert_eq!(left_at(&client).await, Some(half));
     }
 
     #[tokio::test]

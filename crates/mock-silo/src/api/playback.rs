@@ -23,6 +23,9 @@ use crate::state::{App, PlaySession, PlaybackMode, Sample};
 
 pub(super) const INSTALLATION_ID: &str = "7d6c1f0e-mock-4a51-9c3e-000000000001";
 
+/// Below this share of the runtime the server keeps no resume position.
+const MIN_RESUME: f64 = 0.05;
+
 const FEATURES: [&str; 9] = [
     "playback_plan_v3",
     "neutral_playback_v3_contract_v1",
@@ -335,6 +338,7 @@ async fn start(
     let serial = store.next_serial();
     let session = format!("{:08x}-0000-4000-8000-{serial:012x}", hash(&input.playback_attempt_id) as u32);
     drop(store);
+    let started_at = input.start_position.unwrap_or(saved);
     let decision = playable(
         &session,
         plan(
@@ -343,7 +347,7 @@ async fn start(
                 session: &session,
                 node,
                 number: 1,
-                position: input.start_position.unwrap_or(saved),
+                position: started_at,
                 subtitle: subtitle_choice(input.subtitle_track_id.as_deref(), input.subtitle_track_index),
                 features: &input.client_features,
                 mode,
@@ -360,6 +364,7 @@ async fn start(
             file_id: input.file_id,
             client_features: input.client_features,
             persist: input.progress_persistence.as_deref() != Some("client"),
+            started_at,
             plan_number: 1,
             decision: decision.clone(),
             replans: HashMap::new(),
@@ -587,8 +592,19 @@ async fn stop(
         "history_id": session.sample.map(|_| format!("history-{history}")),
     }));
     session.stopped = Some(receipt.clone());
-    if session.persist && session.sample.is_some() {
-        app.user_changed(&viewer.profile, &session.content_id, "progress", json!({ "playback_stopped": true }));
+    if session.persist {
+        let content_id = session.content_id.clone();
+        let (reported, started_at) = (session.sample.is_some(), session.started_at);
+        // The real server keeps where a session started even when nothing was ever
+        // reported, as long as that is far enough in to be resumed.
+        let duration = app.catalog.find(&content_id).map_or(0.0, |node| app.duration_of(node));
+        let kept_start = !reported && duration > 0.0 && started_at >= duration * MIN_RESUME;
+        if kept_start {
+            store.profile(&viewer.profile).record(&content_id, started_at, duration, jiff::Timestamp::now());
+        }
+        if reported || kept_start {
+            app.user_changed(&viewer.profile, &content_id, "progress", json!({ "playback_stopped": true }));
+        }
     }
     Ok(Json(receipt))
 }
