@@ -442,6 +442,11 @@ impl Screen {
     /// Somebody else may watch from now on: nothing of the last viewer may be written under their name.
     fn change_viewer(&mut self) {
         self.viewer += 1;
+        if let Some(mut p) = self.playing.take() {
+            self.preview.keep_engine(p.engine.take());
+            self.state.mini = false;
+            self.tell_desktop();
+        }
         self.left = None;
         self.page.marking.clear();
         self.settings_page.habits.clear();

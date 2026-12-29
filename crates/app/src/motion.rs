@@ -78,6 +78,9 @@ pub struct Card {
 pub struct Motion {
     pub drawer: Spring,
     pub picture: [Spring; 5],
+    /// The film in the corner, and the bar under it.
+    corner: [Spring; 5],
+    corner_bar: Spring,
     pub info_x: Spring,
     pub info_y: Spring,
     pub info: Spring,
@@ -138,6 +141,8 @@ impl Motion {
         let mut motion = Self {
             drawer: Spring::px(frame.h + 60., Tune::DRAWER),
             picture: [b.x, b.y, b.w, b.h, b.r].map(|v| Spring::px(v, Tune::PICTURE)),
+            corner: [0.; 5].map(|v| Spring::px(v, Tune::PICTURE)),
+            corner_bar: Spring::unit(0., Tune::PICTURE),
             info_x: Spring::px(g.info_x, Tune::TITLE),
             info_y: Spring::px(g.info_y, Tune::TITLE),
             info: Spring::unit(g.info, Tune::TITLE),
@@ -201,6 +206,16 @@ impl Motion {
             self.wall = Wall::new(&state.groups, state.list.len(), frame);
         }
         self.aim_parts(&g, resized);
+        if state.mini {
+            let Box2 { x, y, w, h, r } = layout::corner(frame, aspect);
+            for (spring, goal) in self.corner.iter_mut().zip([x, y, w, h, r]) {
+                spring.goal = goal;
+                if resized {
+                    spring.jump(goal);
+                }
+            }
+            self.corner_bar.goal = 1.;
+        }
         self.aim_posters(state, frame);
         self.aim_cards(state, frame);
     }
@@ -414,7 +429,8 @@ impl Motion {
             // Posters come and go with the scroll.
             self.aim_posters(state, self.frame);
         }
-        for spring in self.picture.iter_mut().chain([
+        for spring in self.picture.iter_mut().chain(&mut self.corner).chain([
+            &mut self.corner_bar,
             &mut self.drawer,
             &mut self.info_x,
             &mut self.info_y,
@@ -464,6 +480,31 @@ impl Motion {
         let push = if playing { 160. } else { -160. };
         self.picture[0].kick(-push / 2.);
         self.picture[2].kick(push);
+    }
+
+    /// The film leaves the picture, from where it is.
+    pub fn film_to_corner(&mut self) {
+        for (corner, picture) in self.corner.iter_mut().zip(&self.picture) {
+            corner.jump(picture.get());
+        }
+        self.corner_bar.jump(0.);
+    }
+
+    /// The picture takes the film from where it is.
+    pub fn film_from_corner(&mut self) {
+        for (picture, corner) in self.picture.iter_mut().zip(&self.corner) {
+            picture.jump(corner.get());
+        }
+    }
+
+    /// Where the film in the corner is, and how much of its bar is there.
+    pub fn corner(&self) -> (Box2, f32) {
+        let [x, y, w, h, r] = [0, 1, 2, 3, 4].map(|i| self.corner[i].get());
+        (Box2 { x, y, w: w.max(1.), h: h.max(1.), r: r.max(0.) }, self.corner_bar.alpha())
+    }
+
+    pub fn corner_at_rest(&self) -> bool {
+        self.corner.iter().all(Spring::at_rest)
     }
 
     pub fn tune_picture(&mut self, tune: Tune) {

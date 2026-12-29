@@ -10,6 +10,12 @@ pub const MENU_ROW: f32 = 38.;
 pub const MENU_PAD: f32 = 6.;
 pub const MENU_EDGE: f32 = 12.;
 
+/// The film in the corner: its width, what is around it and under it, and how far it is from the edges.
+pub const CORNER_W: f32 = 320.;
+pub const CORNER_PAD: f32 = 7.;
+pub const CORNER_BAR: f32 = 48.;
+const CORNER_EDGE: f32 = 20.;
+
 pub const LEFT: f32 = 100.;
 pub const RIGHT: f32 = 40.;
 pub const POSTER_W: f32 = 132.;
@@ -210,6 +216,15 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         page: show(home && s.open),
         sample: show(home && s.open && s.page == Page::Settings && s.section == SUBTITLES),
     }
+}
+
+/// The film, while something else is looked for.
+pub fn corner(f: Frame, aspect: f32) -> Box2 {
+    // An upright film is not taller than wide.
+    let h = (CORNER_W / aspect).min(CORNER_W);
+    let edge = CORNER_EDGE + CORNER_PAD;
+    let y = f.h - CORNER_EDGE - CORNER_BAR - h;
+    Box2 { x: f.w - edge - h * aspect.min(CORNER_W / h), y, w: h * aspect.min(CORNER_W / h), h, r: 9. }
 }
 
 /// Goal of one poster. Positions do not include the scroll, which is a spring of its own.

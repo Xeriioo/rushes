@@ -3,6 +3,7 @@
 mod browse;
 mod collections;
 mod controls;
+mod corner;
 mod film;
 mod find;
 mod hello;
@@ -344,7 +345,7 @@ impl Screen {
     fn session_ended(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
         (self.hello.ended, self.offline) = (Some(step), true);
         // The film has its own address: it goes on, and signing in comes after it.
-        if self.playing.is_some() {
+        if self.playing.is_some() && !self.state.mini {
             return cx.notify();
         }
         self.greet(step, window, cx);
@@ -844,6 +845,7 @@ impl Screen {
             "right" | "left" if scenes => self.walk_cards(key == "right", cx),
             "space" => self.toggle_play(window, cx),
             "f" => self.toggle_full(window, cx),
+            "r" => self.shrink_film(window, cx),
             // The rest is about the film alone.
             _ if scenes => return false,
             "right" => self.jump_said(film::JUMP, cx),
@@ -993,6 +995,13 @@ impl Screen {
             match self.state.view {
                 View::Find => self.close_find(window, cx),
                 _ => self.open_find("", window, cx),
+            }
+            return cx.stop_propagation();
+        }
+        if stroke.modifiers.control && self.state.mini && matches!(stroke.key.as_str(), "r" | "space") {
+            match stroke.key.as_str() {
+                "r" => self.grow_film(window, cx),
+                _ => self.toggle_play(window, cx),
             }
             return cx.stop_propagation();
         }
@@ -1180,7 +1189,8 @@ impl Render for Screen {
         }
         let t = theme(cx);
         let black = self.motion.black.alpha();
-        let film = self.playing.as_ref().and_then(|p| p.picture()).or_else(|| self.preview.picture());
+        let film = self.playing.as_ref().filter(|_| !self.state.mini).and_then(|p| p.picture());
+        let film = film.or_else(|| self.preview.picture());
         // Under a film that comes in, the last picture stays whole. Over a still, it goes.
         let last = self.leaving.as_ref().map(|(picture, since)| {
             let gone = (since.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.);
@@ -1222,6 +1232,7 @@ impl Render for Screen {
             .children(self.player_controls(window, cx))
             .child(self.rail(cx))
             .children(self.back(cx))
+            .children(self.corner(cx))
             .children(self.quick_menu(window, cx))
             .children(self.find_panel(window, cx))
             .children(self.notice(window, cx))

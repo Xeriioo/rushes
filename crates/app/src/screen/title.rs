@@ -245,7 +245,7 @@ impl Screen {
             let Some(what) = self.episodes().nth(k).filter(|_| playable).map(|e| self.episode_of(film, e)) else {
                 return;
             };
-            if self.playing.as_ref().is_some_and(|p| p.what == what) {
+            if !self.state.mini && self.playing.as_ref().is_some_and(|p| p.what == what) {
                 return self.show_scenes(false, cx);
             }
             self.fly(k);
@@ -254,7 +254,10 @@ impl Screen {
         if self.tab() == Some(Tab::Scenes) {
             let Some(at) = self.page.sheet.scenes.get(k).map(|s| f64::from(s.at)) else { return };
             self.fly(k);
-            if let Some(length) = self.playing.as_ref().map(|p| p.duration()) {
+            if let Some(length) = self.playing.as_ref().filter(|_| self.plays_here()).map(|p| p.duration()) {
+                if self.state.mini {
+                    self.grow_film(window, cx);
+                }
                 self.show_scenes(false, cx);
                 self.seek(at * length, cx);
             } else if let Some(what) = self.what(self.state.current).filter(|_| playable) {
