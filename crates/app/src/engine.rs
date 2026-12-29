@@ -31,6 +31,11 @@ impl Engine {
             Ok(dir) => extra_options.push(option("sub-fonts-dir", &dir.to_string_lossy())),
             Err(error) => log::warn!("the subtitles have the fonts of this PC only: {error}"),
         }
+        // It holds the addresses of the streams, which open them: for a developer only.
+        #[cfg(debug_assertions)]
+        if let Ok(file) = std::env::var("RUSHES_MPV_LOG") {
+            extra_options.push(option("log-file", &file));
+        }
         let config = PlayerConfig { extra_options, ..PlayerConfig::default() };
         let (player, events) = Player::new(config, Backend::Embedded)?;
         let (film, frames) = stage::Film::new(&player)?;
