@@ -210,8 +210,15 @@ pub async fn preview(
             return Ok(None);
         }
         let file = version.file_id.clone();
-        let wanted =
-            Wanted { id: playback::uuid()?, file, position, audio: None, subtitle: None, quality: AUTO.into() };
+        let wanted = Wanted {
+            id: playback::uuid()?,
+            file,
+            position,
+            audio: None,
+            subtitle: None,
+            quality: AUTO.into(),
+            fixed: false,
+        };
         match Attempt::preview(&client, machine.clone(), &wanted).await {
             // The answer may be lost and the session open: the same question gives the same session, to close it.
             Err(Error::Offline) => Attempt::preview(&client, machine, &wanted).await.map(Some),
@@ -589,7 +596,8 @@ impl Server {
         let audio = tracks.audio.and_then(|t| t.index);
         let id = asked.id.take().map_or_else(playback::uuid, Ok).map_err(|error| self.failed(error))?;
         let (file, position, quality) = (self.file.clone(), asked.position, self.quality.clone());
-        let wanted = Wanted { id: id.clone(), file, position, audio, subtitle: tracks.subtitle.clone(), quality };
+        let wanted =
+            Wanted { id: id.clone(), file, position, audio, subtitle: tracks.subtitle.clone(), quality, fixed: false };
         match Attempt::start(&self.client, self.machine.clone(), &wanted).await {
             Ok(Opened::Ready(attempt)) => {
                 log::info!("playing through {}", attempt.plan.delivery);

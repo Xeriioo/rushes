@@ -368,6 +368,7 @@ fn wanted(film: &Film, position: f64) -> Wanted {
         audio: None,
         subtitle: None,
         quality: "auto".into(),
+        fixed: false,
     }
 }
 
