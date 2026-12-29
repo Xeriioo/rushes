@@ -319,8 +319,11 @@ impl Screen {
 
     /// Turns a mark of the current title on or off. It shows at once, and goes back if the server says no.
     pub(super) fn mark(&mut self, mark: Mark, cx: &mut Context<Self>) {
-        let current = self.state.current;
-        let Some(title) = self.library.titles.get_mut(current) else { return };
+        self.mark_title(self.state.current, mark, cx);
+    }
+
+    pub(super) fn mark_title(&mut self, title: usize, mark: Mark, cx: &mut Context<Self>) {
+        let Some(title) = self.library.titles.get_mut(title) else { return };
         let before = title.clone();
         let flag = match mark {
             Mark::Wanted => &mut title.wanted,

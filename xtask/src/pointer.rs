@@ -10,6 +10,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 /// Linux's `BTN_LEFT`.
 const LEFT: u32 = 0x110;
+const RIGHT: u32 = 0x111;
 
 struct State;
 
@@ -66,8 +67,16 @@ impl Pointer {
     }
 
     pub fn button(&mut self, pressed: bool) -> Result<()> {
+        self.press(LEFT, pressed)
+    }
+
+    pub fn right_button(&mut self, pressed: bool) -> Result<()> {
+        self.press(RIGHT, pressed)
+    }
+
+    fn press(&mut self, button: u32, pressed: bool) -> Result<()> {
         let state = if pressed { wl_pointer::ButtonState::Pressed } else { wl_pointer::ButtonState::Released };
-        self.pointer.button(self.now(), LEFT, state);
+        self.pointer.button(self.now(), button, state);
         self.commit()
     }
 

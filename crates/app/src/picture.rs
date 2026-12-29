@@ -121,17 +121,17 @@ pub fn shade(opacity: f32) -> impl IntoElement {
         .absolute()
         .inset_0()
         .opacity(opacity)
-        .child(div().absolute().left_0().top_0().h_full().w(gpui::relative(0.38)).bg(ramp(90., 0x000000bb, 0x00000077)))
+        .child(div().absolute().left_0().top_0().h_full().w(gpui::relative(0.42)).bg(ramp(90., 0x000000bb, 0x00000099)))
         .child(
             div()
                 .absolute()
-                .left(gpui::relative(0.38))
+                .left(gpui::relative(0.42))
                 .top_0()
                 .h_full()
-                .w(gpui::relative(0.28))
-                .bg(ramp(90., 0x00000077, 0x00000000)),
+                .w(gpui::relative(0.34))
+                .bg(ramp(90., 0x00000099, 0x00000000)),
         )
         .child(
-            div().absolute().left_0().bottom_0().w_full().h(gpui::relative(0.62)).bg(ramp(0., 0x000000aa, 0x00000000)),
+            div().absolute().left_0().bottom_0().w_full().h(gpui::relative(0.62)).bg(ramp(0., 0x000000cc, 0x00000000)),
         )
 }

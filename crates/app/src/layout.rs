@@ -4,6 +4,12 @@
 use crate::screen::SUBTITLES;
 use crate::state::{Page, State, Strip, View};
 
+/// The menu of a poster: its width, its lines, the room around them and to the edges of the window.
+pub const MENU_W: f32 = 236.;
+pub const MENU_ROW: f32 = 38.;
+pub const MENU_PAD: f32 = 6.;
+pub const MENU_EDGE: f32 = 12.;
+
 pub const LEFT: f32 = 100.;
 pub const RIGHT: f32 = 40.;
 pub const POSTER_W: f32 = 132.;

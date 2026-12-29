@@ -13,6 +13,7 @@ mod parts;
 mod player_menu;
 mod posters;
 mod preview;
+mod quick;
 mod requests;
 mod settings;
 mod shelves;
@@ -113,6 +114,8 @@ pub struct Screen {
     left: Option<(String, f64)>,
     /// Changes with whoever watches: an answer that was meant for somebody else is dropped.
     viewer: u32,
+    /// The menu of a poster.
+    quick: Option<quick::Quick>,
     hover: Option<Task<()>>,
     /// Poster of the row under the pointer.
     hovered: Option<usize>,
@@ -264,6 +267,7 @@ impl Screen {
             next: None,
             left: None,
             viewer: 0,
+            quick: None,
             hover: None,
             hovered: None,
             side: 0.,
@@ -982,6 +986,9 @@ impl Screen {
             return;
         }
         let stroke = &event.keystroke;
+        if self.quick_key(&stroke.key, window, cx) {
+            return cx.stop_propagation();
+        }
         if stroke.modifiers.control && stroke.key == "k" {
             match self.state.view {
                 View::Find => self.close_find(window, cx),
@@ -1041,6 +1048,7 @@ impl Screen {
                 }
             }
             _ if typing => return,
+            (View::Home, "menu") => self.quick_from_keys(window, cx),
             (View::Home, "right") if !open => self.focus_row(self.state.focus + 1, cx),
             (View::Home, "left") if !open => self.focus_row(self.state.focus.saturating_sub(1), cx),
             (View::Home, "right" | "left" | "down" | "up" | "enter") if open && self.state.walled() => {
@@ -1190,6 +1198,10 @@ impl Render for Screen {
             .when(pointing, |d| d.cursor(CursorStyle::PointingHand))
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| this.right_click(event.position, window, cx)),
+            )
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
@@ -1210,6 +1222,7 @@ impl Render for Screen {
             .children(self.player_controls(window, cx))
             .child(self.rail(cx))
             .children(self.back(cx))
+            .children(self.quick_menu(window, cx))
             .children(self.find_panel(window, cx))
             .children(self.notice(window, cx))
             .children(self.hello_panel(window, cx))

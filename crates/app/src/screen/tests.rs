@@ -251,6 +251,46 @@ fn the_home_page_leads_to_its_titles(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_poster_has_a_menu(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.click("rail-1");
+    if !w.get(|s| s.state.open) {
+        w.click("rail-1");
+    }
+    let title = w.get(|s| s.home.recent[0]);
+    let id = w.get(|s| s.library.titles[title].silo.clone().unwrap());
+    let was = w.get(|s| s.library.titles[title].wanted);
+    let b = w.get(|s| s.motion.poster_box(&s.motion.posters[&title]));
+    let zoom = w.get(|s| s.settings.zoom());
+    let on = gpui::point(px((b.x + 20.) * zoom), px((b.y + 20.) * zoom));
+    let press = |w: &mut Walk| {
+        w.cx.simulate_mouse_move(on, None, Modifiers::none());
+        w.cx.simulate_mouse_down(on, MouseButton::Right, Modifiers::none());
+        w.cx.simulate_mouse_up(on, MouseButton::Right, Modifiers::none());
+        w.pass();
+    };
+    press(&mut w);
+    // Watch, details, then the watchlist.
+    w.click("quick-2");
+    assert!(w.get(|s| s.quick.is_none()));
+    w.at(View::Home, true, Page::Home);
+    w.until("the mark shows", |s| s.library.titles[title].wanted != was);
+    let marked = |w: &Walk| w.wait.block_on(w.client.item(&id)).unwrap()["user_state"]["in_watchlist"].as_bool();
+    let started = Instant::now();
+    while marked(&w) != Some(!was) {
+        assert!(started.elapsed() < Duration::from_secs(20), "the server never knew: {:?}", marked(&w));
+        w.pass();
+    }
+    press(&mut w);
+    w.keys("escape");
+    assert!(w.get(|s| s.quick.is_none()), "one escape closes the menu, and the menu only");
+    w.at(View::Home, true, Page::Home);
+    press(&mut w);
+    w.keys("down down enter");
+    assert_eq!(w.get(|s| (s.state.view, s.state.current)), (View::Title, title));
+}
+
+#[gpui::test]
 fn films_are_browsed_by_genre_then_as_a_wall(cx: &mut TestAppContext) {
     let mut w = Walk::start(cx);
     w.click("rail-2");

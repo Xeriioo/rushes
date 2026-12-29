@@ -429,7 +429,7 @@ impl Screen {
         Some(button.on_click(cx.listener(move |this, _, _, _| this.unkeep(ids.clone()))))
     }
 
-    fn unkeep(&self, ids: Vec<String>) {
+    pub(super) fn unkeep(&self, ids: Vec<String>) {
         if let Some(backend) = &self.backend {
             backend.unkeep(ids);
         }

@@ -21,6 +21,7 @@ script, commands separated by ';':
   move X Y                   pointer, logical pixels
   glide X Y MS               pointer, in a straight line
   down | up | click          left button
+  right-click                right button
   scroll DX DY N MS          N steps of touchpad scrolling
   shot NAME                  capture NAME.png
   burst NAME N MS            N captures, one every MS, as NAME.png, side by side
@@ -195,6 +196,11 @@ fn play(session: &mut Session, script: &str, size: (u32, u32), out: &Path) -> Re
                 pointer.button(true)?;
                 sleep(40.);
                 pointer.button(false)?;
+            }
+            "right-click" => {
+                pointer.right_button(true)?;
+                sleep(40.);
+                pointer.right_button(false)?;
             }
             "scroll" => {
                 for _ in 0..number(2)? as usize {

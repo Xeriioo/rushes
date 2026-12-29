@@ -235,6 +235,13 @@ impl Screen {
                 }
                 this.open_title(title, window, cx);
             }))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_quick(title, event.position, window, cx);
+                }),
+            )
             .child(tile.draw_within(grown, seen, &t))
             // Without artwork the title says what it is.
             .when(missing && !wide, |d| {
