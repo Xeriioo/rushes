@@ -8,6 +8,7 @@ mod film;
 mod find;
 mod hello;
 mod home;
+mod key;
 mod knobs;
 mod local;
 mod parts;
@@ -76,6 +77,7 @@ pub struct Screen {
     hello: Hello,
     settings: Settings,
     settings_page: settings::Page,
+    key: key::Key,
     /// The server does not answer.
     offline: bool,
     /// Everything there is was read, once at least.
@@ -244,6 +246,7 @@ impl Screen {
             hello: Hello::new(cx),
             settings,
             settings_page: settings::Page::default(),
+            key: key::Key::new(cx),
             offline: false,
             whole: true,
             trouble: None,
@@ -1051,7 +1054,7 @@ impl Screen {
             }
             return cx.stop_propagation();
         }
-        let typing = [&self.filter, &self.asks.field, &self.local.field]
+        let typing = [&self.filter, &self.asks.field, &self.local.field, &self.key.field]
             .into_iter()
             .any(|field| field.focus_handle(cx).is_focused(window));
         let (view, open) = (self.state.view, self.state.open);
@@ -1094,6 +1097,10 @@ impl Screen {
             (View::Home, "escape") if open && self.leave_wall(window, cx) => {}
             (View::Home, "escape") if open && self.local.matching.is_some() => self.leave_match(window, cx),
             (View::Home, "enter") if typing && self.local.matching.is_some() => self.take_match(0, window, cx),
+            (View::Home, "escape" | "enter") if self.typing_key(window, cx) => match stroke.key.as_str() {
+                "enter" => self.take_key(window, cx),
+                _ => window.focus(&self.focus, cx),
+            },
             (View::Home, "escape") => self.close(window, cx),
             (View::Home, "enter" | "down") if typing && self.state.page == Page::Requests => {
                 window.focus(&self.focus, cx);

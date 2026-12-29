@@ -2,6 +2,7 @@
 //! touches a file of the user: "Retirer" on a folder stops listing it, and on a copy deletes what the app downloaded.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -290,6 +291,9 @@ impl Screen {
         let query = self.local.field.read(cx).text().trim().to_owned();
         self.list_matches(&query, Vec::new());
         cx.notify();
+        if let Some(tmdb) = self.key.tmdb.clone().filter(|_| !query.is_empty()) {
+            return self.ask_tmdb(tmdb, query, cx);
+        }
         let Some(client) = self.client().filter(|_| !query.is_empty() && !self.offline) else {
             self.local.asking = Task::ready(());
             return;
@@ -321,6 +325,33 @@ impl Screen {
                 this.list_matches(&query, works);
                 cx.notify();
             });
+        });
+    }
+
+    /// The same question without a server: films and series are two of them.
+    fn ask_tmdb(&mut self, tmdb: Arc<pc::Tmdb>, query: String, cx: &mut Context<Self>) {
+        self.local.asking = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TYPING).await;
+            let asked = query.clone();
+            let work = async move {
+                let films = tmdb.search(pc::Kind::Film, &asked, None).await?;
+                let series = tmdb.search(pc::Kind::Series, &asked, None).await?;
+                // The best of each first.
+                let count = films.len().max(series.len());
+                let (mut films, mut series) = (films.into_iter(), series.into_iter());
+                Ok::<_, pc::tmdb::Error>((0..count).flat_map(|_| [films.next(), series.next()]).flatten().collect())
+            };
+            let Ok(Some(answer)) = this.update(cx, |this, _| Some(this.backend.as_ref()?.run(work))) else { return };
+            match answer.await {
+                Some(Ok(works)) => {
+                    _ = this.update(cx, |this, cx| {
+                        this.list_matches(&query, works);
+                        cx.notify();
+                    });
+                }
+                Some(Err(error)) => log::debug!("no titles from TMDB: {error}"),
+                None => {}
+            }
         });
     }
 

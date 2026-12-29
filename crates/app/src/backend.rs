@@ -805,6 +805,12 @@ impl Images {
     async fn fetch(&self, address: &Remote) -> Result<Vec<u8>, artwork::Error> {
         let file = self.dir.join(file_name(address.path()));
         let client = self.client.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // Without a server, there are the posters of the files of this PC, which anybody may read.
+        let alone = || {
+            let host = Url::parse(&silo::requests::posters()).ok().filter(|_| address.0.starts_with("http"))?;
+            Client::new(host, None, None, || {}).ok()
+        };
+        let client = client.or_else(alone);
         let bytes = client.ok_or(artwork::Error::Missing)?.image(&address.0).await.map_err(|error| {
             log::debug!("image: {error}");
             artwork::Error::Missing

@@ -389,7 +389,8 @@ impl Screen {
             .items_center()
             .gap(px(20.))
             .child(div().flex_1().min_w_0().page().truncate().text_color(t.fg).child(name))
-            .child(
+            // Nobody to ask without a server.
+            .children(self.client().is_some().then(|| {
                 div()
                     .flex_none()
                     .w(px(field))
@@ -401,8 +402,8 @@ impl Screen {
                     .border_color(t.line)
                     .body(15.)
                     .text_color(t.fg)
-                    .child(page.field.clone()),
-            );
+                    .child(page.field.clone())
+            }));
         // The lines go under the search, not over it.
         let below = |x: f32, w: f32| {
             div().absolute().left(px(x)).top(px(ASK_HEAD)).w(px(w)).h(px(f.h - ASK_HEAD)).overflow_hidden()

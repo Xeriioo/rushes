@@ -7,8 +7,12 @@ use crate::types::{
 
 /// Where the posters of titles that the library does not have come from. The server only gives their names.
 pub fn poster(path: &str) -> Option<String> {
-    let host = std::env::var("RUSHES_TMDB").unwrap_or_else(|_| "https://image.tmdb.org".into());
-    (!path.is_empty()).then(|| format!("{host}/t/p/w342{path}"))
+    (!path.is_empty()).then(|| format!("{}/t/p/w342{path}", posters()))
+}
+
+/// Where the posters of TMDB are.
+pub fn posters() -> String {
+    std::env::var("RUSHES_TMDB").unwrap_or_else(|_| "https://image.tmdb.org".into())
 }
 
 impl Client {
