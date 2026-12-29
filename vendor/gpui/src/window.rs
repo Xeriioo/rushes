@@ -1566,6 +1566,8 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// Size of the interface chosen in the application, on top of the scale factor of the display.
+    zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -2583,7 +2585,10 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        let event = window.unzoomed(event);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -2770,6 +2775,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom: 1.0,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -3453,16 +3459,17 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        let scale_factor = self.platform_window.scale_factor();
+        let scale_factor = self.platform_window.scale_factor() * self.zoom;
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        let zoom = self.zoom;
+        self.viewport_size = self.platform_window.content_size().map(|side| side / zoom);
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self.platform_window.mouse_position().map(|at| at / zoom);
 
         self.refresh();
 
@@ -3817,6 +3824,51 @@ impl Window {
     /// be rendered as two pixels on screen.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// Makes the whole interface larger or smaller: one logical pixel covers `zoom` times more of the screen, and the
+    /// window holds that many fewer of them. 1 follows the display.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut App) {
+        if self.zoom != zoom && zoom > 0.0 {
+            self.zoom = zoom;
+            // The observers of the bounds may include the entity that calls this.
+            self.defer(cx, |window, cx| window.bounds_changed(cx));
+        }
+    }
+
+    /// Where the platform says something happened, in the pixels of this window. See [`Window::set_zoom`].
+    fn unzoomed(&self, mut event: PlatformInput) -> PlatformInput {
+        if self.zoom == 1.0 {
+            return event;
+        }
+        let position = match &mut event {
+            PlatformInput::MouseDown(event) => &mut event.position,
+            PlatformInput::MouseUp(event) => &mut event.position,
+            PlatformInput::MousePressure(event) => &mut event.position,
+            PlatformInput::MouseMove(event) => &mut event.position,
+            PlatformInput::MouseExited(event) => &mut event.position,
+            PlatformInput::Scroll(event) => {
+                if let crate::ScrollDelta::Pixels(delta) = &mut event.delta {
+                    *delta = delta.map(|side| side / self.zoom);
+                }
+                &mut event.position
+            }
+            PlatformInput::Pinch(event) => &mut event.position,
+            PlatformInput::Touch(event) => &mut event.position,
+            PlatformInput::FileDrop(
+                FileDropEvent::Entered { position, .. }
+                | FileDropEvent::Pending { position }
+                | FileDropEvent::Submit { position },
+            ) => position,
+            _ => return event,
+        };
+        *position = position.map(|at| at / self.zoom);
+        event
+    }
+
+    /// The other way round, for what is told to the platform.
+    pub(crate) fn zoomed(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        bounds.map(|side| side * self.zoom)
     }
 
     /// Overrides the display scale factor for tests.

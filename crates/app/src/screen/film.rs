@@ -27,6 +27,11 @@ use crate::play::{self, Load, Order, Place, Refusal, Told};
 use crate::state::{State, Tab, View};
 use crate::timeline::Timeline;
 
+/// Dolby Vision without a base layer that other players understand.
+pub(super) fn unshowable(tracks: &[Track]) -> bool {
+    tracks.iter().any(|t| t.kind == TrackKind::Video && t.dolby_vision_profile == Some(5))
+}
+
 /// The controls leave this long after the last sign of the user.
 const CALM: Duration = Duration::from_millis(2800);
 /// Without a new picture, the film waits: said after this long…
@@ -41,8 +46,6 @@ const TRIES: u32 = 3;
 const LAUNCH: Duration = Duration::from_millis(1500);
 /// A film that stops here is over: the end of the credits does not have to be watched.
 const OVER: f64 = 0.95;
-/// Seconds before the next episode.
-const SOON: u32 = 10;
 const STILL: Duration = Duration::from_millis(260);
 /// Jump of the arrows.
 pub(super) const JUMP: f64 = 10.;
@@ -118,6 +121,8 @@ pub(super) struct Playing {
     /// The end was refused once: it goes on to its last image.
     pub stay: bool,
     ended: bool,
+    /// The intro was skipped by itself.
+    skipped: bool,
     pub tracks: Vec<Track>,
     pub audio: Option<usize>,
     pub subtitle: Subtitle,
@@ -202,6 +207,7 @@ impl Playing {
             gone: false,
             stay: false,
             ended: false,
+            skipped: false,
             tracks: Vec::new(),
             audio: None,
             subtitle: Subtitle::Nothing,
@@ -307,13 +313,19 @@ impl Playing {
 
     /// The part of the film where something can be skipped, and what.
     pub fn skippable(&self) -> Option<(&'static str, f64)> {
-        let version = self.detail.as_ref()?.versions.first()?;
+        let intro = self.intro().map(|end| (tr("Passer le générique", "Skip intro"), end));
+        let recap = || self.inside(self.detail.as_ref()?.versions.first()?.recap);
+        intro.or_else(|| recap().map(|end| (tr("Passer le résumé", "Skip recap"), end)))
+    }
+
+    /// Where the intro ends, when the film is in it.
+    fn intro(&self) -> Option<f64> {
+        self.inside(self.detail.as_ref()?.versions.first()?.intro)
+    }
+
+    fn inside(&self, marker: Option<WatchMarker>) -> Option<f64> {
         let at = self.position();
-        let inside = |marker: &Option<WatchMarker>| {
-            marker.filter(|m| (m.start_seconds..m.end_seconds - 1.).contains(&at)).map(|m| m.end_seconds)
-        };
-        let intro = inside(&version.intro).map(|end| (tr("Passer le générique", "Skip intro"), end));
-        intro.or_else(|| inside(&version.recap).map(|end| (tr("Passer le résumé", "Skip recap"), end)))
+        marker.filter(|m| (m.start_seconds..m.end_seconds - 1.).contains(&at)).map(|m| m.end_seconds)
     }
 
     /// Second the credits start at, when the server knows it and nothing follows them.
@@ -404,7 +416,10 @@ impl Screen {
             Some(f64::from(title.progress * title.minutes) * 60.)
         };
         let shown = || self.preview.going_on(self.library.titles.get(self.state.current)?);
-        let from = from.or_else(shown).or(known).or_else(sample);
+        let from = match self.settings.resume {
+            true => from.or_else(shown).or(known).or_else(sample),
+            false => from.or(Some(0.)),
+        };
         // The same mpv goes from one film to the next.
         let (engine, full, mute) = match self.playing.take() {
             Some(mut last) => (last.engine.take(), last.full, last.mute),
@@ -477,6 +492,18 @@ impl Screen {
         }
         let (frames, events) = (engine.frames.clone(), engine.events.clone());
         let mute = playing.mute;
+        let settings = self.settings.clone();
+        engine.tell(|p| settings.apply(p));
+        if let Some(outputs) = engine.player().map(|p| p.outputs()) {
+            let output = settings.output.unwrap_or_else(|| "auto".into());
+            let chosen = cx.background_executor().spawn(async move { outputs.choose(&output) });
+            cx.spawn(async move |_, _| {
+                if let Err(error) = chosen.await {
+                    log::warn!("the output of the sound: {error}");
+                }
+            })
+            .detach();
+        }
         engine.tell(|p| p.set_mute(mute));
         engine.tell(|p| p.set_speed(1.));
         engine.tell(|p| p.shift_subtitles(0.));
@@ -573,6 +600,7 @@ impl Screen {
                 if (at - p.tries.1).abs() > 20. {
                     p.tries = (0, at);
                 }
+                self.skip_intro(cx);
                 self.look_for_end(window, cx);
             }
             PlayerEvent::Restarted => {
@@ -726,11 +754,20 @@ impl Screen {
             return p.order(Order::Again(Again::Failed("unsupported_dynamic_range"), p.position()));
         }
         if p.local() {
-            let on = p.tracks_of(TrackKind::Subtitle).find(|t| t.selected).map(|t| t.id);
-            p.subtitle = on.map_or(Subtitle::Nothing, Subtitle::File);
-            let heard = p.tracks_of(TrackKind::Audio).position(|t| t.selected);
-            p.audio = heard;
-            return;
+            let number = |p: &Playing, k: usize| p.tracks_of(TrackKind::Audio).nth(k).map(|t| t.id);
+            // Opened again, the file keeps the tracks that were chosen.
+            let (heard, read) = match (p.audio.and_then(|k| number(p, k)), &p.subtitle) {
+                (Some(id), Subtitle::File(read)) => (Some(id), Some(*read)),
+                (Some(id), _) => (Some(id), None),
+                _ => self.settings.tracks(&p.tracks, tr("fr", "en")),
+            };
+            let place = p.tracks_of(TrackKind::Audio).position(|t| Some(t.id) == heard);
+            p.audio = place;
+            p.subtitle = read.map_or(Subtitle::Nothing, Subtitle::File);
+            if heard.is_some() {
+                p.tell(|p| p.select_audio(heard));
+            }
+            return p.tell(|p| p.select_subtitle(read));
         }
         if p.subtitle == Subtitle::Nothing
             && p.shown.is_none()
@@ -872,12 +909,15 @@ impl Screen {
         {
             p.size = size;
             film.set_size(size.0, size.1);
+            // What the window cuts at the bottom must not take the subtitles along.
+            let cut = (b.h - self.motion.frame.h).max(0.) / 2. / b.h * 100.;
+            p.tell(|p| p.set_option("sub-pos", &(100. - cut).to_string()).map(drop));
         }
     }
 
     /// Where the film is when nothing else is on screen.
     pub(super) fn full_picture(&self) -> Box2 {
-        let alone = State { view: View::Play, ..State::default() };
+        let alone = State { view: View::Play, fill: self.state.fill, ..State::default() };
         layout::layout(&alone, self.motion.frame, self.aspect()).picture
     }
 
@@ -1108,6 +1148,16 @@ impl Screen {
 
     // ---- the end -------------------------------------------------------------------------
 
+    /// Once: going back to an intro means it is wanted.
+    fn skip_intro(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.settings.skip_intros && self.state.view == View::Play;
+        let Some(p) = self.playing.as_mut().filter(|p| wanted && !p.skipped && p.seeking.is_none()) else { return };
+        if let Some(end) = p.intro().filter(|_| p.line.held().is_none()) {
+            p.skipped = true;
+            self.seek(end, cx);
+        }
+    }
+
     fn look_for_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.playing else { return };
         let there = p.credits().is_some_and(|at| p.place.position >= at);
@@ -1160,7 +1210,7 @@ impl Screen {
                 name: next.name.clone(),
                 text: heading(&what),
                 what: Some(what),
-                wait: Some(SOON),
+                wait: self.settings.next,
             });
         }
         let row = &self.state.row;
@@ -1308,7 +1358,9 @@ fn refused(refusal: &Refusal, local: bool) -> &'static str {
 
 /// The subtitles to start with, from the habits the server keeps for this profile.
 fn first_subtitle(detail: &WatchDetail, audio: Option<usize>, tracks: &[SubtitleInventoryItemV3]) -> Option<String> {
-    let wanted = detail.effective_subtitle_language.as_deref().filter(|l| !l.is_empty()).map(language);
+    // Who never told the server what they read reads the language of the app.
+    let habit = detail.effective_subtitle_language.as_deref().filter(|l| !l.is_empty());
+    let wanted = Some(language(habit.unwrap_or(tr("fr", "en"))));
     let heard = detail.versions.first().and_then(|v| v.audio_tracks.get(audio?)).and_then(|t| t.language.as_deref());
     let heard = heard.map(language);
     let spoken = |t: &&SubtitleInventoryItemV3| t.language.as_deref().map(language);

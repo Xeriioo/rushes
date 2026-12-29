@@ -7,9 +7,18 @@ use std::rc::Rc;
 
 use ashpd::desktop::Request;
 use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
+use ashpd::desktop::network_monitor::NetworkMonitor;
 use mpris_server::{Metadata, PlaybackStatus, Player, Time, TrackId};
 
 use crate::i18n::tr;
+
+/// Whether the connection is paid by the amount. When nobody says so, it is not.
+pub async fn metered() -> bool {
+    match NetworkMonitor::new().await {
+        Ok(network) => network.is_metered().await.unwrap_or(false),
+        Err(_) => false,
+    }
+}
 
 /// What the desktop asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]

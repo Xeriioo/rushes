@@ -8,7 +8,9 @@ use serde_json::Value;
 use syn::{Attribute, Fields, Item, Type};
 
 /// Types that have another name in the specification, or that are ours.
-const NAMES: [(&str, Option<&str>); 5] = [
+const NAMES: [(&str, Option<&str>); 6] = [
+    // One of two shapes, a success being the one with less.
+    ("ProgressSyncResult", Some("ProgressSyncFailure")),
     ("List", None),
     ("UserState", Some("CatalogItemUserState")),
     ("Chapter", Some("VersionChapter")),

@@ -208,6 +208,15 @@ fn allowlisted_options_apply_clamp_and_refuse() {
 }
 
 #[test]
+fn an_output_that_is_gone_becomes_the_one_of_the_desktop() {
+    let (player, _rx) = Player::new(PlayerConfig::default(), Backend::Headless).expect("player");
+    let outputs = player.outputs();
+    assert_eq!(outputs.list().expect("outputs")[0].name, "auto");
+    outputs.choose("pulse/unplugged").expect("chosen");
+    assert_eq!(player.property("audio-device").as_deref(), Some("auto"));
+}
+
+#[test]
 fn stats_describe_a_playing_clip() {
     let dir = temp_dir("stats");
     let Some(file) = clip(&dir) else {

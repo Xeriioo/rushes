@@ -11,6 +11,7 @@ mod motion;
 mod picture;
 mod play;
 mod screen;
+mod settings;
 mod state;
 mod timeline;
 
@@ -39,16 +40,12 @@ fn main() {
                 .ok()
         }
     };
+    let mut settings = backend.as_ref().map(|(b, _)| settings::Settings::load(&b.settings_file())).unwrap_or_default();
+    settings.light |= std::env::var("RUSHES_THEME").as_deref() == Ok("light");
+    settings.reduced |= std::env::var_os("RUSHES_REDUCE_MOTION").is_some();
     gpui_platform::application().with_assets(ui::Assets).run(move |cx: &mut App| {
         if let Err(error) = ui::load_fonts(cx) {
             log::error!("the fonts cannot be loaded: {error}");
-        }
-        cx.set_global(match std::env::var("RUSHES_THEME").as_deref() {
-            Ok("light") => ui::Theme::light(),
-            _ => ui::Theme::dark(),
-        });
-        if std::env::var_os("RUSHES_REDUCE_MOTION").is_some() {
-            cx.set_reduce_motion(true);
         }
         match &backend {
             Some((backend, _)) => ui::art::init(Arc::new(backend.fetcher()), cx),
@@ -56,13 +53,15 @@ fn main() {
         }
         let options = WindowOptions {
             app_id: Some(APP_ID.into()),
-            window_min_size: Some(size(px(720.), px(540.))),
+            // In pixels of the platform: 720 by 540 when the interface is at its largest.
+            window_min_size: Some(size(px(828.), px(621.))),
             titlebar: Some(gpui::TitlebarOptions { title: Some(NAME.into()), ..Default::default() }),
             ..Default::default()
         };
         let library = sample.unwrap_or_default();
-        let window =
-            cx.open_window(options, |window, cx| cx.new(|cx| screen::Screen::new(library, backend, window, cx)));
+        let window = cx.open_window(options, |window, cx| {
+            cx.new(|cx| screen::Screen::new(library, backend, settings, window, cx))
+        });
         cx.spawn(async move |cx| {
             if let Err(error) = window.await {
                 log::error!("no window: {error}");

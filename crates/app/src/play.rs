@@ -12,7 +12,7 @@ use silo::types::{
     SubtitleSearchResult, TrackIdentityV3, WatchDetail,
 };
 use silo::{Client, Error};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 /// Between two reports to the server. It forgets a film after 45 seconds of silence.
@@ -162,6 +162,52 @@ pub async fn run(
         && let Err(error) = sync::catch_up(&client, &db).await
     {
         log::debug!("the server will be told later: {error}");
+    }
+}
+
+/// Opens the stream of a film that runs behind a page, and closes it when `left` is dropped. The server keeps nothing
+/// of it. Says the address and the second to start at, or None when the server would have to convert the film: that is
+/// too much for a background.
+pub async fn preview(
+    client: Client,
+    machine: Arc<Machine>,
+    id: String,
+    position: f64,
+    tell: oneshot::Sender<Option<(String, f64)>>,
+    mut left: oneshot::Receiver<()>,
+) {
+    let opened = async {
+        let detail = client.watch(&id).await?;
+        let Some(version) = detail.versions.first() else { return Ok(None) };
+        if left.try_recv() == Err(oneshot::error::TryRecvError::Closed) {
+            return Ok(None);
+        }
+        let file = version.file_id.clone();
+        let wanted = Wanted { id: playback::uuid()?, file, position, audio: None, subtitle: None };
+        match Attempt::preview(&client, machine.clone(), &wanted).await {
+            // The answer may be lost and the session open: the same question gives the same session, to close it.
+            Err(Error::Offline) => Attempt::preview(&client, machine, &wanted).await.map(Some),
+            opened => opened.map(Some),
+        }
+    };
+    let attempt = match opened.await {
+        Ok(Some(Opened::Ready(attempt))) => attempt,
+        Ok(Some(Opened::Refused(_))) => {
+            _ = tell.send(None);
+            return;
+        }
+        Ok(None) => return,
+        Err(error) => return log::debug!("no film behind the picture: {error}"),
+    };
+    if !attempt.is_original() {
+        _ = tell.send(None);
+    } else if let Ok(url) = attempt.stream()
+        && tell.send(Some((url, attempt.plan.timeline.player_start_seconds))).is_ok()
+    {
+        _ = left.await;
+    }
+    if let Err(error) = attempt.discard().await {
+        log::debug!("a preview was not closed: {error}");
     }
 }
 

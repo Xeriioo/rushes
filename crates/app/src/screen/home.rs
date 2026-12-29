@@ -127,14 +127,25 @@ impl Screen {
                         self.library.titles[title].poster.as_ref().and_then(|a| art::get(a, 200., 300., window, cx));
                     div().w(px(101.)).h(px(151.)).child(art::cover(image, 9., &t))
                 });
+                let films = c.titles.iter().all(|&title| !self.library.titles[title].is_series());
                 let card = div()
+                    .id(("collection-card", i))
+                    .debug_selector(|| format!("collection-card-{i}"))
+                    .role(gpui::accesskit::Role::Button)
+                    .aria_label(c.name.clone())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.dragged() {
+                            this.open_collection(i, window, cx);
+                        }
+                    }))
                     .w(px(WIDE.1))
                     .child(div().flex().gap(px(5.)).children(posters.collect::<Vec<_>>()))
                     .child(div().mt(px(10.)).medium(14.5).text_color(t.fg).truncate().child(c.name.clone()))
                     .child(div().body(13.5).text_color(t.muted).child(count(
                         c.titles.len(),
-                        ("film", "movie"),
-                        ("films", "movies"),
+                        if films { ("film", "movie") } else { ("titre", "title") },
+                        if films { ("films", "movies") } else { ("titres", "titles") },
                     )));
                 out.push(block(i as f32 * WIDE.0, y + 38., card.into_any_element()));
             }
@@ -171,6 +182,7 @@ impl Screen {
         let (dx, dy) = (width * (grow - 1.) / 2., height * (grow - 1.) / 2.);
         div()
             .id((group, title))
+            .debug_selector(|| format!("{group}-{title}"))
             .role(gpui::accesskit::Role::Button)
             .aria_label(film.title.clone())
             .w(px(width))
@@ -181,7 +193,11 @@ impl Screen {
                     cx.notify();
                 })
             })
-            .on_click(cx.listener(move |this, _, window, cx| this.open_title(title, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !this.dragged() {
+                    this.open_title(title, window, cx);
+                }
+            }))
             .child(
                 div().relative().w(px(width)).h(px(height)).child(
                     div()
@@ -274,11 +290,20 @@ impl Screen {
 }
 
 /// A row that opens the page of its title, when the library has it.
-fn opens(id: (&'static str, usize), title: Option<usize>, row: gpui::Div, cx: &mut Context<Screen>) -> AnyElement {
+pub(super) fn opens(
+    id: (&'static str, usize),
+    title: Option<usize>,
+    row: gpui::Div,
+    cx: &mut Context<Screen>,
+) -> AnyElement {
     let Some(title) = title else { return row.into_any_element() };
     row.id(id)
         .cursor_pointer()
-        .on_click(cx.listener(move |this, _, window, cx| this.open_title(title, window, cx)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if !this.dragged() {
+                this.open_title(title, window, cx);
+            }
+        }))
         .into_any_element()
 }
 

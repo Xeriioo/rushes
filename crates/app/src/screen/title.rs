@@ -12,8 +12,8 @@ use silo::types::MediaRequestCreate;
 use ui::theme::{Type, over, theme};
 use ui::{Button, Look, Segments, art, line};
 
-use super::Screen;
 use super::film::episode_of;
+use super::{Screen, requests};
 use crate::data;
 use crate::i18n::{count, tr};
 use crate::layout::{self, CARD_H, CARD_W, FACE_H, FACE_W, LEFT};
@@ -38,7 +38,7 @@ pub(super) struct Open {
     /// Season being asked for.
     asking: Option<u32>,
     /// What the server is told, one request at a time per title and mark, and where the user wants it.
-    marking: HashMap<(String, Mark), bool>,
+    pub(super) marking: HashMap<(String, Mark), bool>,
     /// The disk read again. Apart from the reading that waits for the server, which it must not stop.
     again: Option<Task<()>>,
 }
@@ -264,13 +264,16 @@ impl Screen {
         } else if self.tab() == Some(Tab::Cast)
             && let Some(member) = self.page.sheet.cast.get(k)
         {
-            let id = member.id.clone();
-            self.page.person =
-                Person { id: id.clone(), name: member.name.clone(), photo: member.photo.clone(), titles: vec![] };
-            self.state.open_person(id);
-            self.read_person(cx);
-            self.changed(cx);
+            let (id, name, photo) = (member.id.clone(), member.name.clone(), member.photo.clone());
+            self.open_person(id, name, photo, cx);
         }
+    }
+
+    pub(super) fn open_person(&mut self, id: String, name: String, photo: Option<Art>, cx: &mut Context<Self>) {
+        self.page.person = Person { id: id.clone(), name, photo, titles: vec![] };
+        self.state.open_person(id);
+        self.read_person(cx);
+        self.changed(cx);
     }
 
     /// Reads whose page is open, from the disk and then from the server.
@@ -366,9 +369,13 @@ impl Screen {
                 Ok::<_, silo::Error>(())
             })
         };
+        let viewer = self.viewer;
         cx.spawn(async move |this, cx| {
             let sent = sent.await;
             _ = this.update(cx, |this, cx| {
+                if this.viewer != viewer {
+                    return;
+                }
                 let wanted = this.page.marking.remove(&(id.clone(), mark)).unwrap_or(on);
                 match sent {
                     Some(Ok(())) if wanted != on => {
@@ -426,17 +433,7 @@ impl Screen {
                 poster_path: None,
                 seasons: vec![season],
             };
-            match client.request(&wanted).await {
-                Ok(_) => {}
-                // One request at a time per series. It may be this very one, whose answer was lost.
-                Err(error @ silo::Error::Refused { status: 409, .. }) => {
-                    let known = client.request_detail("series", &tmdb.to_string()).await?;
-                    if !known.seasons.iter().any(|s| s.season_number == season && s.requested) {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+            requests::send(&client, &db, &wanted).await?;
             if let Err(error) = db.ask(&id, season) {
                 log::error!("{error}");
             }
@@ -447,16 +444,15 @@ impl Screen {
             _ = this.update(cx, |this, cx| {
                 this.page.asking = None;
                 match sent {
-                    Some(Ok(())) => this.asked(&film.id, season, cx),
+                    Some(Ok(())) => {
+                        if let Some(backend) = &this.backend {
+                            backend.show_again();
+                        }
+                        this.asked(&film.id, season, cx);
+                    }
                     Some(Err(error)) => {
                         log::warn!("a request was refused: {error}");
-                        let text = match error {
-                            silo::Error::Refused { status: 409, .. } => {
-                                tr("Cette série a déjà une demande en cours.", "This series already has a request.")
-                            }
-                            _ => tr("La demande n’est pas partie. Réessaie.", "Request not sent. Try again."),
-                        };
-                        this.complain(text, cx);
+                        this.complain(requests::refusal(&error), cx);
                     }
                     None => {}
                 }

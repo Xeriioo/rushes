@@ -1,6 +1,8 @@
 //! Brings what the server has into the database. Each step stands alone: whatever fails, the rest is up to date.
 
+use serde::{Deserialize, Serialize};
 use silo::Client;
+use silo::Shelf;
 use silo::types::{
     CalendarEvent, CatalogItem, ItemDetail, MediaRequest, ProgressSyncItem, RequestMediaSeason, WatchTrickplay,
 };
@@ -22,6 +24,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Names of the notes.
 pub const REQUESTS: &str = "requests";
 pub const CALENDAR: &str = "calendar";
+pub const COLLECTIONS: &str = "collections";
 const ROUND: &str = "round";
 /// How far ahead the calendar looks. The server refuses a longer range.
 const AHEAD_DAYS: i64 = 30;
@@ -118,6 +121,40 @@ pub async fn calendar(client: &Client, db: &Db) -> Result<()> {
     let end = today.saturating_add(jiff::Span::new().days(AHEAD_DAYS));
     let events: Vec<CalendarEvent> = client.calendar(&today.to_string(), &end.to_string()).await?;
     db.set_note(CALENDAR, &events)?;
+    Ok(())
+}
+
+/// A collection of the server and its titles, by their identifiers there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Collection {
+    pub shelf: Shelf,
+    pub id: String,
+    pub name: String,
+    pub titles: Vec<String>,
+}
+
+/// The collections. One that cannot be read keeps the titles it had.
+pub async fn collections(client: &Client, db: &Db) -> Result<()> {
+    let before: Vec<Collection> = db.note(COLLECTIONS)?.unwrap_or_default();
+    let mut all = Vec::new();
+    for (shelf, id, name) in client.collections().await? {
+        let titles = match client.collection(shelf, &id).await {
+            Ok(cards) => {
+                db.put_cards(&cards, 0)?;
+                cards.into_iter().map(|c| c.content_id).collect()
+            }
+            Err(error @ (silo::Error::Offline | silo::Error::SignedOut | silo::Error::Locked)) => {
+                return Err(error.into());
+            }
+            Err(error) => {
+                log::warn!("a collection cannot be read: {error}");
+                let known = before.iter().find(|c| c.shelf == shelf && c.id == id);
+                known.map(|c| c.titles.clone()).unwrap_or_default()
+            }
+        };
+        all.push(Collection { shelf, id, name, titles });
+    }
+    db.set_note(COLLECTIONS, &all)?;
     Ok(())
 }
 

@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use silo::types::{CatalogItem, Episode, ItemDetail, ProgressEntry, Season};
 
 use crate::model::{Art, Kind, Library, Next, Remote, Title};
+use crate::text::fold;
 
 /// Each step brings the schema from its index to the next version. Never edit one that was released.
 const STEPS: [&str; 1] = [include_str!("schema.sql")];
@@ -248,6 +249,35 @@ impl Db {
             }
             Ok(())
         })
+    }
+
+    /// The people of the titles already read whose name contains `query`, those with the most titles first.
+    pub fn people(&self, query: &str, limit: usize) -> Result<Vec<(String, String, Option<Art>)>> {
+        let query = fold(query.trim());
+        let sql = self.sql();
+        // Accents: SQLite cannot compare without them.
+        let mut names = sql.prepare_cached("SELECT id, name FROM person")?;
+        let all = names.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut found = Vec::new();
+        for one in all {
+            let (id, name) = one?;
+            if fold(&name).contains(&query) {
+                found.push(id);
+            }
+        }
+        // Enough to choose among, when only one letter is typed.
+        found.truncate(500);
+        let mut known = sql.prepare_cached(
+            "SELECT name, photo, (SELECT count(DISTINCT title) FROM credit WHERE person = id) FROM person WHERE id = ?1",
+        )?;
+        let mut people = Vec::new();
+        for id in found {
+            let (name, photo, titles) =
+                known.query_row([&id], |row| Ok((row.get::<_, String>(0)?, art(row, 1)?, row.get::<_, u32>(2)?)))?;
+            people.push((titles, id, name, photo));
+        }
+        people.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        Ok(people.into_iter().take(limit).map(|(_, id, name, photo)| (id, name, photo)).collect())
     }
 
     /// The TMDB identifier of a title of the server.

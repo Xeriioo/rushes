@@ -24,6 +24,7 @@ const SINCE: &str = "2026-03-14T18:00:00.000Z";
 pub(super) fn routes() -> Routes {
     Routes::new()
         .route("/collections", get(personal))
+        .route("/collections/server", get(server))
         .route("/collections/{id}", get(personal_one))
         .route("/collections/{id}/items", get(personal_items))
         .route("/catalog/box-sets", get(box_sets))
@@ -237,6 +238,37 @@ async fn library_tab(State(app): Shared, viewer: Viewer, Path(id): Path<String>)
         })
         .collect();
     Ok(Json(json!({ "library_id": id, "groups": [], "collections": collections })))
+}
+
+/// `ServerCollectionsOutputBody`: what every library shows.
+async fn server(State(app): Shared, viewer: Viewer) -> Json<Value> {
+    let libraries: Vec<Value> = app
+        .catalog
+        .libraries
+        .iter()
+        .filter_map(|l| {
+            let collections: Vec<Value> = curated(&app, &l.id)
+                .map(|c| {
+                    let mut out = json!({
+                        "id": c.id,
+                        "title": c.title,
+                        "item_count": members(&app, &c.items, &viewer).count(),
+                    });
+                    poster(&app, &mut out, &c.id);
+                    out
+                })
+                .collect();
+            (!collections.is_empty()).then(|| {
+                json!({
+                    "library_id": l.id,
+                    "library_name": l.name,
+                    "total_count": collections.len(),
+                    "collections": collections,
+                })
+            })
+        })
+        .collect();
+    Json(json!({ "libraries": libraries }))
 }
 
 async fn library_items(

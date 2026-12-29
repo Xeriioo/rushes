@@ -94,8 +94,10 @@ pub struct Motion {
     pub hello: Spring,
     pub grip: Spring,
     pub page: Spring,
+    pub sample: Spring,
     pub sx: Spring,
     pub sy: Spring,
+    pub aside: Spring,
     /// How far the closed drawer is dragged: posters of the row ride on it.
     pub lift: Spring,
     pub posters: HashMap<usize, Poster>,
@@ -145,8 +147,10 @@ impl Motion {
             hello: fade(g.hello),
             grip: fade(g.grip),
             page: fade(g.page),
+            sample: fade(g.sample),
             sx: Spring::px(state.sx, Tune::SCROLL),
             sy: Spring::px(state.sy, Tune::SCROLL),
+            aside: Spring::px(state.aside, Tune::SCROLL),
             lift: Spring::px(0., Tune::DRAWER),
             posters: HashMap::new(),
             cards: Vec::new(),
@@ -176,6 +180,7 @@ impl Motion {
         let resized = frame != self.frame;
         self.frame = frame;
         let g = layout::layout(state, frame, aspect);
+        self.aside.goal = state.aside;
         self.aim_parts(&g, resized);
         self.aim_posters(state, frame);
         self.aim_cards(state, frame);
@@ -250,6 +255,7 @@ impl Motion {
             (&mut self.hello, g.hello),
             (&mut self.grip, g.grip),
             (&mut self.page, g.page),
+            (&mut self.sample, g.sample),
         ] {
             spring.goal = goal;
         }
@@ -335,7 +341,7 @@ impl Motion {
     }
 
     fn advance(&mut self, state: &State, dt: f32, reduced: bool) -> bool {
-        let mut moving = self.tx.step(dt, reduced);
+        let mut moving = self.tx.step(dt, reduced) | self.aside.step(dt, reduced);
         for card in &mut self.cards {
             moving |= card.y.step(dt, reduced) | card.scale.step(dt, reduced);
         }
@@ -366,6 +372,7 @@ impl Motion {
             &mut self.hello,
             &mut self.grip,
             &mut self.page,
+            &mut self.sample,
             &mut self.lift,
         ]) {
             moving |= spring.step(dt, reduced);

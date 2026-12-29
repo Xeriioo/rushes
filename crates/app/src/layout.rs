@@ -1,6 +1,7 @@
 //! Where everything is. A pure function of the state and of the window: the motion follows, screens never decide.
 //! Numbers are those of the prototype at 1440 × 900 (design/DESIGN.md), anchored to the edge they belong to.
 
+use crate::screen::SUBTITLES;
 use crate::state::{Page, State, Strip, View};
 
 pub const LEFT: f32 = 100.;
@@ -17,11 +18,30 @@ const WALL_TOP: f32 = 232.;
 const PEEK: f32 = 232.;
 const OPEN_TOP: f32 = 148.;
 const SETTINGS_TOP: f32 = 300.;
+/// Settings: height of a section in the list, left edge of the lines, their width and their height.
+pub const SETTINGS_TAB: f32 = 40.;
+pub const SETTINGS_LEFT: f32 = 290.;
+pub const SETTINGS_W: f32 = 800.;
+pub const SETTINGS_ROW: f32 = 60.;
 /// Collections and people: larger posters, four per row.
 pub const SHELF_W: f32 = 190.;
 const SHELF_SCALE: f32 = SHELF_W / POSTER_W;
 const SHELF_PITCH: f32 = 206.;
 const SHELF_ROW: f32 = 340.;
+/// Names of the collections: top of the first, height of one.
+pub const NAMES_TOP: f32 = 44.;
+pub const NAME_H: f32 = 80.;
+
+/// Width of the names of the collections. A small window leaves room for two posters next to them.
+pub fn names_w(f: Frame) -> f32 {
+    (f.content() - 2. * SHELF_PITCH + 16. - 24.).clamp(300., 460.)
+}
+
+/// Where the large posters start in the page, and how many stand on a line.
+fn shelf(page: Page, f: Frame) -> (f32, f32, usize) {
+    let (left, top) = if page == Page::Collections { (names_w(f) + 24., 56.) } else { (310., 158.) };
+    (left, top, (((f.content() - left + 16.) / SHELF_PITCH) as usize).max(1))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
@@ -45,7 +65,8 @@ impl Frame {
     }
 
     pub fn drawer_top(self, page: Page) -> f32 {
-        if page == Page::Settings { SETTINGS_TOP } else { OPEN_TOP }
+        // In a small window the lines matter more than the picture.
+        if page == Page::Settings { SETTINGS_TOP.min(self.h - 600.).max(OPEN_TOP) } else { OPEN_TOP }
     }
 
     pub fn drawer_rest(self) -> f32 {
@@ -89,6 +110,8 @@ pub struct Goals {
     pub hello: f32,
     pub grip: f32,
     pub page: f32,
+    /// The line that shows what the settings of the subtitles do.
+    pub sample: f32,
 }
 
 /// `aspect` is width over height of the film.
@@ -109,7 +132,10 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
     };
     let picture = if play {
         let room = if s.scenes { f.h - 300. } else { f.h };
-        let h = (f.w / aspect).min(room - if s.scenes { 64. } else { 0. });
+        let h = match s.fill && !s.scenes {
+            true => (f.w / aspect).max(room),
+            false => (f.w / aspect).min(room - if s.scenes { 64. } else { 0. }),
+        };
         let w = h * aspect;
         Box2 { x: (f.w - w) / 2., y: (room - h) / 2., w, h, r: if s.scenes { 14. } else { 0. } }
     } else if end {
@@ -149,6 +175,7 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         hello: show(s.view == View::Hello),
         grip: show(!(title || s.scenes)),
         page: show(home && s.open),
+        sample: show(home && s.open && s.page == Page::Settings && s.section == SUBTITLES),
     }
 }
 
@@ -187,8 +214,7 @@ pub fn page_poster(page: Page, k: usize, hot: Option<usize>, recent_top: f32, f:
         }
         Page::Collections | Page::Person => {
             let e = if up { 1.05 } else { 1. };
-            let (left, top) = if page == Page::Collections { (484., 56.) } else { (310., 158.) };
-            let columns = (((f.content() - left + 16.) / SHELF_PITCH) as usize).max(1);
+            let (left, top, columns) = shelf(page, f);
             at(
                 LEFT + left + (k % columns) as f32 * SHELF_PITCH - (e - 1.) * 95.,
                 OPEN_TOP + top + (k / columns) as f32 * SHELF_ROW - (e - 1.) * 285.,
@@ -218,10 +244,7 @@ pub fn visible(page: Page, count: usize, sy: f32, f: Frame) -> std::ops::Range<u
         return 0..count.min(f.columns());
     }
     let (columns, row, top) = match page {
-        Page::Collections | Page::Person => {
-            let left = if page == Page::Collections { 484. } else { 310. };
-            ((((f.content() - left + 16.) / SHELF_PITCH) as usize).max(1), SHELF_ROW, OPEN_TOP)
-        }
+        Page::Collections | Page::Person => (shelf(page, f).2, SHELF_ROW, OPEN_TOP),
         _ => (f.columns(), WALL_ROW, WALL_TOP),
     };
     // One line more on each side: it is there before it comes in.
@@ -312,14 +335,79 @@ pub fn cards_max(strip: Strip, f: Frame) -> f32 {
     (strip.count as f32 * card_step(strip.people) - 14. - f.content()).max(0.)
 }
 
-/// How far the page of somebody with `count` titles scrolls.
-pub fn person_max(count: usize, f: Frame) -> f32 {
-    let lines = count.div_ceil(person_columns(f)) as f32;
-    (158. + lines * SHELF_ROW - (f.h - OPEN_TOP)).max(0.)
+/// How far a page of `count` large posters scrolls: somebody, or a collection.
+pub fn shelf_max(page: Page, count: usize, f: Frame) -> f32 {
+    let (_, top, columns) = shelf(page, f);
+    (top + count.div_ceil(columns) as f32 * SHELF_ROW - (f.h - OPEN_TOP)).max(0.)
 }
 
-fn person_columns(f: Frame) -> usize {
-    (((f.content() - 310. + 16.) / SHELF_PITCH) as usize).max(1)
+/// The scroll that shows the large poster number `k`.
+pub fn shelf_follow(page: Page, sy: f32, k: usize, f: Frame) -> f32 {
+    let (_, top, columns) = shelf(page, f);
+    let line = (k / columns) as f32 * SHELF_ROW;
+    let room = f.h - OPEN_TOP - top - SHELF_ROW;
+    if line < sy { line } else { sy.max(line - room) }
+}
+
+/// How far the names of `count` collections scroll.
+pub fn names_max(count: usize, f: Frame) -> f32 {
+    drawer_max(Page::Collections, NAMES_TOP + count as f32 * NAME_H + 24., f)
+}
+
+/// The scroll that shows the name number `k`.
+pub fn names_follow(at: f32, k: usize, count: usize, f: Frame) -> f32 {
+    let top = k as f32 * NAME_H;
+    let room = f.h - OPEN_TOP - NAMES_TOP - NAME_H - 24.;
+    let to = if top < at { top } else { at.max(top - room) };
+    to.clamp(0., names_max(count, f))
+}
+
+/// Requests: posters on the left, a column on the right for what is asked for.
+pub const ASK_W: f32 = 150.;
+pub const ASK_H: f32 = 225.;
+pub const ASK_PITCH: (f32, f32) = (169., 290.);
+/// Top of the first line of posters, and what stays above it when the page scrolls.
+pub const ASK_TOP: f32 = 92.;
+pub const ASK_HEAD: f32 = 74.;
+pub const ASIDE_W: f32 = 420.;
+
+/// Columns of the requests.
+pub fn ask_columns(f: Frame) -> usize {
+    let (gap, side) = (ASK_PITCH.0 - ASK_W, 35. + ASIDE_W);
+    (((f.content() - side + gap) / ASK_PITCH.0) as usize).max(1)
+}
+
+/// How far the posters of the requests scroll.
+pub fn asks_max(count: usize, f: Frame) -> f32 {
+    let lines = count.div_ceil(ask_columns(f)) as f32;
+    drawer_max(Page::Requests, ASK_TOP + lines * ASK_PITCH.1, f)
+}
+
+/// The lines of the requests that can be seen at scroll `sy`.
+pub fn asks_visible(count: usize, sy: f32, f: Frame) -> std::ops::Range<usize> {
+    let columns = ask_columns(f);
+    let first = ((sy - ASK_TOP) / ASK_PITCH.1).floor().max(0.) as usize;
+    let last = ((sy + f.h - OPEN_TOP - ASK_TOP) / ASK_PITCH.1).ceil().max(0.) as usize;
+    (first * columns).min(count)..(last * columns).min(count)
+}
+
+/// The scroll that shows the request number `k`.
+pub fn asks_follow(sy: f32, k: usize, count: usize, f: Frame) -> f32 {
+    let line = (k / ask_columns(f)) as f32 * ASK_PITCH.1;
+    let room = f.h - OPEN_TOP - ASK_TOP - ASK_PITCH.1;
+    let to = if line < sy { line } else { sy.max(line - room) };
+    to.clamp(0., asks_max(count, f))
+}
+
+/// The search: where its panel is, its input, one line of it.
+pub const FIND_TOP: f32 = 120.;
+pub const FIND_W: f32 = 640.;
+pub const FIND_INPUT: f32 = 64.;
+pub const FIND_ROW: f32 = 56.;
+
+/// How far a page of this height scrolls in the open drawer.
+pub fn drawer_max(page: Page, height: f32, f: Frame) -> f32 {
+    (height - (f.h - f.drawer_top(page))).max(0.)
 }
 
 /// Past a limit, the finger moves more than the object.

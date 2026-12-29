@@ -330,6 +330,74 @@ pub struct RequestMediaState {
     pub reason: Option<String>,
 }
 
+/// A title found by a search or proposed by the server, in the library or not.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RequestMediaResult {
+    pub tmdb_id: i64,
+    /// `movie` or `series`.
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<u32>,
+    pub overview: Option<String>,
+    /// Path of an image of TMDB.
+    pub poster_path: Option<String>,
+    /// missing or available. A series that misses seasons is available.
+    pub availability: String,
+    pub library_content_id: Option<String>,
+    pub request: RequestMediaState,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RequestMediaPage {
+    pub results: Vec<RequestMediaResult>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DiscoverSection {
+    pub results: Vec<RequestMediaResult>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DiscoverSectionCollection {
+    pub items: Vec<DiscoverSection>,
+}
+
+/// A collection the profile made or was given.
+#[derive(Debug, Deserialize)]
+pub struct PersonalCollection {
+    pub id: String,
+    pub name: String,
+    pub item_count: u32,
+}
+
+/// The collections the server shows to everyone, library by library.
+#[derive(Debug, Deserialize)]
+pub struct ServerCollectionsOutputBody {
+    pub libraries: Vec<ServerCollectionLibrary>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ServerCollectionLibrary {
+    pub collections: Vec<LibraryCollectionCard>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LibraryCollectionCard {
+    /// Set on one that a profile made and shares.
+    pub creator_profile_id: Option<String>,
+    pub id: String,
+    pub title: String,
+    pub item_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EffectiveSettingValue {
+    pub key: String,
+    #[serde(default)]
+    pub value: serde_json::Value,
+}
+
 /// A title as the requests know it, in the library or not.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -355,6 +423,8 @@ pub struct RequestMediaSeason {
     /// missing, partial or available.
     pub availability: String,
     pub requested: bool,
+    /// `2025-01-17`. None when nobody announced one.
+    pub air_date: Option<String>,
 }
 
 /// What is asked for. Without seasons for a film.

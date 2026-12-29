@@ -96,6 +96,7 @@ pub(crate) struct ProfileData {
     pub progress: BTreeMap<String, Progress>,
     pub watchlist: BTreeMap<String, Timestamp>,
     pub favorites: BTreeMap<String, Timestamp>,
+    pub settings: BTreeMap<String, Value>,
 }
 
 /// Past this share of the runtime a title counts as watched.
@@ -397,6 +398,7 @@ impl App {
                         "progress": p.progress,
                         "watchlist": p.watchlist.keys().collect::<Vec<_>>(),
                         "favorites": p.favorites.keys().collect::<Vec<_>>(),
+                        "settings": p.settings,
                     }),
                 )
             })

@@ -129,9 +129,18 @@ pub struct State {
     /// Scroll of the cards of the title page, and the one under the pointer.
     pub tx: f32,
     pub hot_card: Option<usize>,
+    /// Section of the settings.
+    pub section: usize,
+    /// The film covers the window, without black bars.
+    pub fill: bool,
     /// Whose page is open, and their titles.
     pub person: Option<String>,
     pub starring: Vec<usize>,
+    /// The collection that is chosen, and its titles.
+    pub collection: usize,
+    pub shelf: Vec<usize>,
+    /// Scroll of the column next to the posters: names of the collections, side of the requests.
+    pub aside: f32,
 }
 
 impl State {
@@ -149,7 +158,7 @@ impl State {
         self.scenes = false;
         self.page = page;
         self.open = page != Page::Home || again;
-        self.sy = 0.;
+        (self.sy, self.aside) = (0., 0.);
         self.query.clear();
         self.hot = None;
         self.trail.clear();
@@ -256,6 +265,7 @@ impl State {
             Page::Series => library.wall(Kind::Series, &self.query, self.sort),
             Page::Home => recent.to_vec(),
             Page::Person => self.starring.clone(),
+            Page::Collections => self.shelf.clone(),
             _ => Vec::new(),
         };
         if list != self.list {

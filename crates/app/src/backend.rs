@@ -10,7 +10,8 @@ use library::db::Mark;
 use library::sync;
 use library::{Art, Db, Library, Remote};
 use serde::{Deserialize, Serialize};
-use silo::types::{CalendarEvent, MediaRequest};
+use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
+use silo::types::{CalendarEvent, EffectiveSettingValue, MediaRequest};
 use silo::{Change, Client, Proof, Tokens, Url};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -42,6 +43,8 @@ pub enum News {
     Locked,
     /// The library of this PC cannot be opened.
     Unreadable,
+    /// What the server knows of how the profile listens and reads.
+    Habits(Instant, Vec<EffectiveSettingValue>),
 }
 
 /// Where the work for one library tells its news.
@@ -62,6 +65,7 @@ pub struct Content {
     pub library: Library,
     pub requests: Vec<MediaRequest>,
     pub calendar: Vec<CalendarEvent>,
+    pub collections: Vec<sync::Collection>,
     /// The server gave its whole catalog, once at least: an empty library is really empty.
     pub whole: bool,
 }
@@ -107,12 +111,25 @@ pub struct Backend {
     service: Option<tokio::task::JoinHandle<()>>,
     /// The last film played, until the server knows where it was left.
     film: Option<tokio::task::JoinHandle<()>>,
+    /// The streams behind the pages, until the server has closed them.
+    previews: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// How long closing the app waits for the server to be told where the film was left.
 const GOODBYE: Duration = Duration::from_secs(1);
 
+async fn over(all: Vec<tokio::task::JoinHandle<()>>) {
+    for one in all {
+        _ = one.await;
+    }
+}
+
 impl Paths {
+    /// Everything in one directory, the session too: for development and tests.
+    fn within(root: &Path) -> Self {
+        Self { data: root.join("data"), cache: root.join("cache"), session: Some(root.join("session.json")) }
+    }
+
     fn find() -> Self {
         let xdg = |name: &str, default: &str| {
             let home = || std::env::home_dir().unwrap_or_default().join(default);
@@ -120,9 +137,7 @@ impl Paths {
         };
         let mock = || std::env::var_os("RUSHES_MOCK").map(|_| std::env::temp_dir().join("rushes-mock"));
         match std::env::var_os("RUSHES_DATA").map(PathBuf::from).or_else(mock) {
-            Some(root) => {
-                Self { data: root.join("data"), cache: root.join("cache"), session: Some(root.join("session.json")) }
-            }
+            Some(root) => Self::within(&root),
             None => Self {
                 data: xdg("XDG_DATA_HOME", ".local/share"),
                 cache: xdg("XDG_CACHE_HOME", ".cache"),
@@ -145,8 +160,16 @@ impl Paths {
 impl Backend {
     /// Reads who the user is, and starts reading what they have.
     pub fn open(news: flume::Sender<Told>) -> std::io::Result<Self> {
+        Self::open_with(Paths::find(), news)
+    }
+
+    #[cfg(test)]
+    pub fn open_within(root: &Path, news: flume::Sender<Told>) -> std::io::Result<Self> {
+        Self::open_with(Paths::within(root), news)
+    }
+
+    fn open_with(paths: Paths, news: flume::Sender<Told>) -> std::io::Result<Self> {
         let news = Teller { news, library: 0 };
-        let paths = Paths::find();
         std::fs::create_dir_all(&paths.data)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -170,6 +193,7 @@ impl Backend {
             images,
             service: None,
             film: None,
+            previews: Vec::new(),
         };
         backend.open_database();
         let dir = backend.images.dir.clone();
@@ -211,6 +235,10 @@ impl Backend {
         }
     }
 
+    pub fn settings_file(&self) -> PathBuf {
+        self.paths.data.join("settings.json")
+    }
+
     /// Whether `news` are about the library on screen.
     pub fn is_current(&self, library: u32) -> bool {
         library == self.news.library
@@ -231,8 +259,11 @@ impl Backend {
     /// Same as [`Backend::run`], for a film: closing the app gives it the time to end.
     pub fn run_film<F: Future<Output = ()> + Send + 'static>(&mut self, film: F) -> impl Future<Output = ()> + use<F> {
         let (send, receive) = tokio::sync::oneshot::channel();
+        let previews = std::mem::take(&mut self.previews);
         self.film = self.runtime.as_ref().map(|runtime| {
             runtime.spawn(async move {
+                // The server counts its streams: the preview must not be the one too many.
+                _ = tokio::time::timeout(GOODBYE, over(previews)).await;
                 film.await;
                 _ = send.send(());
             })
@@ -240,10 +271,18 @@ impl Backend {
         async move { _ = receive.await }
     }
 
+    /// Same as [`Backend::run_film`], for what runs behind the pages.
+    pub fn run_preview(&mut self, preview: impl Future<Output = ()> + Send + 'static) {
+        self.previews.retain(|p| !p.is_finished());
+        self.previews.extend(self.runtime.as_ref().map(|runtime| runtime.spawn(preview)));
+    }
+
     /// Waits for the film that was just left, not for long.
     pub fn say_goodbye(&mut self) {
-        if let (Some(runtime), Some(film)) = (&self.runtime, self.film.take()) {
-            _ = runtime.block_on(async { tokio::time::timeout(GOODBYE, film).await });
+        let mut last = std::mem::take(&mut self.previews);
+        last.extend(self.film.take());
+        if let Some(runtime) = self.runtime.as_ref().filter(|_| !last.is_empty()) {
+            _ = runtime.block_on(async { tokio::time::timeout(GOODBYE, over(last)).await });
         }
     }
 
@@ -307,6 +346,14 @@ impl Backend {
         self.set_client(self.client.as_ref().map(|client| client.acting_as(None)));
     }
 
+    /// The user signed out: nothing is known any more. What was read stays on the disk for the next time.
+    pub fn forget(&mut self) {
+        self.stop();
+        self.set_client(None);
+        self.set_account(None);
+        self.open_database();
+    }
+
     /// Only the files of this PC from now on.
     pub fn leave_server(&mut self) {
         self.stop();
@@ -332,7 +379,8 @@ impl Backend {
         self.service = Some(runtime.spawn(serve(client.clone(), db.clone(), self.news.clone())));
     }
 
-    fn stop(&mut self) {
+    /// Nothing is read from the server any more.
+    pub fn stop(&mut self) {
         if let Some(service) = self.service.take() {
             service.abort();
         }
@@ -356,6 +404,7 @@ fn show(db: &Db, news: &Teller) {
             library: db.read()?,
             requests: db.note(sync::REQUESTS)?.unwrap_or_default(),
             calendar: db.note(sync::CALENDAR)?.unwrap_or_default(),
+            collections: db.note(sync::COLLECTIONS)?.unwrap_or_default(),
             whole: db.note::<Option<SystemTime>>(LISTED)?.is_some(),
         })
     };
@@ -388,6 +437,8 @@ async fn serve(client: Client, db: Db, news: Teller) {
     let _listening = AbortOnDrop(listening);
     let mut ahead: Option<AbortOnDrop<()>> = None;
     let mut relist = false;
+    // The connection is renewed every few minutes: that is no reason to read every collection again.
+    let mut collected: Option<Instant> = None;
     loop {
         let first = tokio::select! {
             change = changes.recv() => match change {
@@ -456,6 +507,17 @@ async fn serve(client: Client, db: Db, news: Teller) {
             let (db, news) = (db.clone(), news.clone());
             _ = tokio::task::spawn_blocking(move || show(&db, &news)).await;
         }
+        // Last: they are many requests, and need the titles of the catalog.
+        if all || stale.lists && collected.is_none_or(|at| at.elapsed() >= LISTING) {
+            match sync::collections(&client, &db).await {
+                Ok(()) => {
+                    collected = Some(Instant::now());
+                    let (db, news) = (db.clone(), news.clone());
+                    _ = tokio::task::spawn_blocking(move || show(&db, &news)).await;
+                }
+                Err(error) => log::warn!("collections not up to date: {error}"),
+            }
+        }
         _ = &ahead;
     }
 }
@@ -487,6 +549,11 @@ async fn refresh(client: &Client, db: &Db, news: &Teller, stale: &Stale, all: bo
     }
     if stale.lists {
         warn("lists", sync::lists(client, db).await);
+        let asked = Instant::now();
+        match client.settings(&[AUDIO_LANGUAGE, SUBTITLE_MODE]).await {
+            Ok(habits) => news.send(News::Habits(asked, habits)),
+            Err(error) => log::warn!("habits not up to date: {error}"),
+        }
     }
     if stale.news {
         warn("requests", sync::requests(client, db).await);

@@ -1,8 +1,10 @@
+use serde::{Deserialize, Serialize};
+
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::types::{
-    Calendar, CalendarEvent, CatalogItem, Episode, List, MediaRequest, ProgressEntry, Season, Section,
-    SectionCollection, WatchTrickplay,
+    Calendar, CalendarEvent, CatalogItem, Episode, List, MediaRequest, PersonalCollection, ProgressEntry, Season,
+    Section, SectionCollection, ServerCollectionsOutputBody, WatchTrickplay,
 };
 
 /// Artwork widths, in device pixels: a poster is 200 px wide at most on screen, twice that on a dense one.
@@ -14,6 +16,15 @@ const SIZES: [(&str, &str); 5] = [
     ("photo_width", "300"),
 ];
 const PAGE: &str = "200";
+
+/// A collection, by where it comes from: each kind is read its own way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shelf {
+    /// Of the profile.
+    Personal,
+    /// Of the server.
+    Library,
+}
 
 impl Client {
     /// One page of a wall, last added first. `kind` is `movie` or `series`.
@@ -43,6 +54,43 @@ impl Client {
         let mut query = vec![("source", "person"), ("person_id", person), ("limit", PAGE)];
         query.extend(SIZES);
         Ok(self.get::<List<CatalogItem>>("/catalog", &query).await?.items)
+    }
+
+    /// The collections that hold something: where from, identifier and name. Those of the profile first.
+    pub async fn collections(&self) -> Result<Vec<(Shelf, String, String)>> {
+        let own: List<PersonalCollection> = self.get("/collections", &[]).await?;
+        let own = own.items.into_iter().filter(|c| c.item_count > 0).map(|c| (Shelf::Personal, c.id, c.name));
+        let mut all: Vec<_> = own.collect();
+        let shared: ServerCollectionsOutputBody = self.get("/collections/server", &[]).await?;
+        for c in shared.libraries.into_iter().flat_map(|l| l.collections).filter(|c| c.item_count > 0) {
+            // One that spans several libraries is in each of them.
+            if !all.iter().any(|(_, id, _)| *id == c.id) {
+                let shelf = if c.creator_profile_id.is_some() { Shelf::Personal } else { Shelf::Library };
+                all.push((shelf, c.id, c.title));
+            }
+        }
+        Ok(all)
+    }
+
+    /// The titles of a collection, in its order.
+    pub async fn collection(&self, shelf: Shelf, id: &str) -> Result<Vec<CatalogItem>> {
+        let source = match shelf {
+            Shelf::Personal => "user_collection",
+            Shelf::Library => "library_collection",
+        };
+        let mut found = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut query = vec![("source", source), ("collection_id", id), ("limit", PAGE)];
+            query.extend(SIZES);
+            query.extend(cursor.as_deref().map(|c| ("cursor", c)));
+            let page: List<CatalogItem> = self.get("/catalog", &query).await?;
+            cursor = page.next().map(str::to_owned);
+            found.extend(page.items);
+            if cursor.is_none() {
+                return Ok(found);
+            }
+        }
     }
 
     /// The images for seeking in a film or an episode. None when the server has not made any. It keeps them by file

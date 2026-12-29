@@ -2,6 +2,16 @@
 
 use crate::hdr::HdrKind;
 
+/// An output of the sound.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct AudioDevice {
+    /// As mpv names it: `pipewire/alsa_output.pci-0000_00_1f.3.analog-stereo`.
+    pub name: String,
+    /// As the user knows it.
+    #[serde(default)]
+    pub description: String,
+}
+
 /// Kind of a media track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -138,7 +148,7 @@ pub struct LoadRequest {
     pub paused: bool,
     /// Audio track to start with, counted from 1. mpv chooses when there is none.
     pub audio: Option<i64>,
-    /// Without sound: the sound card is not even opened.
+    /// Without sound: the sound card is not even opened. Little is read ahead: it may be left at any time.
     pub silent: bool,
     /// No subtitles until some are selected, whatever the file says.
     pub without_subtitles: bool,

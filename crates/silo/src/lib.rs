@@ -9,9 +9,11 @@ mod events;
 mod marks;
 pub mod playback;
 mod requests;
+pub mod settings;
 pub mod types;
 
 pub use auth::{Poll, Waiting};
+pub use catalog::Shelf;
 pub use client::{Client, Proof, Tokens, origin};
 pub use error::{Error, Result};
 pub use events::{Change, Mark, listen};

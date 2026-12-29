@@ -101,6 +101,13 @@ pub mod over {
     pub fn muted() -> Rgba {
         rgb(0x9b9b9b)
     }
+    pub fn subtitle_yellow() -> Rgba {
+        rgb(0xffe25a)
+    }
+    /// Around the letters of a subtitle.
+    pub fn outline() -> Rgba {
+        rgba(0x000000b0)
+    }
     /// Progress bars on artwork.
     pub fn track() -> Rgba {
         rgba(0xffffff55)

@@ -15,7 +15,7 @@ use crate::i18n::tr;
 use crate::layout::{LEFT, RIGHT};
 use crate::state::{Page, View};
 
-const RAIL: [(&str, &str, &str); 8] = [
+pub(super) const RAIL: [(&str, &str, &str); 8] = [
     ("search", "Rechercher", "Search"),
     ("home", "Accueil", "Home"),
     ("film", "Films", "Movies"),
@@ -49,7 +49,7 @@ impl Screen {
         let at_home = !matches!(self.state.view, View::Title | View::Play | View::End);
         let meta = if at_home && film.progress > 0. { data::left(film) } else { data::facts(film) };
         let play = match film.progress {
-            p if p <= 0. => tr("Regarder", "Watch").to_owned(),
+            p if p <= 0. || !self.settings.resume => tr("Regarder", "Watch").to_owned(),
             _ if film.is_series() => match &film.next {
                 Some(next) => format!("{} {}", tr("Reprendre l’épisode", "Resume episode"), next.number),
                 None => tr("Reprendre", "Resume").to_owned(),
@@ -138,6 +138,9 @@ impl Screen {
         let page = m.page.alpha();
         let content = match self.shown {
             Page::Home if page > 0.02 => Some(self.home_page(page, window, cx).into_any_element()),
+            Page::Settings if page > 0.02 => Some(self.settings(page, window, cx)),
+            Page::Collections if page > 0.02 => Some(self.collections_page(page, window, cx)),
+            Page::Requests if page > 0.02 => Some(self.requests_page(page, window, cx)),
             Page::Person if page > 0.02 => Some(self.person_page(page, window, cx)),
             _ => None,
         };
@@ -289,6 +292,7 @@ impl Screen {
                 let color = if i == here { t.fg } else { t.muted };
                 div()
                     .id(("rail", i))
+                    .debug_selector(|| format!("rail-{i}"))
                     .role(gpui::accesskit::Role::Button)
                     .aria_label(tr(fr, en).to_owned())
                     .group("rail")
@@ -316,8 +320,15 @@ impl Screen {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if i > 0 {
-                            this.go(Page::from_tab(i), window, cx);
+                        if this.state.view == View::Find {
+                            this.close_find(window, cx);
+                            if i == 0 {
+                                return;
+                            }
+                        }
+                        match i {
+                            0 => this.open_find("", window, cx),
+                            _ => this.go(Page::from_tab(i), window, cx),
                         }
                     }))
             }))

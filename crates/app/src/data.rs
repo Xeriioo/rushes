@@ -1,7 +1,7 @@
 //! What the home page shows, computed from the library.
 
 use library::sheet::Facts;
-use library::{Art, Library, Remote, Title};
+use library::{Art, Library, Remote, Title, sync};
 use silo::types::{CalendarEvent, MediaRequest};
 
 use crate::i18n::{length, tr};
@@ -19,6 +19,8 @@ pub struct Home {
 }
 
 pub struct Collection {
+    /// Stable when the library is read again.
+    pub key: String,
     pub name: String,
     pub titles: Vec<usize>,
 }
@@ -46,7 +48,12 @@ pub struct Soon {
 const SHORT: f32 = 105.;
 
 impl Home {
-    pub fn new(library: &Library, requests: &[MediaRequest], calendar: &[CalendarEvent]) -> Self {
+    pub fn new(
+        library: &Library,
+        shelves: &[sync::Collection],
+        requests: &[MediaRequest],
+        calendar: &[CalendarEvent],
+    ) -> Self {
         let all = || library.titles.iter().enumerate();
         let started = |t: &Title| t.progress > 0. && t.progress < 0.95;
         let pick = |test: &dyn Fn(&Title) -> bool, n: usize| {
@@ -56,7 +63,7 @@ impl Home {
             resume: library.resume.iter().copied().take(12).collect(),
             recent: pick(&|t| t.progress == 0., 24),
             short: pick(&|t| !t.is_series() && !started(t) && t.minutes > 40. && t.minutes <= SHORT, 12),
-            collections: directors(library),
+            collections: collections(library, shelves),
             requests: requests.iter().filter_map(|r| request(library, r)).collect(),
             soon: soon(library, calendar),
         }
@@ -68,13 +75,36 @@ impl Home {
     }
 }
 
-/// The directors with the most films, until the collections of the server are there.
+/// Those of the server, then what can be told from the library: directors, short films, what the user wants to see.
+fn collections(library: &Library, shelves: &[sync::Collection]) -> Vec<Collection> {
+    let mut all: Vec<Collection> = shelves
+        .iter()
+        .map(|c| Collection {
+            key: format!("{:?}:{}", c.shelf, c.id),
+            name: c.name.clone(),
+            titles: c.titles.iter().filter_map(|id| library.on_silo(id)).collect(),
+        })
+        .collect();
+    all.extend(directors(library));
+    let pick = |key: &str, name: &str, test: &dyn Fn(&Title) -> bool| Collection {
+        key: key.to_owned(),
+        name: name.to_owned(),
+        titles: library.titles.iter().enumerate().filter(|(_, t)| test(t)).map(|(i, _)| i).collect(),
+    };
+    let short = |t: &Title| !t.is_series() && t.minutes > 40. && t.minutes <= SHORT;
+    all.push(pick("short", tr("Moins de 1 h 45", "Under 1h 45m"), &short));
+    all.push(pick("wanted", tr("À voir", "Watchlist"), &|t| t.wanted));
+    all.retain(|c| !c.titles.is_empty());
+    all
+}
+
+/// The directors with the most films.
 fn directors(library: &Library) -> Vec<Collection> {
     let mut found: Vec<Collection> = Vec::new();
     for (i, t) in library.titles.iter().enumerate().take(2000).filter(|(_, t)| !t.is_series() && !t.by.is_empty()) {
         match found.iter_mut().find(|c| c.name == t.by) {
             Some(c) => c.titles.push(i),
-            None => found.push(Collection { name: t.by.clone(), titles: vec![i] }),
+            None => found.push(Collection { key: format!("by:{}", t.by), name: t.by.clone(), titles: vec![i] }),
         }
     }
     found.retain(|c| c.titles.len() > 1);
@@ -250,7 +280,10 @@ fn languages(codes: &[String]) -> String {
             names.push(name);
         }
     }
-    let text = names.join(", ");
+    capital(&names.join(", "))
+}
+
+pub fn capital(text: &str) -> String {
     let mut letters = text.chars();
     letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
 }

@@ -161,7 +161,8 @@ pub fn audio_filter(normalize: bool, centre_boost_percent: u8) -> String {
         chain.push(format!("lavfi=[pan=stereo|FL=FL+{c:.3}*FC+0.5*BL+0.5*SL|FR=FR+{c:.3}*FC+0.5*BR+0.5*SR]"));
     }
     if normalize {
-        chain.push("lavfi=[loudnorm=I=-16:TP=-1.5:LRA=11]".to_owned());
+        // It works at 192 kHz, which many outputs refuse.
+        chain.push("lavfi=[loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000]".to_owned());
     }
     chain.join(",")
 }
@@ -230,6 +231,6 @@ mod tests {
         assert!(audio_filter(true, 0).contains("loudnorm"));
         let both = audio_filter(true, 50);
         assert!(both.starts_with("lavfi=[pan=stereo|FL=FL+0.957*FC"));
-        assert!(both.ends_with("loudnorm=I=-16:TP=-1.5:LRA=11]"));
+        assert!(both.ends_with("loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000]"));
     }
 }
