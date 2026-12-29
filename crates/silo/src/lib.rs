@@ -7,6 +7,7 @@ mod client;
 mod error;
 mod events;
 mod marks;
+pub mod playback;
 mod requests;
 pub mod types;
 

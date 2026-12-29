@@ -7,6 +7,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 mod config;
+mod decoders;
 pub mod dmabuf;
 mod engine;
 mod error;
@@ -18,6 +19,7 @@ mod player;
 mod types;
 
 pub use config::{Backend, Hwdec, PlayerConfig};
+pub use decoders::{Decoder, Decoders, decoders};
 pub use error::{PlayerError, Result};
 pub use hdr::HdrKind;
 pub use header::encode_header_fields;

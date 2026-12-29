@@ -4221,6 +4221,7 @@ version = "0.1.0"
 dependencies = [
  "flume",
  "glow",
+ "libloading",
  "libmpv2",
  "libmpv2-sys",
  "serde",
@@ -5294,7 +5295,9 @@ name = "silo"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "getrandom 0.4.4",
  "log",
+ "mock-silo",
  "reqwest",
  "serde",
  "serde_json",

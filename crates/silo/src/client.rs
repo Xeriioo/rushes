@@ -228,6 +228,22 @@ impl Client {
         self.send(As::Profile, false, || self.http.request(method.clone(), self.url(path))).await.map(drop)
     }
 
+    /// Same, with a body.
+    pub(crate) async fn tell_with(&self, method: Method, path: &str, body: &impl Serialize) -> Result<()> {
+        let build = || self.http.request(method.clone(), self.url(path)).json(body);
+        self.send(As::Profile, false, build).await.map(drop)
+    }
+
+    /// Bytes that belong to a film being played, at an address the server gave. The session only goes to its own server.
+    pub(crate) async fn media(&self, address: &str) -> Result<Vec<u8>> {
+        let url = self.absolute(address)?;
+        let answer = match url.origin() == self.base.origin() {
+            true => self.send(As::Profile, true, || self.http.get(url.clone())).await?,
+            false => checked(self.http.get(url).send().await?).await?,
+        };
+        Ok(answer.bytes().await?.to_vec())
+    }
+
     /// Without a session: signing in.
     pub(crate) async fn post_open<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
         let answer = self.http.post(self.url(path)).json(body).send().await?;
