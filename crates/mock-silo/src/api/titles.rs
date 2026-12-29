@@ -9,7 +9,7 @@ use super::browse::visible;
 use super::{Routes, Shared, requests};
 use crate::auth::Viewer;
 use crate::card::{self, Sizes};
-use crate::data::{Kind, Node};
+use crate::data::{Kind, Node, Title};
 use crate::page::Params;
 use crate::problem::Problem;
 use crate::state::App;
@@ -22,6 +22,32 @@ pub(super) fn routes() -> Routes {
         .route("/catalog/items/{id}/request-state", get(request_state))
         .route("/catalog/series/{id}/seasons", get(seasons))
         .route("/catalog/people/{id}", get(person))
+        .route("/recommendations/similar/{id}", get(similar))
+}
+
+/// The titles of the same kind that share the most genres.
+async fn similar(
+    State(app): Shared,
+    viewer: Viewer,
+    params: Params,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Problem> {
+    let sizes = Sizes::from_params(&params)?;
+    let title = find(&app, &viewer, &id)?.title();
+    let shared = |other: &Title| other.genres.iter().filter(|g| title.genres.contains(g)).count();
+    let mut found: Vec<(usize, &Title)> = app
+        .catalog
+        .titles
+        .iter()
+        .filter(|t| t.id != title.id && t.kind == title.kind && visible(t, viewer.child))
+        .map(|t| (shared(t), t))
+        .filter(|(count, _)| *count > 0)
+        .collect();
+    found.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
+    let data = app.store().profile(&viewer.profile).clone();
+    let items: Vec<Value> =
+        found.into_iter().take(20).map(|(_, t)| card::item(&app, &data, Node::Title(t), sizes)).collect();
+    Ok(Json(json!({ "items": items })))
 }
 
 pub(super) fn find<'a>(app: &'a App, viewer: &Viewer, id: &str) -> Result<Node<'a>, Problem> {

@@ -10,7 +10,7 @@ use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::types::{DownloadCapability, DownloadCreated, DownloadEntry, DownloadManifest, List};
 
-const DEVICE: &str = "X-Silo-Device-Id";
+pub(crate) const DEVICE: &str = "X-Silo-Device-Id";
 
 /// This installation, as the registry knows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,7 +86,7 @@ impl Client {
         // Its path only: the session must not follow an address to another server.
         let url = self.absolute(address)?;
         let path = url.path().split_once("/api/v2").map(|(_, path)| path.to_owned());
-        let path = path.filter(|p| p.starts_with("/downloads/"));
+        let path = path.filter(|p| p.strip_prefix("/downloads").is_some_and(|p| p.starts_with('/')));
         let path = path.ok_or_else(|| Error::Unexpected("an asset that is not one of a download".into()))?;
         Ok(self.device_get(&path, &[], device).await?.bytes().await?.to_vec())
     }
@@ -141,7 +141,7 @@ impl Client {
         }
     }
 
-    async fn device_get(&self, path: &str, query: &[(&str, &str)], device: &Device) -> Result<Response> {
+    pub(crate) async fn device_get(&self, path: &str, query: &[(&str, &str)], device: &Device) -> Result<Response> {
         self.with_headers(Method::GET, path, query, &[(DEVICE, &device.id)], None).await
     }
 

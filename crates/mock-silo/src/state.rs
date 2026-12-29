@@ -96,6 +96,8 @@ pub(crate) struct ProfileData {
     pub progress: BTreeMap<String, Progress>,
     pub watchlist: BTreeMap<String, Timestamp>,
     pub favorites: BTreeMap<String, Timestamp>,
+    /// From 1 to 10.
+    pub ratings: BTreeMap<String, (u8, Timestamp)>,
     pub settings: BTreeMap<String, Value>,
 }
 

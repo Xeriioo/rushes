@@ -9,7 +9,7 @@ use silo::types::{
 
 use crate::db::{self, Db, Mark};
 use crate::model::Kind;
-use crate::sheet::{SeasonState, seasons_note, tiles_note};
+use crate::sheet::{SeasonState, seasons_note, similar_note, tiles_note};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -112,7 +112,18 @@ pub async fn lists(client: &Client, db: &Db) -> Result<()> {
 
 /// The requests of the profile.
 pub async fn requests(client: &Client, db: &Db) -> Result<()> {
-    let requests: Vec<MediaRequest> = client.my_requests().await?;
+    let mut requests: Vec<MediaRequest> = client.my_requests().await?;
+    let known: Vec<MediaRequest> = db.note(REQUESTS)?.unwrap_or_default();
+    // A request made from another app may have come without its poster.
+    for request in requests.iter_mut().filter(|r| r.poster_url.is_none()) {
+        request.poster_url = match known.iter().find(|k| k.id == request.id && k.poster_url.is_some()) {
+            Some(known) => known.poster_url.clone(),
+            None => {
+                let detail = client.request_detail(&request.media_type, &request.tmdb_id.to_string()).await;
+                detail.ok().and_then(|detail| silo::requests::poster(&detail.poster_path?))
+            }
+        };
+    }
     db.set_note(REQUESTS, &requests)?;
     Ok(())
 }
@@ -171,6 +182,16 @@ pub async fn detail(client: &Client, db: &Db, id: &str) -> Result<()> {
 /// Everything the page of a title shows. `kind` is known from the card.
 pub async fn sheet(client: &Client, db: &Db, id: &str, kind: Kind) -> Result<()> {
     detail(client, db, id).await?;
+    // Only an extra: some servers do not compute it, and the rest of the page does not wait on it.
+    match client.similar(id).await {
+        Ok(cards) => {
+            db.put_cards(&cards, 0)?;
+            let ids: Vec<&str> = cards.iter().map(|c| c.content_id.as_str()).collect();
+            db.set_note(&similar_note(id), &ids)?;
+        }
+        Err(silo::Error::Refused { .. } | silo::Error::Unexpected(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
     if kind == Kind::Film {
         // Most servers have no such images: the page then has no scenes.
         if let Some(tiles) = client.trickplay(id).await? {

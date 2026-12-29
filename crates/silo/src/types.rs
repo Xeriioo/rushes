@@ -111,6 +111,11 @@ pub struct CatalogItem {
     pub duration_seconds: Option<f64>,
     pub progress_updated_at: Option<String>,
     pub user_state: Option<UserState>,
+    pub genres: Vec<String>,
+    /// Out of 10.
+    pub rating_imdb: Option<f32>,
+    pub rating_tmdb: Option<f32>,
+    pub content_rating: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,12 +209,48 @@ pub struct SubtitleTrack {
     pub hearing_impaired: bool,
 }
 
+/// What a site says of a title.
+#[derive(Clone, Debug, Deserialize)]
+pub struct CatalogRating {
+    /// `imdb`, `tmdb`, `rt_critic`.
+    pub source: String,
+    pub name: String,
+    /// On the scale of the site.
+    pub display: String,
+}
+
+/// A trailer, on another site.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ItemVideoInfo {
+    pub kind: String,
+    pub site: String,
+    pub site_key: String,
+    pub language: Option<String>,
+    pub is_official: bool,
+}
+
+/// What the profile thinks of a title, from 1 to 10.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct RatingSet {
+    pub rating: u8,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ItemDetail {
     #[serde(flatten)]
     pub card: CatalogItem,
+    /// Those the administrator shows, in their order.
     #[serde(default)]
-    pub genres: Vec<String>,
+    pub ratings: Vec<CatalogRating>,
+    /// Of the profile, from 1 to 10.
+    pub user_rating: Option<u8>,
+    pub tagline: Option<String>,
+    #[serde(default)]
+    pub studios: Vec<String>,
+    #[serde(default)]
+    pub networks: Vec<String>,
+    #[serde(default)]
+    pub videos: Vec<ItemVideoInfo>,
     #[serde(default)]
     pub cast: Vec<CastCredit>,
     #[serde(default)]
@@ -220,7 +261,6 @@ pub struct ItemDetail {
     pub countries: Vec<String>,
     pub original_language: Option<String>,
     pub original_title: Option<String>,
-    pub content_rating: Option<String>,
     pub release_date: Option<String>,
     pub first_air_date: Option<String>,
     #[serde(default)]

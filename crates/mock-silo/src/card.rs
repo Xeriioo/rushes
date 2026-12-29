@@ -325,6 +325,21 @@ fn cast(app: &App, title: &Title, sizes: Sizes) -> Vec<Value> {
         .collect()
 }
 
+const STUDIOS: [&str; 5] =
+    ["Atelier du Môle", "Films de la Digue", "Trois Lampions", "Studio Boréal", "Canal des Dames"];
+
+/// `CatalogRating`: what each site says, around the one of the fixtures.
+fn ratings(title: &Title, score: f64) -> Vec<Value> {
+    let seed = art::hash(&title.id);
+    let near = |shift: u32| (score * 10.0 + ((seed >> shift) % 17) as f64 - 8.0).clamp(5.0, 99.0).round();
+    let share = |source: &str, name: &str, score: f64| json!({ "source": source, "name": name, "score": score, "display": format!("{score}%") });
+    vec![
+        json!({ "source": "imdb", "name": "IMDb", "score": score * 10.0, "display": format!("{score:.1}") }),
+        share("tmdb", "TMDB", near(8)),
+        share("rt_critic", "Rotten Tomatoes", near(16)),
+    ]
+}
+
 /// `CatalogItemDetail`, the title page.
 pub(crate) fn detail(app: &App, data: &ProfileData, node: Node<'_>, sizes: Sizes) -> Value {
     let title = node.title();
@@ -355,15 +370,23 @@ pub(crate) fn detail(app: &App, data: &ProfileData, node: Node<'_>, sizes: Sizes
             })
         })
         .collect();
-    let ratings: Vec<Value> = title
-        .rating
-        .map(|score| json!({ "name": "imdb", "source": "imdb", "score": score, "display": format!("{score:.1}") }))
-        .into_iter()
-        .collect();
+    let ratings: Vec<Value> = title.rating.map(|score| ratings(title, score)).unwrap_or_default();
     out["cast"] = Value::Array(cast(app, title, sizes));
     out["crew"] = Value::Array(crew);
     out["ratings"] = Value::Array(ratings);
     out["subtitles"] = Value::Array(subtitles);
+    out["user_rating"] = json!(data.ratings.get(&title.id).map(|r| r.0));
+    let seed = art::hash(&title.id);
+    if title.kind == Kind::Series {
+        out["networks"] = json!([STUDIOS[seed as usize % STUDIOS.len()]]);
+    } else {
+        out["studios"] = json!([STUDIOS[seed as usize % STUDIOS.len()]]);
+    }
+    out["countries"] = json!(["FR"]);
+    if !seed.is_multiple_of(3) {
+        out["videos"] =
+            json!([{ "kind": "Trailer", "site": "YouTube", "site_key": "R6MlUcmOul8", "is_official": true }]);
+    }
     if let Some(version) = &version {
         out["intro"] = version["intro"].clone();
         out["credits"] = version["credits"].clone();

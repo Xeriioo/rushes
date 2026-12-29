@@ -5,6 +5,12 @@ use crate::types::{
     RequestMediaResult,
 };
 
+/// Where the posters of titles that the library does not have come from. The server only gives their names.
+pub fn poster(path: &str) -> Option<String> {
+    let host = std::env::var("RUSHES_TMDB").unwrap_or_else(|_| "https://image.tmdb.org".into());
+    (!path.is_empty()).then(|| format!("{host}/t/p/w342{path}"))
+}
+
 impl Client {
     /// `kind` is `movie` or `series`.
     pub async fn request_detail(&self, kind: &str, tmdb: &str) -> Result<RequestMediaDetail> {

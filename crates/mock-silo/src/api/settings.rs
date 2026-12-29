@@ -7,6 +7,7 @@ use axum::routing::{get, put};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::downloads::Owner;
 use super::{NO_CONTENT, Routes, Shared};
 use crate::auth::Viewer;
 use crate::page::{Params, Payload};
@@ -33,11 +34,12 @@ pub(super) fn routes() -> Routes {
     Routes::new().route("/settings/values/effective", get(effective)).route("/settings/values/{key}", put(set))
 }
 
-async fn effective(State(app): Shared, viewer: Viewer, RawQuery(query): RawQuery) -> Json<Value> {
+async fn effective(State(app): Shared, owner: Owner, RawQuery(query): RawQuery) -> Result<Json<Value>, Problem> {
+    owner.require_device()?;
     // One `keys` per key: a map would keep the last one only.
     let query = query.unwrap_or_default();
     let asked: Vec<&str> = query.split('&').filter_map(|pair| pair.strip_prefix("keys=")).collect();
-    let kept = app.store().profile(&viewer.profile).settings.clone();
+    let kept = app.store().profile(&owner.viewer.profile).settings.clone();
     let items: Vec<Value> = defaults()
         .into_iter()
         .filter(|(key, _)| asked.is_empty() || asked.contains(key))
@@ -48,7 +50,7 @@ async fn effective(State(app): Shared, viewer: Viewer, RawQuery(query): RawQuery
             None => json!({ "key": key, "value": default, "source": "default", "definition_revision": 1 }),
         })
         .collect();
-    Json(json!({ "items": items, "revision": "1" }))
+    Ok(Json(json!({ "items": items, "revision": "1" })))
 }
 
 #[derive(Deserialize)]

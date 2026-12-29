@@ -13,7 +13,7 @@ use crate::model::{Art, Kind, Library, Next, Remote, Title};
 use crate::text::fold;
 
 /// Each step brings the schema from its index to the next version. Never edit one that was released.
-const STEPS: [&str; 2] = [include_str!("schema.sql"), include_str!("kept.sql")];
+const STEPS: [&str; 3] = [include_str!("schema.sql"), include_str!("kept.sql"), include_str!("facts.sql")];
 pub(crate) const SILO: &str = "silo";
 /// Past this share a title is finished: only the credits are left.
 const FINISHED: f64 = 0.95;
@@ -108,12 +108,13 @@ impl Db {
         self.write(|tx| {
             let mut put = tx.prepare_cached(
                 "INSERT INTO copy (source, id, key, kind, title, year, minutes, overview, added, poster, backdrop, logo,
-                                   wanted, liked, seen, round)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                                   wanted, liked, seen, round, genres, rating, age)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT DO UPDATE SET key = excluded.key, title = excluded.title, year = excluded.year,
                    minutes = excluded.minutes, added = excluded.added, poster = excluded.poster,
                    backdrop = excluded.backdrop, logo = excluded.logo, seen = excluded.seen,
                    wanted = excluded.wanted, liked = excluded.liked, round = max(round, excluded.round),
+                   genres = excluded.genres, rating = excluded.rating, age = excluded.age,
                    overview = CASE excluded.overview WHEN '' THEN overview ELSE excluded.overview END",
             )?;
             for card in cards {
@@ -136,6 +137,9 @@ impl Db {
                     marks.is_favorite,
                     marks.played,
                     round,
+                    card.genres.join("\n"),
+                    card.rating_imdb.or(card.rating_tmdb).unwrap_or(0.),
+                    card.content_rating.as_deref().unwrap_or(""),
                 ])?;
             }
             Ok(())
@@ -181,8 +185,8 @@ impl Db {
         };
         self.write(|tx| {
             tx.execute(
-                "UPDATE copy SET made_by = ?3, detail = ?4 WHERE source = ?1 AND id = ?2",
-                params![SILO, id, made_by, body.to_string()],
+                "UPDATE copy SET made_by = ?3, detail = ?4, rated = ?5 WHERE source = ?1 AND id = ?2",
+                params![SILO, id, made_by, body.to_string(), detail.user_rating.unwrap_or(0)],
             )?;
             tx.execute("DELETE FROM credit WHERE source = ?1 AND title = ?2", [SILO, id])?;
             let mut person = tx.prepare_cached("INSERT OR REPLACE INTO person VALUES (?1, ?2, ?3)")?;
@@ -303,6 +307,12 @@ impl Db {
             }
             Ok(())
         })
+    }
+
+    /// What the user thinks of a title, from 1 to 10. 0 takes it back.
+    pub fn rate(&self, id: &str, rated: u8) -> Result<()> {
+        self.sql().execute("UPDATE copy SET rated = ?3 WHERE source = ?1 AND id = ?2", params![SILO, id, rated])?;
+        Ok(())
     }
 
     /// Replaces the whole list of a mark. For `Wanted` and `Liked`, which the server can list.
@@ -482,7 +492,7 @@ impl Db {
         // The copy of the server first: it is the one with artwork.
         let mut all = sql.prepare(
             "SELECT key, source, id, kind, title, made_by, year, minutes, overview, poster, backdrop, logo, path, wanted,
-                    liked, seen
+                    liked, seen, genres, rating, age, rated, added
              FROM copy ORDER BY added DESC, source DESC, id",
         )?;
         let mut rows = all.query([])?;
@@ -575,6 +585,11 @@ fn title(key: String, row: &Row) -> rusqlite::Result<Title> {
         wanted: row.get(13)?,
         liked: row.get(14)?,
         seen: row.get(15)?,
+        genres: crate::text::genres(row.get::<_, String>(16)?.lines()),
+        rating: row.get(17)?,
+        age: row.get(18)?,
+        rated: row.get(19)?,
+        added: row.get(20)?,
     })
 }
 
@@ -589,6 +604,13 @@ fn merge(title: &mut Title, row: &Row) -> rusqlite::Result<()> {
     title.wanted |= other.wanted;
     title.liked |= other.liked;
     title.seen |= other.seen;
+    title.rated = title.rated.max(other.rated);
+    if title.genres.is_empty() {
+        title.genres = other.genres;
+    }
+    if title.rating == 0. {
+        title.rating = other.rating;
+    }
     if title.overview.is_empty() {
         title.overview = other.overview;
     }
