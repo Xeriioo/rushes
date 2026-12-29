@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use reqwest::Method;
 use reqwest::header::RANGE;
 use serde_json::{Value, json};
-use silo::playback::{Again, Attempt, Decoder, Machine, Opened, PROGRESSIVE, Wanted};
+use silo::playback::{Again, Attempt, Decoder, Machine, Opened, PROGRESSIVE, Wanted, uuid};
 use silo::types::{ItemDetail, ProgressSyncItem};
 use silo::{Change, Client, Poll, Proof, Tokens, Url};
 use tokio::sync::OnceCell;
@@ -30,7 +30,7 @@ enum Video {
 }
 
 /// One film per test that writes, so that no test sees what another left.
-const FILMS: [(&str, u32, Video, &str, &str); 9] = [
+const FILMS: [(&str, u32, Video, &str, &str); 10] = [
     ("Paper Lantern", 2021, Video::H264, "aac", "mp4"),
     ("Glass Harbour", 2022, Video::H264, "aac", "mp4"),
     ("Quiet Orchard", 2019, Video::H264, "aac", "mp4"),
@@ -40,6 +40,7 @@ const FILMS: [(&str, u32, Video, &str, &str); 9] = [
     ("Cobalt Ferry", 2017, Video::H264, "ac3", "mkv"),
     ("Winter Signal", 2016, Video::H264, "aac", "mp4"),
     ("Copper Vane", 2015, Video::H264, "aac", "mp4"),
+    ("Marble Tide", 2014, Video::H264, "aac", "mp4"),
 ];
 
 struct Film {
@@ -198,8 +199,12 @@ async fn scanned(client: &Client, paths: HashMap<&'static str, PathBuf>) -> Hash
             films.insert(*title, film);
         }
         let series = client.catalog("series", None).await.unwrap().items;
-        let episodes = match series.first() {
-            Some(series) => client.episodes(&series.content_id).await.unwrap().len(),
+        let seasons = match series.first() {
+            Some(series) => client.seasons(&series.content_id).await.unwrap(),
+            None => Vec::new(),
+        };
+        let episodes = match seasons.first() {
+            Some(season) => client.episodes(&season.content_id).await.unwrap().len(),
             None => 0,
         };
         if films.len() == paths.len() && episodes == 2 {
@@ -337,7 +342,7 @@ fn machine() -> Arc<Machine> {
 }
 
 fn wanted(film: &Film, position: f64) -> Wanted {
-    Wanted { file: film.file.clone(), position, audio: None, subtitle: None }
+    Wanted { id: uuid().unwrap(), file: film.file.clone(), position, audio: None, subtitle: None }
 }
 
 fn ready(opened: Opened) -> Attempt {
@@ -499,10 +504,10 @@ async fn progress_is_kept_by_report_stop_and_catch_up() {
     let client = server.client(&server.owner);
     let film = &server.films["Glass Harbour"];
     let mut attempt = start(&client, film, 0.).await;
-    attempt.report(30., false).await.unwrap();
-    attempt.report(45., false).await.unwrap();
+    assert!(attempt.report(30., false).await.unwrap());
+    assert!(attempt.report(45., false).await.unwrap());
     assert_eq!(left_at(&client, film).await, Some(45.));
-    attempt.stop(60.).await.unwrap();
+    assert!(attempt.stop(60.).await.unwrap());
     let all = client.progress().await.unwrap();
     let kept = all.iter().find(|p| p.media_item_id == film.id).unwrap();
     assert_eq!((kept.position_seconds, kept.completed), (60., false));
@@ -515,11 +520,54 @@ async fn progress_is_kept_by_report_stop_and_catch_up() {
         let duration_ms = i64::from(LENGTH) * 1000;
         ProgressSyncItem { media_item_id: film.id.clone(), position_ms, duration_ms, updated_at }
     };
-    client.catch_up(&[item(72_000, "now")]).await.unwrap();
+    assert_eq!(client.catch_up(&[item(72_000, "now")]).await.unwrap(), [true]);
     assert_eq!(left_at(&client, film).await, Some(72.));
-    // What is older than what the server knows changes nothing.
-    client.catch_up(&[item(20_000, "1 hour ago")]).await.unwrap();
+    // What is older than what the server knows changes nothing, and is not to be sent again.
+    assert_eq!(client.catch_up(&[item(20_000, "1 hour ago")]).await.unwrap(), [true]);
     assert_eq!(left_at(&client, film).await, Some(72.));
+    // Neither is a title the server does not have.
+    let gone = ProgressSyncItem { media_item_id: "no-such-title".into(), ..item(30_000, "now") };
+    assert_eq!(client.catch_up(&[gone, item(80_000, "now")]).await.unwrap(), [true, true]);
+    assert_eq!(left_at(&client, film).await, Some(80.));
+}
+
+#[tokio::test]
+#[ignore = "needs a real Silo server"]
+async fn a_rewatch_comes_back_completed_with_its_position() {
+    let server = server().await;
+    let client = server.client(&server.owner);
+    let film = &server.films["Marble Tide"];
+    let entry = async || {
+        let all = client.progress().await.unwrap();
+        all.into_iter().find(|p| p.media_item_id == film.id).map(|p| (p.completed, p.position_seconds))
+    };
+    let mut first = start(&client, film, 0.).await;
+    first.report(60., false).await.unwrap();
+    assert!(first.stop(118.).await.unwrap());
+    let watched = entry().await;
+    println!("after watching to the end: {watched:?}");
+    assert!(watched.is_some_and(|(completed, _)| completed), "{watched:?}");
+
+    let mut again = start(&client, film, 0.).await;
+    again.report(40., false).await.unwrap();
+    assert!(again.stop(50.).await.unwrap());
+    assert_eq!(entry().await, Some((true, 50.)));
+}
+
+#[tokio::test]
+#[ignore = "needs a real Silo server"]
+async fn the_same_start_asked_twice_is_one_session() {
+    let server = server().await;
+    let client = server.client(&server.owner);
+    let asked = wanted(&server.films["Paper Lantern"], 0.);
+    let first = ready(Attempt::start(&client, machine(), &asked).await.unwrap());
+    let second = ready(Attempt::start(&client, machine(), &asked).await.unwrap());
+    let session = first.plan.session_id.clone().unwrap();
+    assert_eq!(second.plan.session_id.as_deref(), Some(session.as_str()));
+    assert_eq!(second.plan.plan_id, first.plan.plan_id);
+    assert!(server.listed(&session).await);
+    assert_eq!(server.open_sessions().await.iter().filter(|s| **s == session).count(), 1);
+    first.stop(0.).await.unwrap();
 }
 
 #[tokio::test]
@@ -533,7 +581,7 @@ async fn a_stopped_session_no_longer_exists() {
     let session = attempt.plan.session_id.clone().unwrap();
     let url = attempt.stream().unwrap();
     assert!(server.listed(&session).await, "a running session is not listed, so its absence would prove nothing");
-    attempt.stop(25.).await.unwrap();
+    assert!(attempt.stop(25.).await.unwrap());
 
     assert!(!server.open_sessions().await.contains(&session));
     let installation = client.playback_capabilities().await.unwrap().installation_id.unwrap();
@@ -546,6 +594,18 @@ async fn a_stopped_session_no_longer_exists() {
     let status = reqwest::Client::new().get(&url).header(RANGE, "bytes=0-99").send().await.unwrap().status();
     println!("the stream after the stop: {status}");
     assert!(status.is_client_error(), "{status}");
+
+    // Ended by the server, not by us: what is sent afterwards is dropped, and the client says so.
+    let mut ended = start(&client, film, 25.).await;
+    let session = ended.plan.session_id.clone().unwrap();
+    let path = format!("/api/v2/admin/sessions/{session}/terminate");
+    let (status, answer) = server.admin(Method::POST, &path, Some(json!({}))).await;
+    assert_eq!(status, 200, "terminate: {answer}");
+    let report = ended.report(90., false).await;
+    println!("a report after the server ended it: {report:?}");
+    assert!(matches!(report, Ok(false) | Err(silo::Error::Refused { status: 404 | 410, .. })), "{report:?}");
+    assert!(!ended.stop(90.).await.unwrap(), "the client believes the server took a position it dropped");
+    assert_eq!(left_at(&client, film).await, Some(25.));
 }
 
 /// What a profile could see of having watched something.
@@ -715,6 +775,8 @@ async fn everything_else_the_app_reads_is_readable() {
     assert_eq!((seasons[0].season_number, seasons[0].episode_count), (1, 2));
     let episodes = client.episodes(&seasons[0].content_id).await.unwrap();
     assert_eq!(episodes.iter().map(|e| e.episode_number).collect::<Vec<_>>(), [1, 2]);
+    let whole = client.episodes(&series.content_id).await.unwrap_err();
+    assert!(matches!(whole, silo::Error::Refused { status: 404, .. }), "{whole}");
     serde_json::from_value::<ItemDetail>(client.item(&series.content_id).await.unwrap()).unwrap();
     client.watch(&episodes[0].content_id).await.unwrap();
 
@@ -723,7 +785,14 @@ async fn everything_else_the_app_reads_is_readable() {
     let theirs = client.titles_of(actor.person_id.as_deref().unwrap()).await.unwrap();
     assert!(theirs.iter().any(|c| c.content_id == film.id));
 
+    // This server makes no previews: its storage cannot hold them. What it asks of the question still shows.
     assert!(client.trickplay(&film.id).await.unwrap().is_none());
+    let path = format!("/api/v2/watch/{}/trickplay", film.id);
+    let (without, _) = server.admin(Method::GET, &path, None).await;
+    let (with, answer) = server.admin(Method::GET, &format!("{path}?file_id={}", film.file), None).await;
+    println!("trickplay: {without} without a file, {with} with one {}", answer["type"]);
+    assert_eq!(without, 422);
+    assert_ne!(with, 422);
     client.my_requests().await.unwrap();
     client.calendar("2026-01-01", "2026-01-28").await.unwrap();
 }
