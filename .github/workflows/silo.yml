@@ -27,11 +27,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      # ffmpeg makes the clips and reads the streams, mold is the linker of .cargo/config.toml.
+      # ffmpeg makes the clips and reads the streams, mpv is the app's player, mold is the linker of .cargo/config.toml.
       - name: System packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ffmpeg mold
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg mpv mold
       - name: Toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

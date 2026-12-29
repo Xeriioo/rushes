@@ -307,12 +307,30 @@ fn second_shown(input: &str, at: f64) -> u32 {
     let mut command = Command::new("ffmpeg");
     command.args(["-v", "error", "-nostdin"]);
     input_options(&mut command, input);
-    command.args(["-ss", &at.to_string(), "-i", input, "-map", "0:v:0", "-frames:v", "1"]);
+    if at > 0. {
+        command.args(["-ss", &at.to_string()]);
+    }
+    command.args(["-i", input, "-map", "0:v:0", "-frames:v", "1"]);
     command.args(["-vf", "scale=8:1:flags=area,format=gray", "-f", "rawvideo", "-"]);
     let done = command.output().unwrap();
     let said = unsigned(&String::from_utf8_lossy(&done.stderr));
     assert!(done.status.success() && done.stdout.len() == 8, "no frame at {at} s: {said}");
     done.stdout.iter().enumerate().map(|(bit, level)| u32::from(*level > 128) << bit).sum()
+}
+
+/// The second written on the first frame mpv shows when it opens `url` at `at`, which is how the app opens a stream.
+fn second_played(url: &str, at: f64) -> u32 {
+    let out = std::env::temp_dir().join(format!("rushes-frame-{}", uuid().unwrap()));
+    let mut command = Command::new("mpv");
+    command.args(["--no-config", "--really-quiet", "--ao=null", "--hwdec=no", "--network-timeout=60"]);
+    command.args(["--vo=image", "--frames=1", &format!("--vo-image-outdir={}", text(&out))]);
+    let done = command.args([&format!("--start={at}"), url]).output().unwrap();
+    let said = unsigned(&String::from_utf8_lossy(&done.stdout));
+    let frame = out.join("00000001.jpg");
+    assert!(done.status.success() && frame.exists(), "mpv showed nothing at {at} s: {said}");
+    let shown = second_shown(text(&frame), 0.);
+    std::fs::remove_dir_all(out).unwrap();
+    shown
 }
 
 /// Codec of the video and of the audio.
@@ -387,9 +405,10 @@ async fn delivers(label: &str, attempt: &Attempt, position: f64) {
     assert_eq!(probe(&url), ("h264".into(), "aac".into()), "{label}");
     let film_time = line.player_start_seconds + line.timeline_offset_seconds;
     assert!(near(film_time, position), "{label}: the timeline says {film_time}, asked {position}");
-    let shown = second_shown(&url, line.player_start_seconds);
-    println!("{label}: asked {position}, the frame says {shown}");
-    assert!(near(f64::from(shown), position), "{label}: asked {position}, the frame says {shown}");
+    let shown = second_played(&url, line.player_start_seconds);
+    let jumped = second_shown(&url, line.player_start_seconds);
+    println!("{label}: asked {position}, mpv shows {shown}, ffmpeg jumping there shows {jumped}");
+    assert!(near(f64::from(shown), position), "{label}: asked {position}, mpv shows {shown}");
 }
 
 async fn converted(film: &str) {
@@ -450,7 +469,7 @@ async fn direct_play_is_the_file_itself_without_a_session_header() {
     let answer = reqwest::Client::new().get(&url).header(RANGE, "bytes=1000-4999").send().await.unwrap();
     assert_eq!(answer.status().as_u16(), 206);
     assert_eq!(answer.bytes().await.unwrap(), &std::fs::read(&film.path).unwrap()[1000..5000]);
-    assert_eq!(second_shown(&url, 42.5), 42);
+    assert_eq!(second_played(&url, 42.5), 42);
     attempt.stop(0.).await.unwrap();
 }
 
@@ -520,7 +539,8 @@ async fn progress_is_kept_by_report_stop_and_catch_up() {
         let duration_ms = i64::from(LENGTH) * 1000;
         ProgressSyncItem { media_item_id: film.id.clone(), position_ms, duration_ms, updated_at }
     };
-    assert_eq!(client.catch_up(&[item(72_000, "now")]).await.unwrap(), [true]);
+    // Times are told to the second: what has to win is made clearly the later one.
+    assert_eq!(client.catch_up(&[item(72_000, "10 minutes ago")]).await.unwrap(), [true]);
     assert_eq!(left_at(&client, film).await, Some(72.));
     // What is older than what the server knows changes nothing, and is not to be sent again.
     assert_eq!(client.catch_up(&[item(20_000, "1 hour ago")]).await.unwrap(), [true]);
@@ -793,6 +813,8 @@ async fn everything_else_the_app_reads_is_readable() {
     println!("trickplay: {without} without a file, {with} with one {}", answer["type"]);
     assert_eq!(without, 422);
     assert_ne!(with, 422);
-    client.my_requests().await.unwrap();
+    // Requests are off until an administrator sets them up: a refusal of its own, not an empty list.
+    let requests = client.my_requests().await.unwrap_err();
+    assert_eq!(requests.kind(), "capability_disabled", "{requests}");
     client.calendar("2026-01-01", "2026-01-28").await.unwrap();
 }
