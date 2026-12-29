@@ -7338,6 +7338,9 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "quote",
+ "serde_json",
+ "syn 2.0.119",
  "wayland-client",
  "wayland-protocols-wlr",
 ]
