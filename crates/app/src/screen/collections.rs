@@ -66,7 +66,7 @@ impl Screen {
     pub(super) fn collections_page(&self, opacity: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let reduced = cx.reduce_motion();
-        let top = NAMES_TOP - self.motion.aside.get();
+        let top = NAMES_TOP - self.motion.aside_scroll();
         let seen = -NAME_H..self.motion.frame.h;
         let names = self.home.collections.iter().enumerate().filter_map(|(k, c)| {
             let y = top + k as f32 * NAME_H;

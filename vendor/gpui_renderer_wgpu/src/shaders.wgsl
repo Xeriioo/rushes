@@ -1436,10 +1436,16 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let sprite = load_poly_sprite(instance_id);
 
     var out = PolySpriteVarying();
-    let clipped = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
     let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
+    // Between two pixels an edge covers a part of the next one.
+    let margin = select(1.0, 0.0, simple);
+    var around = sprite.bounds;
+    around.origin -= vec2<f32>(margin);
+    around.size += vec2<f32>(2.0 * margin);
+    let clipped = clip_to_mask(unit_vertex, around, sprite.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    let inside = (clipped.position - sprite.bounds.origin) / sprite.bounds.size;
+    out.tile_position = to_tile_position(inside, sprite.tile);
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
     return out;
@@ -1447,12 +1453,16 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    var color = textureSample(t_sprite, s_sprite, input.tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(color, input.opacity);
+        return blend_color(textureSampleLevel(t_sprite, s_sprite, input.tile_position, 0.0), input.opacity);
     }
 
     let sprite = load_poly_sprite(input.sprite_id);
+    // The edge drawn around the picture must not show its neighbours in the atlas.
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let first = (vec2<f32>(sprite.tile.bounds.origin) + vec2<f32>(0.5)) / atlas_size;
+    let last = (vec2<f32>(sprite.tile.bounds.origin + sprite.tile.bounds.size) - vec2<f32>(0.5)) / atlas_size;
+    var color = textureSampleLevel(t_sprite, s_sprite, clamp(input.tile_position, first, last), 0.0);
     if (sprite.grayscale != 0u) {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }

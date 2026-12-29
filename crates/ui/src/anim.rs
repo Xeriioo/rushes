@@ -3,9 +3,75 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{App, ElementId, Window};
+use gpui::{App, ElementId, Global, Window};
 
 use crate::spring::{Spring, Tune};
+
+/// The time of the frame being built. The clock says when the work on a frame starts, which varies by a few
+/// milliseconds; the screen shows frames at a steady pace. Motion that follows the clock shakes.
+#[derive(Default)]
+struct Pace {
+    real: Option<Instant>,
+    shown: Option<Instant>,
+    /// The first intervals, in seconds, then the pace they gave.
+    first: [f32; 9],
+    count: usize,
+    pace: f32,
+}
+impl Global for Pace {}
+
+/// Share of the gap between the pace and the clock that each frame closes.
+const CATCH_UP: f32 = 0.08;
+/// After a longer pause the pace starts again.
+const PAUSE: f32 = 0.1;
+
+impl Pace {
+    fn frame(&mut self, now: Instant) -> Instant {
+        let (Some(real), Some(shown)) = (self.real.replace(now), self.shown) else {
+            self.shown = Some(now);
+            return now;
+        };
+        let since = now.saturating_duration_since(real).as_secs_f32();
+        if since > PAUSE {
+            (self.shown, self.count) = (Some(now), 0);
+            return now;
+        }
+        let next = if let Some(place) = self.first.get_mut(self.count) {
+            *place = since;
+            self.count += 1;
+            if self.count == self.first.len() {
+                let mut sorted = self.first;
+                sorted.sort_by(f32::total_cmp);
+                self.pace = sorted[sorted.len() / 2].max(0.001);
+            }
+            now
+        } else {
+            // More than one when frames were missed.
+            let frames = (since / self.pace).round().max(1.);
+            self.pace += (since / frames - self.pace) * 0.04;
+            let step = self.pace * frames;
+            let next = shown + Duration::from_secs_f32(step);
+            let gap =
+                now.saturating_duration_since(next).as_secs_f32() - next.saturating_duration_since(now).as_secs_f32();
+            shown + Duration::from_secs_f32((step + gap * CATCH_UP).max(0.))
+        };
+        // Never back in time.
+        let next = next.max(shown);
+        self.shown = Some(next);
+        next
+    }
+}
+
+/// To be called once, at the start of each frame.
+pub fn start_frame(cx: &mut App) {
+    let now = Instant::now();
+    cx.default_global::<Pace>().frame(now);
+}
+
+/// The time that motion follows.
+pub fn now(cx: &App) -> Instant {
+    cx.try_global::<Pace>().and_then(|pace| pace.shown).unwrap_or_else(Instant::now)
+}
 
 struct Moving {
     spring: Spring,
@@ -17,8 +83,8 @@ pub fn use_spring(id: impl Into<ElementId>, goal: f32, tune: Tune, window: &mut 
     let reduced = cx.reduce_motion();
     // Pixels and ratios share this one: 0.01 is invisible for both at the sizes in use.
     let state = window.use_keyed_state(id, cx, |_, _| Moving { spring: Spring::new(goal, tune, 0.01), last: None });
+    let now = now(cx);
     let (value, moving) = state.update(cx, |state, _| {
-        let now = Instant::now();
         let dt = state.last.map_or(0., |last| (now - last).as_secs_f32()).min(MAX_STEP);
         state.spring.goal = goal;
         let moving = state.spring.step(dt, reduced);
@@ -73,7 +139,28 @@ pub fn ease_out(t: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::ease_out;
+    use std::time::{Duration, Instant};
+
+    use super::{Pace, ease_out};
+
+    #[test]
+    fn an_uneven_clock_gives_an_even_pace() {
+        let start = Instant::now();
+        let mut pace = Pace::default();
+        let at = |ms: f32| start + Duration::from_secs_f32(ms / 1000.);
+        // 120 Hz, and a start of the work that varies by up to 3 ms.
+        let shake = [0., 2., 1., 3., 1.5, 0.5, 2.5];
+        let shown: Vec<Instant> = (0..200).map(|i| pace.frame(at(i as f32 * 8.33 + shake[i % 7]))).collect();
+        for (i, pair) in shown.windows(2).enumerate().skip(40) {
+            let step = (pair[1] - pair[0]).as_secs_f32() * 1000.;
+            assert!((step - 8.33).abs() < 1.2, "frame {i} moves by {step} ms");
+        }
+        let late = at(199. * 8.33).max(shown[199]) - at(199. * 8.33).min(shown[199]);
+        assert!(late < Duration::from_millis(6), "{late:?}");
+        // A missed frame is not a slower motion.
+        let next = pace.frame(at(201. * 8.33 + 2.));
+        assert!(next - shown[199] > Duration::from_millis(13));
+    }
 
     #[test]
     fn eases_from_start_to_end() {

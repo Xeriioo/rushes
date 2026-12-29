@@ -161,7 +161,7 @@ impl Screen {
         div()
             .absolute()
             .left_0()
-            .top(px(m.drawer.get()))
+            .top(px(m.drawer_top()))
             .w_full()
             // Deep enough to never show its lower edge when the spring overshoots.
             .h(px(m.frame.h + 60.))

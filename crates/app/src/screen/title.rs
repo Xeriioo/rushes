@@ -9,8 +9,8 @@ use library::model::Kind;
 use library::sheet::{Episode, Person, SeasonState};
 use library::{Art, Sheet, Title, sync};
 use silo::types::MediaRequestCreate;
-use ui::theme::{Type, over, theme};
-use ui::{Button, Look, Segments, art, line};
+use ui::theme::{Type, theme};
+use ui::{Button, Caption, Look, Segments, Tile, art};
 
 use super::film::episode_of;
 use super::{Screen, requests};
@@ -563,6 +563,7 @@ impl Screen {
             return faces.collect();
         }
         let minutes = self.film().map_or(0., |f| f.minutes);
+        let moving = |k: usize| !(self.motion.cards[k].y.at_rest() && self.motion.cards[k].scale.at_rest());
         let episodes: Vec<&Episode> = self.episodes().collect();
         let cards = places.into_iter().filter_map(|(k, x, y, s)| {
             if let Some(e) = episodes.get(k) {
@@ -574,12 +575,23 @@ impl Screen {
                     x,
                     y,
                     s,
+                    moving(k),
                     window,
                     cx,
                 ));
             }
             let scene = sheet.scenes.get(k)?;
-            Some(still(Some(&scene.image), library::text::clock(scene.at * minutes * 60.), 0., x, y, s, window, cx))
+            Some(still(
+                Some(&scene.image),
+                library::text::clock(scene.at * minutes * 60.),
+                0.,
+                x,
+                y,
+                s,
+                moving(k),
+                window,
+                cx,
+            ))
         });
         cards.collect()
     }
@@ -596,7 +608,7 @@ impl Screen {
         div()
             .absolute()
             .left(px(LEFT))
-            .top(px(-self.motion.sy.get()))
+            .top(px(-self.motion.scroll()))
             .w(px(self.motion.frame.content()))
             .opacity(opacity)
             .child(div().absolute().left_0().top(px(44.)).w(px(270.)).h(px(405.)).child(art::cover(photo, 18., &t)))
@@ -637,38 +649,24 @@ fn still(
     x: f32,
     y: f32,
     scale: f32,
+    moving: bool,
     window: &Window,
     cx: &Context<Screen>,
 ) -> AnyElement {
     let t = theme(cx);
     let image = image.and_then(|a| art::get(a, CARD_W, CARD_H, window, cx));
     let (dx, dy) = (CARD_W * (scale - 1.) / 2., CARD_H * (scale - 1.) / 2.);
-    let bar = (progress > 0.).then(|| {
-        div()
-            .absolute()
-            .left(px(10.))
-            .right(px(10.))
-            .bottom(px(10.))
-            .h(px(4.))
-            .rounded(px(2.))
-            .bg(over::track())
-            .child(div().h_full().w(gpui::relative(progress.clamp(0., 1.))).rounded(px(2.)).bg(over::text()))
+    let mut tile = Tile::new([x - dx, y - dy, CARD_W + 2. * dx, CARD_H + 2. * dy], 12., image);
+    tile.progress = progress;
+    tile.moving = moving;
+    tile.captions.push(Caption {
+        text: caption.into(),
+        size: 13.,
+        width: CARD_W - 2.,
+        at: (1. + dx, 126. + dy),
+        color: t.fg.into(),
     });
-    div()
-        .absolute()
-        .left(px(x - dx))
-        .top(px(y - dy))
-        .w(px(CARD_W + 2. * dx))
-        .h(px(CARD_H + 2. * dy))
-        .child(art::cover(image, 12., &t))
-        .children(bar)
-        .child(div().absolute().left(px(1. + dx)).top(px(126. + dy)).child(line::medium(
-            caption.into(),
-            13.,
-            CARD_W - 2.,
-            t.fg.into(),
-        )))
-        .into_any_element()
+    tile.draw(&t).into_any_element()
 }
 
 fn face(

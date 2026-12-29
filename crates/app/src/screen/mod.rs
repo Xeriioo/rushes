@@ -1038,10 +1038,16 @@ impl Focusable for Screen {
 impl Render for Screen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = Instant::now();
+        ui::anim::start_frame(cx);
+        let now = ui::anim::now(cx);
         let reduced = cx.reduce_motion();
         let size = window.viewport_size();
         let frame = Frame { w: size.width.into(), h: size.height.into() };
         self.scale = window.scale_factor();
+        if self.motion.density != self.scale {
+            self.motion.density = self.scale;
+            self.changed(cx);
+        }
         if frame != self.motion.frame {
             self.motion.aim(&self.state, frame, self.aspect());
             self.changed(cx);
@@ -1053,7 +1059,7 @@ impl Render for Screen {
                 self.page.play = false;
             }
         }
-        let moving = self.motion.step(&self.state, reduced) | self.picture.step(reduced);
+        let moving = self.motion.step(&self.state, now, reduced) | self.picture.step(reduced);
         let moving = moving | self.step_film(reduced, cx) | self.preview.fading();
         let shown = [self.asks.entered, self.find.entered, self.settings_page.entered];
         let still = self.title_in.done(600) && self.page_in.done(1300) && shown.iter().all(|e| e.done(1000));

@@ -1278,7 +1278,7 @@ impl Screen {
         let mut moving = false;
         let ready = self.playing.as_ref().is_none_or(|p| p.shown.is_some());
         if let Some(flight) = &mut self.flight {
-            let now = Instant::now();
+            let now = ui::anim::now(cx);
             let dt = flight.last.map_or(0., |last| (now - last).as_secs_f32()).min(ui::anim::MAX_STEP);
             flight.last = Some(now);
             flight.at.iter_mut().for_each(|s| _ = s.step(dt, reduced));
@@ -1310,12 +1310,12 @@ impl Screen {
             cx.hide_cursor_until_mouse_moves();
         }
         p.controls.goal = if show { 1. } else { 0. };
-        let now = Instant::now();
+        let now = ui::anim::now(cx);
         let dt = p.last.map_or(0., |last| (now - last).as_secs_f32()).min(ui::anim::MAX_STEP);
         let stepping = p.controls.step(dt, reduced);
         p.last = stepping.then_some(now);
         let fading = p.shown.is_some_and(|since| since.elapsed() < FADE);
-        moving | stepping | p.line.step(reduced) | fading | p.launched.is_some() | !p.born.done(1900)
+        moving | stepping | p.line.step(now, reduced) | fading | p.launched.is_some() | !p.born.done(1900)
     }
 }
 

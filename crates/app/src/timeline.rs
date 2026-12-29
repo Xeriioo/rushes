@@ -117,8 +117,7 @@ impl Timeline {
     }
 
     /// Advances to now. Returns whether something still moves.
-    pub fn step(&mut self, reduced: bool) -> bool {
-        let now = Instant::now();
+    pub fn step(&mut self, now: Instant, reduced: bool) -> bool {
         let dt = self.last.map_or(0., |last| (now - last).as_secs_f32()).min(ui::anim::MAX_STEP);
         let moving = [&mut self.amount, &mut self.at, &mut self.bend, &mut self.fan]
             .into_iter()

@@ -35,11 +35,11 @@ impl Tune {
 
     /// Posters follow each other: the further one is, the softer.
     pub fn poster(index: usize) -> Self {
-        Self::new((210. - 3. * index as f32).max(120.), 0.8)
+        Self::new((210. - 3. * index as f32).max(120.), 0.92)
     }
 
     pub fn scene(index: usize) -> Self {
-        Self::new((200. - 9. * index as f32).max(90.), 0.8)
+        Self::new((200. - 9. * index as f32).max(90.), 0.92)
     }
 
     fn config(self) -> SpringConfig {

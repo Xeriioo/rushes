@@ -368,7 +368,7 @@ impl Screen {
         let list = page.list();
         let columns = layout::ask_columns(f);
         let wide = columns as f32 * ASK_PITCH.0 - (ASK_PITCH.0 - ASK_W);
-        let sy = self.motion.sy.get();
+        let sy = self.motion.scroll();
         let chosen = page.at();
         let mut posters = Vec::new();
         for k in layout::asks_visible(list.len(), sy, f) {
@@ -415,7 +415,7 @@ impl Screen {
         let column = div()
             .absolute()
             .left(px(10.))
-            .top(px(ASK_TOP - ASK_HEAD - self.motion.aside.get()))
+            .top(px(ASK_TOP - ASK_HEAD - self.motion.aside_scroll()))
             .w(px(ASIDE_W))
             .flex()
             .flex_col()

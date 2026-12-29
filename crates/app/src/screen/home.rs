@@ -153,7 +153,7 @@ impl Screen {
         div()
             .absolute()
             .left(px(LEFT))
-            .top(px(-self.motion.sy.get()))
+            .top(px(-self.motion.scroll()))
             .w(px(f.content()))
             .h(px(s.height))
             .opacity(opacity)

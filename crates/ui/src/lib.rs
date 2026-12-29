@@ -8,8 +8,10 @@ pub mod input;
 pub mod line;
 pub mod spring;
 pub mod theme;
+pub mod tile;
 
 pub use assets::{Assets, load_fonts};
 pub use controls::{Button, Look, Segments, Toggle, icon};
 pub use input::TextField;
 pub use theme::{Theme, theme};
+pub use tile::{Caption, Tile};

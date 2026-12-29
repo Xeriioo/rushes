@@ -75,7 +75,9 @@ impl Picture {
             let opacity = (since / FADE.as_secs_f32()).clamp(0., 1.);
             let slide = if reduced { 0. } else { 1. - ease_out(since / SLIDE.as_secs_f32()) };
             let (dx, grow, radius) = (still.side * 34. * slide, 1. + 0.05 * slide, b.r);
-            let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+            // Where the spring is, not where the layout rounds it.
+            let bounds = Bounds::new(point(px(b.x), px(b.y)), size(px(b.w), px(b.h)));
+            let paint = move |_: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
                 let natural = image.size(0);
                 let (w, h) = (natural.width.0 as f32, natural.height.0.max(1) as f32);
                 let ratio = (f32::from(bounds.size.width) / w).max(f32::from(bounds.size.height) / h) * grow;
@@ -85,7 +87,9 @@ impl Picture {
                     bounds.origin.y - (whole.height - bounds.size.height) / 2.,
                 );
                 let radii = gpui::Corners::all(px(radius));
-                if let Err(error) = window.paint_image(bounds, Bounds::new(at, whole), radii, image.clone(), 0, false) {
+                let place = Bounds::new(at, whole);
+                let painted = window.with_exact_paint(|w| w.paint_image(bounds, place, radii, image.clone(), 0, false));
+                if let Err(error) = painted {
                     log::warn!("the picture cannot be painted: {error}");
                 }
             };

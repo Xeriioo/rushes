@@ -290,7 +290,7 @@ impl Screen {
         div()
             .absolute()
             .left(px(LEFT))
-            .top(px(-self.motion.sy.get()))
+            .top(px(-self.motion.scroll()))
             .opacity(opacity)
             .child(nav)
             .child(
@@ -573,7 +573,7 @@ impl Screen {
         let sample = div()
             .absolute()
             .left(px((f.w - width) / 2. - 12.))
-            .top(px(self.motion.drawer.get() - 52. - height / 2.))
+            .top(px(self.motion.drawer_top() - 52. - height / 2.))
             .w(px(width + 24.))
             .h(px(height + 4.))
             .rounded(px(8.))

@@ -238,7 +238,7 @@ impl RenderOnce for Segments {
             .border_1()
             .border_color(t.line)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().absolute().top(px(2.)).left(px(2. + x)).w(px(w)).h(px(30.)).rounded(px(9.)).bg(t.tile))
+            .child(div().absolute().top(px(3.)).left(px(3. + x)).w(px(w)).h(px(30.)).rounded(px(9.)).bg(t.tile))
             .children(self.items.into_iter().zip(widths).enumerate().map(|(i, (label, width))| {
                 let on_pick = on_pick.clone();
                 let color = if i == selected { t.fg } else { t.muted };
@@ -249,8 +249,6 @@ impl RenderOnce for Segments {
                     .aria_label(label.clone())
                     .tab_index(0)
                     .relative()
-                    .top(px(-1.))
-                    .left(px(-1.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -310,7 +308,16 @@ impl RenderOnce for Toggle {
             .rounded(px(14.))
             .bg(mix(t.tile, t.primary, shade))
             .cursor(CursorStyle::PointingHand)
-            .focus_visible(|s| s.border_2().border_color(t.muted))
+            // Not a border: it would push the thumb off its place.
+            .focus_visible(|s| {
+                s.shadow(vec![gpui::BoxShadow {
+                    color: t.muted.into(),
+                    offset: gpui::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    inset: false,
+                }])
+            })
             .child(div().absolute().top(px(3.)).left(px(3. + 18. * at)).size(px(22.)).rounded(px(11.)).bg(mix(
                 t.muted,
                 t.on_primary,
