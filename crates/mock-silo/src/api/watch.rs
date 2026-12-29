@@ -130,10 +130,14 @@ async fn trickplay(
     params: Params,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Problem> {
+    // Required by the server: the images belong to a file.
+    let Some(wanted) = params.get("file_id") else {
+        return Err(Problem::validation("query.file_id", "required", "file_id must name a file."));
+    };
     let node = find_for(&app, viewer.child, &id)?;
     let file_id = node
         .file_id()
-        .filter(|own| params.get("file_id").is_none_or(|wanted| wanted == own))
+        .filter(|own| wanted == own)
         .filter(|_| has_trickplay(node))
         .ok_or_else(|| Problem::not_found("No previews for this file."))?;
     let count = thumbnail_count(&app, node);

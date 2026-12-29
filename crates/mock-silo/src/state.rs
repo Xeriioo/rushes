@@ -147,6 +147,8 @@ pub(crate) struct PlaySession {
     pub client_features: Vec<String>,
     /// False when the client keeps resume positions itself.
     pub persist: bool,
+    /// Where it was started: what a stop keeps when nothing was ever reported.
+    pub started_at: f64,
     pub plan_number: u32,
     pub decision: Value,
     pub replans: HashMap<String, Value>,
