@@ -1,4 +1,5 @@
-//! `RUSHES_METER=1`: prints how long frames take on the CPU, from the first element built to the last one painted.
+//! `RUSHES_METER=1`: prints how long frames take on the CPU, from the first element built to the last one painted,
+//! and how long the user waits for the few things that have a limit in PLAN.md.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -10,6 +11,9 @@ use gpui::{AnyElement, canvas, div};
 /// Frames in one line of the report.
 const BATCH: usize = 120;
 
+/// When the program started.
+pub static START: OnceLock<Instant> = OnceLock::new();
+
 /// Building the elements, laying them out, painting them.
 type Parts = [Duration; 3];
 
@@ -20,9 +24,20 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSHES_METER").is_some())
 }
 
-/// To be painted last.
-pub fn probe(started: Instant) -> Option<AnyElement> {
+/// How long something took, or how long the user waited for it.
+pub fn took(what: &str, since: Instant) {
+    if on() {
+        println!("{what}: {:.1} ms", since.elapsed().as_secs_f32() * 1000.);
+    }
+}
+
+/// To be painted last. `filled`: the library is on screen.
+pub fn probe(started: Instant, filled: bool) -> Option<AnyElement> {
+    static FILLED: OnceLock<()> = OnceLock::new();
     on().then(|| {
+        if filled && FILLED.set(()).is_ok() {
+            took("launch", *START.get_or_init(Instant::now));
+        }
         let built = Instant::now();
         div()
             .absolute()

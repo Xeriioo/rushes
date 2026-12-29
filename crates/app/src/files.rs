@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use library::Db;
 use library::local::{Local, LocalEpisode};
 use library::text::fold;
-use pc::{Index, Lookup, Probe, Video, Work};
+use pc::{Index, Lookup, Probe, Tmdb, Video, Work};
 use player::{LoadRequest, Player, PlayerConfig, PlayerEvent};
 use silo::Client;
 use tokio::runtime::Handle;
@@ -34,6 +34,8 @@ pub enum Ask {
     Library(Option<(Db, Teller)>),
     /// Who can say what a film is.
     Client(Option<Client>),
+    /// The same, for who has no server.
+    Tmdb(Option<Arc<Tmdb>>),
     /// The folders the user chose.
     Folders(Vec<PathBuf>),
     Scan,
@@ -69,7 +71,7 @@ impl Service {
 
     /// A scan lets everything but another scan go first. Sent before the scan is told: it ends, and finds it.
     pub fn ask(&self, ask: Ask) {
-        let first = !matches!(ask, Ask::Scan | Ask::Again | Ask::Client(_));
+        let first = !matches!(ask, Ask::Scan | Ask::Again | Ask::Client(_) | Ask::Tmdb(_));
         _ = self.asks.send(ask);
         if first {
             self.cancel.store(true, Ordering::Release);
@@ -94,6 +96,7 @@ struct Files {
     handle: Handle,
     library: Option<(Db, Teller)>,
     client: Option<Client>,
+    tmdb: Option<Arc<Tmdb>>,
     folders: Vec<PathBuf>,
     /// Opened from elsewhere, until the app closes.
     extra: Vec<Video>,
@@ -115,6 +118,7 @@ impl Files {
             handle,
             library: None,
             client: None,
+            tmdb: None,
             folders: Vec::new(),
             extra: Vec::new(),
             waiting: Vec::new(),
@@ -163,6 +167,10 @@ impl Files {
                     self.open(waiting);
                 }
                 Ask::Client(client) => self.client = client,
+                Ask::Tmdb(tmdb) => {
+                    self.tmdb = tmdb;
+                    self.identify();
+                }
                 Ask::Folders(folders) => {
                     self.folders = folders;
                     self.watch();
@@ -279,6 +287,10 @@ impl Files {
         if self.library.is_none() {
             return self.waiting.extend(files);
         }
+        // The ones that waited for a library: often none.
+        if files.is_empty() {
+            return;
+        }
         let prober = Prober::default();
         let mut opened = None;
         for file in files {
@@ -291,13 +303,13 @@ impl Files {
                 Err(error) => log::warn!("{error}"),
             }
         }
-        let Some(opened) = opened else { return };
+        let Some(opened) = opened else { return self.tell(News::Unopened) };
         self.publish();
         self.tell(News::Opened(opened));
         self.identify();
     }
 
-    /// Asks the server what the films are, when there is nothing else to do: it knows how to ask TMDB.
+    /// Asks what the films are, when there is nothing else to do: the server, which knows how to ask TMDB, or TMDB.
     fn identify(&mut self) {
         self.record();
         self.lookups = self.index.lookups(language()).into();
@@ -305,16 +317,29 @@ impl Files {
 
     /// One question. False when there is none.
     fn look_up(&mut self) -> bool {
-        let Some(client) = &self.client else { return false };
+        if self.client.is_none() && self.tmdb.is_none() {
+            return false;
+        }
         let Some(lookup) = self.lookups.pop_front() else { return false };
-        match self.handle.block_on(find(client, &lookup)) {
-            Ok(Some(work)) => {
-                self.answers.push(lookup.answer(language(), work));
-                std::thread::sleep(GENTLE);
+        let answer = match (&self.client, &self.tmdb) {
+            (Some(client), _) => {
+                let found = self.handle.block_on(find(client, &lookup));
+                found.map(|work| work.map(|work| lookup.answer(language(), work))).map_err(|e| e.to_string())
+            }
+            // It keeps its own pace.
+            (None, Some(tmdb)) => self.handle.block_on(tmdb.look_up(&lookup)).map(Some).map_err(|e| e.to_string()),
+            (None, None) => Ok(None),
+        };
+        match answer {
+            Ok(Some(answer)) => {
+                self.answers.push(answer);
+                if self.client.is_some() {
+                    std::thread::sleep(GENTLE);
+                }
             }
             Ok(None) => {}
             Err(error) => {
-                log::debug!("the server cannot say what the files are: {error}");
+                log::debug!("nobody can say what the files are: {error}");
                 self.lookups.clear();
             }
         }
@@ -336,7 +361,7 @@ impl Files {
     }
 }
 
-fn language() -> &'static str {
+pub fn language() -> &'static str {
     if french() { "fr" } else { "en" }
 }
 

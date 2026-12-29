@@ -425,6 +425,149 @@ impl Wall {
     }
 }
 
+/// What stays above a page by date when it scrolls, and where its pictures start under it.
+pub const DATED_HEAD: f32 = 78.;
+pub const DATED_FIRST: f32 = 14.;
+/// From the line over a day to its pictures: its name and its date.
+pub const DAY_HEAD: f32 = 64.;
+const DAY_GAP: f32 = 18.;
+const DAY_BETWEEN: f32 = 30.;
+
+/// The pictures of a page by date.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Print {
+    #[default]
+    Poster,
+    Scene,
+}
+
+impl Print {
+    /// Narrowest picture, height for a width of 1, room for the captions.
+    fn measures(self) -> (f32, f32, f32) {
+        match self {
+            Self::Poster => (140., 1.5, 68.),
+            Self::Scene => (224., 0.5625, 50.),
+        }
+    }
+}
+
+/// Pictures one after the other, line after line, cut in days. A day starts where the last one ends: most have one or
+/// two pictures, and a line for each would be mostly empty.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dated {
+    print: Print,
+    columns: usize,
+    pitch: f32,
+    /// Line and column of each picture.
+    places: Vec<(usize, usize)>,
+    runs: Vec<Run>,
+}
+
+/// The pictures of one day on one line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Run {
+    pub day: usize,
+    /// It goes on from the line above.
+    pub more: bool,
+    pub first: usize,
+    count: usize,
+}
+
+impl Dated {
+    /// `days` are the numbers of pictures of each day.
+    pub fn new(days: &[usize], print: Print, f: Frame) -> Self {
+        let least = print.measures().0;
+        let columns = (((f.content() + DAY_GAP) / (least + DAY_GAP)) as usize).max(1);
+        let pitch = (f.content() + DAY_GAP) / columns as f32;
+        let mut dated = Self { print, columns, pitch, places: Vec::new(), runs: Vec::new() };
+        let (mut line, mut column) = (0, 0);
+        for (day, &count) in days.iter().enumerate() {
+            // A day stays in one piece, unless that leaves half of the line empty.
+            let free = columns - column;
+            if column > 0 && count > free && free * 2 < columns {
+                (line, column) = (line + 1, 0);
+            }
+            for i in 0..count {
+                if column == columns {
+                    (line, column) = (line + 1, 0);
+                }
+                if i == 0 || column == 0 {
+                    dated.runs.push(Run { day, more: i > 0, first: dated.places.len(), count: 0 });
+                }
+                if let Some(run) = dated.runs.last_mut() {
+                    run.count += 1;
+                }
+                dated.places.push((line, column));
+                column += 1;
+            }
+        }
+        dated
+    }
+
+    /// Width and height of a picture.
+    pub fn picture(&self) -> (f32, f32) {
+        let width = (self.pitch - DAY_GAP).floor();
+        (width, (width * self.print.measures().1).round())
+    }
+
+    /// Distance between two lines.
+    fn step(&self) -> f32 {
+        DAY_HEAD + self.picture().1 + self.print.measures().2 + DAY_BETWEEN
+    }
+
+    pub fn line(&self, k: usize) -> usize {
+        self.places.get(k).map_or(0, |p| p.0)
+    }
+
+    fn x(&self, column: usize) -> f32 {
+        (column as f32 * self.pitch).round()
+    }
+
+    /// The left and the top of a picture, in the page.
+    pub fn place(&self, k: usize) -> (f32, f32) {
+        let (line, column) = self.places.get(k).copied().unwrap_or_default();
+        (self.x(column), DATED_FIRST + line as f32 * self.step() + DAY_HEAD)
+    }
+
+    /// The runs that hold some of these pictures: each with its left, its top and its width.
+    pub fn runs(&self, seen: std::ops::Range<usize>) -> impl Iterator<Item = (Run, f32, f32, f32)> {
+        let first = self.runs.partition_point(|run| run.first + run.count <= seen.start);
+        self.runs[first..].iter().take_while(move |run| run.first < seen.end).map(|&run| {
+            let ((x, y), last) = (self.place(run.first), self.place(run.first + run.count - 1).0);
+            (run, x, y - DAY_HEAD, last + self.picture().0 - x)
+        })
+    }
+
+    /// The pictures that show at scroll `sy`.
+    pub fn visible(&self, sy: f32, f: Frame) -> std::ops::Range<usize> {
+        let first = ((sy - DATED_FIRST) / self.step()).floor().max(0.) as usize;
+        let last = ((sy + f.h - OPEN_TOP - DATED_HEAD - DATED_FIRST) / self.step()).ceil().max(0.) as usize;
+        self.places.partition_point(|p| p.0 < first)..self.places.partition_point(|p| p.0 < last)
+    }
+
+    /// The picture above or under the number `k`: the nearest of that line. None when there is no such line.
+    pub fn next_line(&self, k: usize, down: bool) -> Option<usize> {
+        let &(line, column) = self.places.get(k)?;
+        let line = if down { line + 1 } else { line.checked_sub(1)? };
+        let first = self.places.partition_point(|p| p.0 < line);
+        let end = self.places.partition_point(|p| p.0 <= line);
+        (first < end).then(|| (first + column).min(end - 1))
+    }
+
+    pub fn max(&self, f: Frame) -> f32 {
+        let lines = self.places.last().map_or(0, |p| p.0 + 1);
+        drawer_max(Page::Calendar, DATED_HEAD + DATED_FIRST + lines as f32 * self.step(), f)
+    }
+
+    /// The scroll that shows the picture number `k`, and the name of its day.
+    pub fn follow(&self, sy: f32, k: usize, f: Frame) -> f32 {
+        let top = self.line(k) as f32 * self.step();
+        let room = f.h - OPEN_TOP - DATED_HEAD - DATED_FIRST - self.step();
+        let to = if top < sy { top } else { sy.max(top - room) };
+        to.min(top).clamp(0., self.max(f))
+    }
+}
+
 /// The scroll of the row that keeps its poster `k` comfortably in view.
 pub fn row_follow(sx: f32, k: usize, count: usize, f: Frame) -> f32 {
     let at = k as f32 * ROW_PITCH;
@@ -472,6 +615,8 @@ pub const CARD_H: f32 = 119.;
 pub const FACE_W: f32 = 88.;
 pub const FACE_H: f32 = 128.;
 pub const MEMBER_W: f32 = 205.;
+/// The facts at the right of the story of a title.
+pub const ABOUT_FACTS: f32 = 420.;
 
 /// Distance between two cards of the title page.
 pub fn card_step(people: bool) -> f32 {
@@ -663,6 +808,52 @@ mod tests {
         assert_eq!(wall.next_line(12, false), Some(8));
         assert_eq!(wall.next_line(3, false), None);
         assert!(wall.poster(12, None).y > wall.poster(8, None).y && wall.poster(12, None).x == LEFT);
+    }
+
+    #[test]
+    fn days_share_lines_and_are_not_cut() {
+        // Eight on a line.
+        let dated = Dated::new(&[1, 2, 3, 4, 20], Print::Poster, F);
+        assert_eq!(dated.columns, 8);
+        let lines: Vec<_> = dated.runs.iter().map(|r| (r.day, dated.line(r.first), r.count, r.more)).collect();
+        // The fourth does not fit after the others. The last is longer than any line: it starts at once.
+        let all = [(0, 0, 1, false), (1, 0, 2, false), (2, 0, 3, false), (3, 1, 4, false), (4, 1, 4, false)];
+        assert_eq!(lines[..5], all);
+        assert_eq!(lines[5..], [(4, 2, 8, true), (4, 3, 8, true)]);
+        for w in [820., 1440., 1920., 2560.] {
+            let f = Frame { w, h: 900. };
+            for print in [Print::Poster, Print::Scene] {
+                let dated = Dated::new(&[60], print, f);
+                let last = dated.place(dated.columns - 1).0 + dated.picture().0;
+                assert!((f.content() - last).abs() <= 1.5, "{print:?} at {w}: {last}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_history_draws_what_shows() {
+        let days = [3; 4000];
+        let dated = Dated::new(&days, Print::Scene, F);
+        for sy in [0., 54_321., dated.max(F)] {
+            let seen = dated.visible(sy, F);
+            assert!((9..=20).contains(&seen.len()), "at {sy}: {seen:?}");
+            let runs: Vec<_> = dated.runs(seen.clone()).collect();
+            assert!(runs.iter().all(|r| seen.contains(&r.0.first)) && runs.len() * 3 == seen.len());
+        }
+        assert_eq!(dated.visible(dated.max(F), F).end, 12_000);
+        let empty = Dated::new(&[], Print::Poster, F);
+        assert!(empty.visible(0., F).is_empty() && empty.max(F) == 0. && empty.runs(0..0).next().is_none());
+    }
+
+    #[test]
+    fn the_arrows_go_through_the_days() {
+        let dated = Dated::new(&[6, 6, 2], Print::Poster, F);
+        assert_eq!(dated.next_line(5, true), Some(11));
+        assert_eq!(dated.next_line(13, false), Some(5), "the end of a shorter line");
+        assert_eq!((dated.next_line(2, false), dated.next_line(8, true)), (None, None));
+        assert_eq!(dated.follow(0., 0, F), 0.);
+        assert!(dated.follow(0., 8, F) <= dated.max(F) && dated.follow(0., 8, F) > 0.);
+        assert_eq!(dated.follow(dated.max(F), 0, F), 0.);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use ui::theme::{Type, mix, theme};
 use ui::{Button, Look, Segments, art, controls};
 
 use super::Screen;
-use super::shelves::{Line, Size};
+use super::shelves::{All, Line, Size};
 use crate::data;
 use crate::i18n::{count, tr};
 use crate::layout::{GROUP_HEAD, LEFT, OPEN_TOP, RIGHT};
@@ -160,7 +160,13 @@ impl Screen {
         }
         let front = self.front(self.shown);
         let films = self.shown != Page::Series;
-        let line = |id, name: &str, titles, size, all| Line { id, name: name.to_owned(), titles, size, all };
+        let line = |id, name: &str, titles, size, all| Line {
+            id,
+            name: name.to_owned(),
+            titles,
+            size,
+            all: Option::map(all, All::Wall),
+        };
         let everything = Only::default();
         let mut blocks: Vec<AnyElement> = Vec::new();
         for (line, least) in [

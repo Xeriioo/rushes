@@ -450,14 +450,16 @@ impl Screen {
         self.left = None;
         self.page.marking.clear();
         self.settings_page.habits.clear();
+        (self.calendar, self.history) = Default::default();
     }
 
-    fn arrive(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn arrive(&mut self, cx: &mut Context<Self>) {
         self.change_viewer();
         (self.hello.ended, self.offline) = (None, false);
         self.state.view = View::Home;
         self.state.page = crate::state::Page::Home;
         self.motion.restart();
+        self.read_key(cx);
         self.changed(cx);
     }
 
@@ -472,7 +474,7 @@ impl Screen {
         let Some(backend) = &self.backend else { return };
         let server = match &backend.account {
             None => return self.greet(Step::Server, window, cx),
-            Some(Account { server: None, .. }) => return,
+            Some(Account { server: None, .. }) => return self.read_key(cx),
             Some(Account { server: Some(server), .. }) => server.clone(),
         };
         let from_file = backend.session_file().map(|file| std::fs::read(file).ok());
@@ -758,7 +760,7 @@ impl Screen {
     }
 }
 
-fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file)?.write_all(bytes)

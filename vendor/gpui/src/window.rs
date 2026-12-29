@@ -6730,6 +6730,11 @@ impl Window {
         let old_modality = self.last_input_modality;
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
+            // Rushes: a compositor sends a motion that goes nowhere when what is under the pointer changes. It is
+            // not the hand of the user, and must not hide the focus that the keyboard shows.
+            PlatformInput::MouseMove(event) if event.position == self.mouse_position => {
+                self.last_input_modality
+            }
             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,

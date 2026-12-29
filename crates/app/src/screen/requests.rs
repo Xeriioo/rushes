@@ -13,7 +13,7 @@ use silo::types::{MediaRequestCreate, RequestMediaDetail, RequestMediaResult, Re
 use ui::anim::{Entrance, use_spring};
 use ui::spring::Tune;
 use ui::theme::{Type, alpha, mix, theme};
-use ui::{Button, Look, TextField, art, icon};
+use ui::{Button, Look, Paragraph, TextField, art, icon};
 
 use super::Screen;
 use crate::backend::Account;
@@ -389,7 +389,8 @@ impl Screen {
             .items_center()
             .gap(px(20.))
             .child(div().flex_1().min_w_0().page().truncate().text_color(t.fg).child(name))
-            .child(
+            // Nobody to ask without a server.
+            .children(self.client().is_some().then(|| {
                 div()
                     .flex_none()
                     .w(px(field))
@@ -401,8 +402,8 @@ impl Screen {
                     .border_color(t.line)
                     .body(15.)
                     .text_color(t.fg)
-                    .child(page.field.clone()),
-            );
+                    .child(page.field.clone())
+            }));
         // The lines go under the search, not over it.
         let below = |x: f32, w: f32| {
             div().absolute().left(px(x)).top(px(ASK_HEAD)).w(px(w)).h(px(f.h - ASK_HEAD)).overflow_hidden()
@@ -524,7 +525,12 @@ impl Screen {
             div().mt(px(4.)).mb(px(12.)).body(14.5).text_color(t.muted).child(facts.join(", ")).into_any_element(),
         ];
         if !overview.is_empty() {
-            let overview = div().mb(px(14.)).body(15.).line_height(px(22.5)).text_color(t.fg).child(overview);
+            let overview = div()
+                .mb(px(14.))
+                .body(15.)
+                .line_height(px(22.5))
+                .text_color(t.fg)
+                .child(Paragraph::new(overview, ASIDE_W));
             lines.push(overview.into_any_element());
         }
         let state = detail.map_or(&one.request, |d| &d.request);

@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::types::{
-    Calendar, CalendarEvent, CatalogItem, Episode, List, MediaRequest, PersonalCollection, ProgressEntry, Season,
-    Section, SectionCollection, ServerCollectionsOutputBody, WatchTrickplay,
+    Calendar, CalendarEvent, CatalogItem, Episode, HistoryCard, List, MediaRequest, PersonalCollection, ProgressEntry,
+    Season, Section, SectionCollection, ServerCollectionsOutputBody, WatchTrickplay,
 };
 
 /// Artwork widths, in device pixels: a poster is 200 px wide at most on screen, twice that on a dense one.
@@ -138,9 +138,21 @@ impl Client {
         self.all("/requests/mine", "50").await
     }
 
-    /// What comes out between two dates, `2026-12-28`.
-    pub async fn calendar(&self, start: &str, end: &str) -> Result<Vec<CalendarEvent>> {
-        let days: Calendar = self.get("/calendar", &[("start", start), ("end", end)]).await?;
+    /// One page of what the profile watched, last first. Each title is in it once, and the pages are cut before the
+    /// server drops what it already gave: one may be empty with others after it.
+    pub async fn history(&self, cursor: Option<&str>) -> Result<List<HistoryCard>> {
+        let mut query = vec![("limit", PAGE)];
+        query.extend(SIZES);
+        query.extend(cursor.map(|c| ("cursor", c)));
+        self.get("/history", &query).await
+    }
+
+    /// What comes out between two dates, `2026-12-28`, 30 days apart at most. `zone` is where the days are those of,
+    /// `Europe/Paris`: without it the server answers for UTC, and an evening in America falls on the wrong day.
+    pub async fn calendar(&self, start: &str, end: &str, zone: Option<&str>) -> Result<Vec<CalendarEvent>> {
+        let mut query = vec![("start", start), ("end", end)];
+        query.extend(zone.map(|z| ("timezone", z)));
+        let days: Calendar = self.get("/calendar", &query).await?;
         Ok(days.events.into_iter().flat_map(|day| day.items).collect())
     }
 

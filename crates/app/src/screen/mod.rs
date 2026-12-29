@@ -1,13 +1,17 @@
 //! The window: turns what the user does into changes of the state, and draws what the springs say.
 
 mod browse;
+mod calendar;
 mod collections;
 mod controls;
 mod corner;
+mod days;
 mod film;
 mod find;
 mod hello;
+mod history;
 mod home;
+mod key;
 mod knobs;
 mod local;
 mod parts;
@@ -76,6 +80,7 @@ pub struct Screen {
     hello: Hello,
     settings: Settings,
     settings_page: settings::Page,
+    key: key::Key,
     /// The server does not answer.
     offline: bool,
     /// Everything there is was read, once at least.
@@ -97,6 +102,8 @@ pub struct Screen {
     /// How far each line of pictures was scrolled.
     lines: HashMap<&'static str, f32>,
     browse: browse::Browse,
+    calendar: calendar::Calendar,
+    history: history::History,
     focus: FocusHandle,
     drag: Option<Drag>,
     /// Before the backend: it is told where the film was left.
@@ -244,6 +251,7 @@ impl Screen {
             hello: Hello::new(cx),
             settings,
             settings_page: settings::Page::default(),
+            key: key::Key::new(cx),
             offline: false,
             whole: true,
             trouble: None,
@@ -259,6 +267,8 @@ impl Screen {
             keeps: false,
             lines: HashMap::new(),
             browse: browse::Browse::default(),
+            calendar: calendar::Calendar::default(),
+            history: history::History::default(),
             focus,
             drag: None,
             spots: walk::Spots::default(),
@@ -290,6 +300,7 @@ impl Screen {
         if let Some(backend) = &screen.backend {
             backend.ask_pc(Ask::Folders(screen.settings.folders.clone()));
         }
+        screen.browse.read(&screen.library);
         screen.dress(window, cx);
         screen.changed(cx);
         screen.resume_session(window, cx);
@@ -339,6 +350,12 @@ impl Screen {
                 cx.notify();
             }
             News::Opened(file) => self.play_file(&file, window, cx),
+            News::Unopened => {
+                if let Some(step) = self.hello.ended.filter(|_| self.playing.is_none()) {
+                    self.greet(step, window, cx);
+                }
+                self.complain(tr("Cette vidéo ne se lit pas.", "This video cannot be read."), cx);
+            }
             News::Unreadable => self.complain(
                 tr("La bibliothèque de ce PC ne s’ouvre pas.", "The library on this PC cannot be opened."),
                 cx,
@@ -378,6 +395,8 @@ impl Screen {
         self.motion.renumber(to);
         self.picture.renumber(to);
         self.find_again(cx);
+        self.refresh_weeks();
+        self.refresh_history(cx);
         if matches!(self.state.view, View::Title | View::Play | View::End) && !self.page.sheet.id.is_empty() {
             self.read_again(cx);
         }
@@ -401,6 +420,7 @@ impl Screen {
         self.state.refresh(&self.library, &self.home.recent);
         self.refresh_groups();
         self.refresh_cards();
+        self.arrange_days();
         self.motion.aim(&self.state, frame, self.aspect());
         let page = self.state.open.then_some(self.state.page);
         if page != self.last_page {
@@ -414,6 +434,7 @@ impl Screen {
             None => self.picture.show(usize::MAX, Some(Art::Welcome), 0.),
         }
         self.aim_preview(cx);
+        self.follow_history(cx);
         cx.notify();
     }
 
@@ -474,6 +495,7 @@ impl Screen {
             self.title_in = Entrance::now();
         }
         self.state.open_title(title);
+        self.page.aim = None;
         self.read_sheet(cx);
         window.focus(&self.focus, cx);
         self.changed(cx);
@@ -481,7 +503,11 @@ impl Screen {
 
     fn back_up(&mut self, cx: &mut Context<Self>) {
         let before = self.state.current;
+        let dated = self.state.view == View::Home && self.state.page.is_dated();
         self.state.back();
+        if dated {
+            self.motion.sy.jump(self.state.sy);
+        }
         match (self.state.view, self.state.page) {
             (View::Title, _) => self.read_sheet(cx),
             (View::Home, Page::Person) => self.read_person(cx),
@@ -545,6 +571,7 @@ impl Screen {
             Page::Home => (home::sections(&self.home, f).height - (f.h - 160.)).max(0.),
             Page::Settings => layout::drawer_max(Page::Settings, self.settings_height(), f),
             Page::ThisPc => layout::drawer_max(Page::ThisPc, self.local_height(), f),
+            Page::Calendar | Page::History => self.days(self.state.page).max(f),
         }
     }
 
@@ -979,7 +1006,7 @@ impl Screen {
             }
             self.last_wheel = Instant::now();
             self.state.sy = (self.state.sy + dy).clamp(0., self.page_max());
-            self.state.hot = None;
+            (self.state.hot, self.state.at) = (None, None);
             self.changed(cx);
         } else if dx.abs() > dy.abs() {
             let max = layout::row_max(self.state.row.len(), self.motion.frame);
@@ -1036,13 +1063,29 @@ impl Screen {
             }
             return cx.stop_propagation();
         }
+        if stroke.modifiers.control && matches!(stroke.key.as_str(), "pageup" | "pagedown") {
+            self.turn_page(stroke.key == "pagedown", window, cx);
+            return cx.stop_propagation();
+        }
         if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
             return;
         }
-        let typing = [&self.filter, &self.asks.field, &self.local.field]
+        if stroke.key == "tab" && !matches!(self.state.view, View::Hello | View::Find) {
+            match stroke.modifiers.shift {
+                true => window.focus_prev(cx),
+                false => window.focus_next(cx),
+            }
+            return cx.stop_propagation();
+        }
+        let typing = [&self.filter, &self.asks.field, &self.local.field, &self.key.field]
             .into_iter()
             .any(|field| field.focus_handle(cx).is_focused(window));
         let (view, open) = (self.state.view, self.state.open);
+        // The arrows and Escape are not for the button that has the keyboard: it gives it back.
+        let leaves = matches!(stroke.key.as_str(), "left" | "right" | "up" | "down" | "escape");
+        if leaves && !typing && !matches!(view, View::Hello | View::Find) {
+            window.focus(&self.focus, cx);
+        }
         match (view, stroke.key.as_str()) {
             (View::Hello, "enter") => self.hello_enter(window, cx),
             (View::Hello, "escape") => self.hello_back(window, cx),
@@ -1072,11 +1115,17 @@ impl Screen {
                     return;
                 }
             }
-            (View::Home, "escape") if open && self.state.page == Page::Person => self.back_up(cx),
+            (View::Home, "escape") if open && (self.state.page == Page::Person || self.state.page.is_dated()) => {
+                self.back_up(cx);
+            }
             (View::Home, "escape") if open && self.state.page == Page::Requests && self.leave_request(window, cx) => {}
             (View::Home, "escape") if open && self.leave_wall(window, cx) => {}
             (View::Home, "escape") if open && self.local.matching.is_some() => self.leave_match(window, cx),
             (View::Home, "enter") if typing && self.local.matching.is_some() => self.take_match(0, window, cx),
+            (View::Home, "escape" | "enter") if self.typing_key(window, cx) => match stroke.key.as_str() {
+                "enter" => self.take_key(window, cx),
+                _ => window.focus(&self.focus, cx),
+            },
             (View::Home, "escape") => self.close(window, cx),
             (View::Home, "enter" | "down") if typing && self.state.page == Page::Requests => {
                 window.focus(&self.focus, cx);
@@ -1099,6 +1148,11 @@ impl Screen {
             }
             (View::Home, "right" | "left" | "down" | "up" | "enter") if self.state.page == Page::Requests => {
                 self.requests_key(&stroke.key, window, cx);
+            }
+            (View::Home, "right" | "left" | "down" | "up" | "enter" | "pageup" | "pagedown")
+                if open && self.state.page.is_dated() =>
+            {
+                self.days_key(&stroke.key, window, cx);
             }
             (View::Home, key @ ("right" | "left" | "down" | "up" | "enter"))
                 if self.walks() && self.walk_page(key, window, cx) => {}
@@ -1216,7 +1270,9 @@ impl Render for Screen {
         let still = self.title_in.done(600)
             && self.page_in.done(1300)
             && shown.iter().all(|e| e.done(1000))
-            && !self.browse.entering();
+            && !self.browse.entering()
+            && !self.calendar.days.entering()
+            && !self.history.days.entering();
         let entering = !reduced && !still;
         if moving || entering {
             window.request_animation_frame();
@@ -1271,7 +1327,7 @@ impl Render for Screen {
             .children(self.find_panel(window, cx))
             .children(self.notice(window, cx))
             .children(self.hello_panel(window, cx))
-            .children(meter::probe(started));
+            .children(meter::probe(started, !self.library.titles.is_empty()));
         ui::art::end_frame(window, cx);
         ui::line::start_frame(cx);
         root

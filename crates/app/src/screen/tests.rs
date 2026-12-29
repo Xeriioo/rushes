@@ -15,6 +15,7 @@ use super::*;
 use crate::backend::{Account, Session, Who};
 use crate::settings::Show;
 
+mod dated;
 mod player;
 
 const PROFILE: &str = "pr-camille";
@@ -492,6 +493,12 @@ fn the_account_can_be_left(cx: &mut TestAppContext) {
     assert!(w.get(|s| s.left.is_none()), "the next viewer would start where this one stopped");
     assert!(!w.root.join("session.json").exists());
     assert!(w.wait.block_on(w.client.profiles()).is_err(), "the session still works");
+    // A video opened from elsewhere does not wait for a server, and does not choose to do without.
+    let nowhere = w.root.join("nowhere.mkv");
+    w.screen.update_in(w.cx, |s, window, cx| s.open_paths(&[nowhere], window, cx));
+    w.at(View::Home, false, Page::Home);
+    w.until("the question comes back", |s| s.state.view == View::Hello);
+    assert!(!w.root.join("data/account.json").exists() && !w.root.join("account.json").exists());
 }
 
 #[gpui::test]
@@ -590,3 +597,27 @@ fn the_arrows_reach_every_picture(cx: &mut TestAppContext) {
     w.at(View::Home, true, Page::Films);
     assert_eq!(w.get(Screen::place), crate::pad::Place::Library { corner: false });
 }
+
+#[gpui::test]
+fn tab_reaches_the_controls_and_the_arrows_give_the_keyboard_back(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    w.keys("ctrl-pagedown");
+    w.at(View::Home, true, Page::Films);
+    w.keys("ctrl-pageup");
+    w.at(View::Home, false, Page::Home);
+    // Every stop is on screen, and going round comes back to the first.
+    let focused = |w: &mut Walk| w.cx.update(|window, cx| window.focused(cx));
+    w.keys("tab");
+    let first = focused(&mut w);
+    assert!(first.is_some());
+    let round = (1..80).find(|_| {
+        w.keys("tab");
+        focused(&mut w) == first
+    });
+    assert!(round.is_some_and(|n| n >= RAIL_STOPS), "{round:?}");
+    w.keys("shift-tab right");
+    assert!(w.screen.update_in(w.cx, |s, window, _| s.focus.is_focused(window)));
+}
+
+/// The entries of the rail.
+const RAIL_STOPS: usize = 8;

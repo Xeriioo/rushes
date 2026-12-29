@@ -15,6 +15,7 @@ use super::Screen;
 use super::parts::RAIL;
 use crate::i18n::tr;
 use crate::layout::{FIND_INPUT, FIND_ROW, FIND_TOP, FIND_W};
+use crate::meter;
 use crate::state::{Page, View};
 
 /// The picture follows after this long on a title.
@@ -29,6 +30,8 @@ enum What {
     Title(usize),
     Person(String),
     Page(usize),
+    /// One that is not in the rail.
+    Dated(Page),
     Theme,
     Profile,
     /// Nothing here has this name: it can be asked for.
@@ -164,6 +167,7 @@ impl Screen {
     }
 
     fn list_hits(&mut self, query: &str) {
+        let since = std::time::Instant::now();
         let q = fold(query);
         let titles = &self.library.titles;
         let found: Vec<usize> = if q.is_empty() {
@@ -204,6 +208,9 @@ impl Screen {
             .skip(1)
             .map(|(i, &(icon, fr, en))| plain(What::Page(i), tr(fr, en), tr("Page", "Page"), icon))
             .collect();
+        let page = tr("Page", "Page");
+        actions.push(plain(What::Dated(Page::Calendar), tr("Calendrier", "Calendar"), page, "calendar"));
+        actions.push(plain(What::Dated(Page::History), tr("Historique", "History"), page, "history"));
         let action = tr("Action", "Action");
         actions.push(plain(What::Theme, tr("Clair ou sombre", "Light or dark"), action, "gear"));
         if self.client().is_some() {
@@ -219,6 +226,7 @@ impl Screen {
         let chosen = self.find.hits.get(self.find.at).map(|h| h.what.clone()).filter(|_| self.find.at > 0);
         self.find.at = chosen.and_then(|c| hits.iter().position(|h| h.what == c)).unwrap_or(0);
         self.find.hits = hits;
+        meter::took("search", since);
     }
 
     fn follow_hit(&mut self, cx: &mut Context<Self>) {
@@ -273,6 +281,7 @@ impl Screen {
                 }
             }
             What::Page(i) => self.go(Page::from_tab(i), window, cx),
+            What::Dated(page) => self.open_dated(page, window, cx),
             What::Theme => self.set(|s| s.light = !s.light, window, cx),
             What::Profile => self.change_profile(window, cx),
             What::Request => self.search_requests(&query, window, cx),

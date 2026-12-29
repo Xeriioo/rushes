@@ -6,7 +6,7 @@ use library::db::Mark;
 use ui::anim::use_spring;
 use ui::spring::Tune;
 use ui::theme::{Type, over, theme};
-use ui::{Button, Look, Stars, art, icon};
+use ui::{Button, Look, Paragraph, Stars, art, icon};
 
 use super::Screen;
 use crate::data;
@@ -46,7 +46,7 @@ impl Screen {
             // Over the open page there is room for one line.
             None => {
                 let lines = if self.state.view == View::Title && self.state.open { 1 } else { 3 };
-                div().w(px(760.)).display().line_clamp(lines).child(film.title.clone())
+                div().display().child(Paragraph::new(film.title.clone(), 760.).lines(lines))
             }
         };
         let at_home = !matches!(self.state.view, View::Title | View::Play | View::End);
@@ -140,9 +140,7 @@ impl Screen {
                             .opacity(m.overview.alpha())
                             .body(15.5)
                             .line_height(px(23.25))
-                            .line_clamp(3)
-                            .text_ellipsis()
-                            .child(film.overview.clone()),
+                            .child(Paragraph::new(film.overview.clone(), 560.).lines(3)),
                     )
                     .children(ratings.map(|ratings| {
                         div().absolute().top(px(31.)).opacity(second * (2. * around - 1.).max(0.)).child(ratings)
@@ -218,6 +216,8 @@ impl Screen {
             Page::Requests if page > 0.02 => Some(self.requests_page(page, window, cx)),
             Page::Films | Page::Series if page > 0.02 => Some(self.browse_page(page, window, cx)),
             Page::Person if page > 0.02 => Some(self.person_page(page, window, cx)),
+            Page::Calendar if page > 0.02 => Some(self.calendar_page(page, window, cx)),
+            Page::History if page > 0.02 => Some(self.history_page(page, window, cx)),
             _ => None,
         };
         let low = self.title_low(cx);
@@ -343,6 +343,9 @@ impl Screen {
                     .debug_selector(|| format!("rail-{i}"))
                     .role(gpui::accesskit::Role::Button)
                     .aria_label(tr(fr, en).to_owned())
+                    .tab_index(0)
+                    .rounded(px(11.))
+                    .focus_visible(|s| s.border_2().border_color(t.muted).pl(px(10.)))
                     .group("rail")
                     .absolute()
                     .left(px(7.))

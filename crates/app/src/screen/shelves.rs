@@ -10,12 +10,13 @@ use library::{Art, Title};
 use ui::anim::use_spring;
 use ui::spring::Tune;
 use ui::theme::{Type, theme};
-use ui::{Button, Caption, Look, Tile, art};
+use ui::{Button, Caption, Look, Paragraph, Tile, art};
 
 use super::Screen;
 use crate::data;
 use crate::i18n::tr;
 use crate::layout::RIGHT;
+use crate::state::Page;
 
 /// Height of the heading of a line, with what separates it from the pictures.
 pub(super) const HEAD: f32 = 42.;
@@ -55,8 +56,13 @@ pub(super) struct Line<'a> {
     pub name: String,
     pub titles: &'a [usize],
     pub size: Size,
-    /// The wall with all of them.
-    pub all: Option<Only>,
+    /// Where all of them are.
+    pub all: Option<All>,
+}
+
+pub(super) enum All {
+    Wall(Only),
+    History,
 }
 
 impl Screen {
@@ -77,7 +83,7 @@ impl Screen {
         name: String,
         count: usize,
         width: f32,
-        all: Option<Only>,
+        all: Option<All>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let fg = theme(cx).fg;
@@ -99,12 +105,17 @@ impl Screen {
             .items_center()
             .gap(px(4.))
             .child(div().section().text_color(fg).truncate().child(name))
-            .children(all.map(|only| {
-                let label = tr("Tout voir", "See all");
-                Button::new(gpui::SharedString::from(format!("{id}-all")), Look::Bare)
-                    .small()
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_wall(only.clone(), window, cx)))
+            .children(all.map(|all| {
+                let label = match all {
+                    All::Wall(_) => tr("Tout voir", "See all"),
+                    All::History => tr("Historique", "History"),
+                };
+                Button::new(gpui::SharedString::from(format!("{id}-all")), Look::Bare).small().label(label).on_click(
+                    cx.listener(move |this, _, window, cx| match &all {
+                        All::Wall(only) => this.open_wall(only.clone(), window, cx),
+                        All::History => this.open_dated(Page::History, window, cx),
+                    }),
+                )
             }))
             .child(div().flex_1())
             .when(max > 0., |d| {
@@ -257,7 +268,7 @@ impl Screen {
             // Without artwork the title says what it is.
             .when(missing && !wide, |d| {
                 let name = div().absolute().top_0().left_0().w(px(w)).h(px(h)).p(px(12.));
-                d.child(name.medium(14.).text_color(t.muted).child(film.title.clone()))
+                d.child(name.medium(14.).text_color(t.muted).child(Paragraph::new(film.title.clone(), w - 24.)))
             })
             .into_any_element()
     }

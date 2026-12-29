@@ -71,10 +71,10 @@ impl Page {
     }
 }
 
-struct Line {
-    name: SharedString,
-    note: Option<SharedString>,
-    control: Option<AnyElement>,
+pub(super) struct Line {
+    pub name: SharedString,
+    pub note: Option<SharedString>,
+    pub control: Option<AnyElement>,
 }
 
 type Change = fn(&mut Settings, usize);
@@ -463,7 +463,8 @@ impl Screen {
                 .label(tr("Se connecter", "Sign in"))
                 .on_click(cx.listener(|this, _, window, cx| this.greet(Step::Server, window, cx)));
             let note = tr("Aucun serveur", "No server").into();
-            return vec![Line { name: "Silo".into(), note: Some(note), control: Some(connect.into_any_element()) }];
+            let silo = Line { name: "Silo".into(), note: Some(note), control: Some(connect.into_any_element()) };
+            return vec![silo, self.key_line(cx)];
         };
         let state = if self.offline { tr("Ne répond pas", "Not answering") } else { tr("Connecté", "Connected") };
         let leave = Button::new("sign-out", Look::Tile)
@@ -532,7 +533,11 @@ type Words = (&'static str, &'static str);
 /// What keys do, and which ones.
 pub(super) type Shortcut = (Words, &'static [Words]);
 
-const EVERYWHERE: [Shortcut; 1] = [(("Rechercher partout", "Search everywhere"), &[("Ctrl", "Ctrl"), ("K", "K")])];
+const EVERYWHERE: [Shortcut; 3] = [
+    (("Rechercher partout", "Search everywhere"), &[("Ctrl", "Ctrl"), ("K", "K")]),
+    (("Page précédente", "Previous page"), &[("Ctrl", "Ctrl"), ("Page ↑", "Page Up")]),
+    (("Page suivante", "Next page"), &[("Ctrl", "Ctrl"), ("Page ↓", "Page Down")]),
+];
 
 /// The keys of the player.
 pub(super) const FILM_KEYS: [Shortcut; 17] = [

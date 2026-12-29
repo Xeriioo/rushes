@@ -2,6 +2,7 @@
 //! touches a file of the user: "Retirer" on a folder stops listing it, and on a copy deletes what the app downloaded.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -17,11 +18,12 @@ use ui::{Button, Look, Segments, TextField, art, icon};
 
 use super::Screen;
 use super::film::What;
+use super::hello::Step;
 use crate::data;
 use crate::files::{Ask, file_name};
 use crate::i18n::{count, tr};
 use crate::layout::{LEFT, PC_FOLDER, PC_HEAD, PC_HIT, PC_NAME, PC_ROW, PC_TOP, RIGHT};
-use crate::state::Page as Open;
+use crate::state::{Page as Open, View};
 
 /// After the last letter, before the server is asked.
 const TYPING: Duration = Duration::from_millis(300);
@@ -165,7 +167,18 @@ impl Screen {
         if !folders.is_empty() {
             self.add_folders(folders, window, cx);
         }
-        if let Some(backend) = self.backend.as_ref().filter(|_| !files.is_empty()) {
+        if files.is_empty() {
+            return;
+        }
+        // Somebody who opens a video wants to see it: which server comes after the film.
+        if self.state.view == View::Hello
+            && let Some(backend) = self.backend.as_mut().filter(|b| b.account.is_none())
+        {
+            backend.pass_through();
+            self.arrive(cx);
+            self.hello.ended = Some(Step::Server);
+        }
+        if let Some(backend) = &self.backend {
             backend.ask_pc(Ask::Open(files));
         }
     }
@@ -290,6 +303,9 @@ impl Screen {
         let query = self.local.field.read(cx).text().trim().to_owned();
         self.list_matches(&query, Vec::new());
         cx.notify();
+        if let Some(tmdb) = self.key.tmdb.clone().filter(|_| !query.is_empty()) {
+            return self.ask_tmdb(tmdb, query, cx);
+        }
         let Some(client) = self.client().filter(|_| !query.is_empty() && !self.offline) else {
             self.local.asking = Task::ready(());
             return;
@@ -321,6 +337,33 @@ impl Screen {
                 this.list_matches(&query, works);
                 cx.notify();
             });
+        });
+    }
+
+    /// The same question without a server: films and series are two of them.
+    fn ask_tmdb(&mut self, tmdb: Arc<pc::Tmdb>, query: String, cx: &mut Context<Self>) {
+        self.local.asking = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TYPING).await;
+            let asked = query.clone();
+            let work = async move {
+                let films = tmdb.search(pc::Kind::Film, &asked, None).await?;
+                let series = tmdb.search(pc::Kind::Series, &asked, None).await?;
+                // The best of each first.
+                let count = films.len().max(series.len());
+                let (mut films, mut series) = (films.into_iter(), series.into_iter());
+                Ok::<_, pc::tmdb::Error>((0..count).flat_map(|_| [films.next(), series.next()]).flatten().collect())
+            };
+            let Ok(Some(answer)) = this.update(cx, |this, _| Some(this.backend.as_ref()?.run(work))) else { return };
+            match answer.await {
+                Some(Ok(works)) => {
+                    _ = this.update(cx, |this, cx| {
+                        this.list_matches(&query, works);
+                        cx.notify();
+                    });
+                }
+                Some(Err(error)) => log::debug!("no titles from TMDB: {error}"),
+                None => {}
+            }
         });
     }
 
@@ -524,6 +567,7 @@ impl Screen {
                 let group = SharedString::from(format!("folder-{k}"));
                 let remove = Button::new(("remove-folder", k), Look::Bare)
                     .small()
+                    .shy(group.clone())
                     .label(tr("Retirer", "Remove"))
                     .on_click(cx.listener(move |this, _, window, cx| this.remove_folder(k, window, cx)));
                 let line = div()
@@ -538,7 +582,7 @@ impl Screen {
                     .gap(px(12.))
                     .child(icon("folder", 18., t.muted))
                     .child(div().mono(13.).truncate().text_color(t.muted).child(folder.display().to_string()))
-                    .child(div().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(remove));
+                    .child(remove);
                 lines.push(line.into_any_element());
             }
             y += PC_FOLDER;
@@ -591,18 +635,21 @@ impl Screen {
             (true, _) => tr("Associer", "Match"),
             _ => tr("Corriger", "Correct"),
         };
+        // A file that is known only needs it when it is wrong.
+        let quiet = !unknown && !open;
         let change = Button::new(("match", k), Look::Tile)
             .small()
             .label(label)
+            .when(quiet, |b| b.shy(group.clone()))
             .on_click(cx.listener(move |this, _, window, cx| this.match_file(&matched, window, cx)));
-        // A file that is known only needs it when it is wrong.
-        let quiet = !unknown && !open;
         div()
             .id(("file", k))
             .debug_selector(|| format!("file-{k}"))
-            .group(group.clone())
+            .group(group)
             .role(gpui::accesskit::Role::Button)
             .aria_label(name.clone())
+            .tab_index(0)
+            .focus_visible(|s| s.border_color(t.muted))
             .absolute()
             .top(px(top))
             .left_0()
@@ -619,15 +666,7 @@ impl Screen {
             .child(div().w(gpui::relative(PC_NAME)).flex_none().medium(15.).truncate().text_color(t.fg).child(name))
             .child(div().flex_1().min_w_0().mono(13.).truncate().text_color(t.muted).child(row.file.clone()))
             .child(div().flex_none().mono(13.).text_color(t.muted).child(long))
-            .child(
-                div()
-                    .w(px(120.))
-                    .flex_none()
-                    .flex()
-                    .justify_end()
-                    .when(quiet, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
-                    .child(change),
-            )
+            .child(div().w(px(120.)).flex_none().flex().justify_end().child(change))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if !this.dragged() {
                     this.open_file(&path, window, cx);
@@ -667,6 +706,8 @@ impl Screen {
                 .items_center()
                 .gap(px(12.))
                 .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.bg(t.raised))
                 .hover(|s| s.bg(t.raised))
                 .child(div().flex_1().min_w_0().medium(14.5).truncate().text_color(t.fg).child(hit.name.clone()))
                 .child(div().flex_none().body(13.5).text_color(t.muted).child(hit.note.clone()))

@@ -26,6 +26,7 @@ use crate::engine::Engine;
 use crate::i18n::tr;
 use crate::knob::{self, DELAY, Knob};
 use crate::layout::{self, Box2};
+use crate::meter;
 use crate::play::{self, Load, Order, Place, Refusal, Told};
 use crate::settings::Sight;
 use crate::state::{State, Tab, View};
@@ -150,6 +151,7 @@ pub(super) struct Playing {
     /// The last picture that is not of this film, and when the first one of it came.
     before: u64,
     shown: Option<Instant>,
+    asked: Instant,
     /// When the film last went on.
     moved: Instant,
     /// Position the last attempt to take it back started from.
@@ -275,6 +277,7 @@ impl Playing {
             settled: false,
             before: 0,
             shown: None,
+            asked: Instant::now(),
             moved: Instant::now(),
             tries: (0, 0.),
             waiting: false,
@@ -772,6 +775,7 @@ impl Screen {
             let picture = playing.engine.as_ref().and_then(|e| e.film()).and_then(|f| f.picture());
             if picture.is_some_and(|p| p.sequence() > playing.before) {
                 playing.shown = Some(Instant::now());
+                meter::took("first image", playing.asked);
             }
         }
         cx.notify();

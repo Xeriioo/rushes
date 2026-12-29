@@ -3,6 +3,7 @@
 mod backend;
 mod data;
 mod desktop;
+mod diary;
 mod engine;
 mod files;
 mod i18n;
@@ -30,6 +31,7 @@ pub const NAME: &str = "Rushes";
 pub const APP_ID: &str = "io.github.xeriioo.Rushes";
 
 fn main() {
+    _ = meter::START.set(std::time::Instant::now());
     env_logger::init();
     // A relative name is one of the folder the app was started from.
     let files: Vec<PathBuf> = std::env::args_os().skip(1).filter_map(|file| std::path::absolute(file).ok()).collect();

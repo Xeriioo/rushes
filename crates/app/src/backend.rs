@@ -60,6 +60,8 @@ pub enum News {
     /// The video files of this PC.
     Files(Vec<pc::Video>),
     Scanning(bool),
+    /// None of the files opened from elsewhere can be read.
+    Unopened,
     /// A file that was opened from elsewhere is in the library now.
     Opened(PathBuf),
 }
@@ -434,10 +436,18 @@ impl Backend {
         self.open_database();
     }
 
+    /// The files of this PC for the time of a film: nobody chose yet, and nothing is written down.
+    pub fn pass_through(&mut self) {
+        self.account = Some(Account::default());
+        self.open_database();
+    }
+
     /// Only the files of this PC from now on.
     pub fn leave_server(&mut self) {
         self.stop();
         self.set_client(None);
+        // It may only have been for a film until now.
+        self.account = None;
         self.enter(Account::default(), None);
     }
 
@@ -805,6 +815,12 @@ impl Images {
     async fn fetch(&self, address: &Remote) -> Result<Vec<u8>, artwork::Error> {
         let file = self.dir.join(file_name(address.path()));
         let client = self.client.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // Without a server, there are the posters of the files of this PC, which anybody may read.
+        let alone = || {
+            let host = Url::parse(&silo::requests::posters()).ok().filter(|_| address.0.starts_with("http"))?;
+            Client::new(host, None, None, || {}).ok()
+        };
+        let client = client.or_else(alone);
         let bytes = client.ok_or(artwork::Error::Missing)?.image(&address.0).await.map_err(|error| {
             log::debug!("image: {error}");
             artwork::Error::Missing

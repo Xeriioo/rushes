@@ -90,6 +90,8 @@ impl Screen {
             .rounded(px(b.r))
             .overflow_hidden()
             .bg(gpui::black())
+            .tab_index(0)
+            .focus_visible(|s| s.border_2().border_color(over::text()))
             .cursor(CursorStyle::PointingHand)
             .children(film)
             .child(line)

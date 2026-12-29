@@ -14,7 +14,7 @@ use library::sheet::{Episode, Person, SeasonState};
 use library::{Art, Sheet, Title, sync};
 use silo::types::MediaRequestCreate;
 use ui::theme::{Type, theme};
-use ui::{Button, Caption, Look, Segments, Tile, art};
+use ui::{Button, Caption, Look, Paragraph, Segments, Tile, art};
 
 use super::shelves::{Line, Size};
 use super::{Screen, requests};
@@ -35,6 +35,8 @@ pub(super) struct Open {
     /// What the cards show, to tell when they change.
     cards: (String, Option<Tab>, u32),
     pub person: Person,
+    /// The episode it was opened for, until its card is there.
+    pub aim: Option<String>,
     /// Something of it plays as soon as its episodes are known.
     pub play: bool,
     /// The strip was opened over the film: it only has scenes, even while it leaves.
@@ -203,10 +205,23 @@ impl Screen {
                 self.state.tx = (at as f32 - 1.) * step;
             }
         }
+        let aimed = |id: &String| self.episodes().position(|e| e.id == *id).filter(|_| series);
+        if let Some(k) = self.page.aim.as_ref().and_then(aimed) {
+            self.page.aim = None;
+            self.state.hot_card = Some(k);
+            self.state.tx = (k as f32 - 1.) * layout::card_step(false);
+        }
         self.state.strip = strip;
         if self.page.ready || count > 0 {
             self.state.tx = self.state.tx.clamp(0., layout::cards_max(strip, f));
         }
+    }
+
+    /// The title was opened for one of its episodes.
+    pub(super) fn show_episode(&mut self, season: u32, episode: String, cx: &mut Context<Self>) {
+        self.state.season = Some(season);
+        self.page.aim = Some(episode);
+        self.changed(cx);
     }
 
     pub(super) fn scroll_cards(&mut self, by: f32, cx: &mut Context<Self>) {
@@ -584,6 +599,9 @@ impl Screen {
                     .relative()
                     .w(px(layout::MEMBER_W))
                     .h(px(FACE_H))
+                    .rounded(px(12.))
+                    .tab_index(0)
+                    .focus_visible(|s| s.bg(t.raised))
                     .cursor_pointer()
                     .child(face(member, 0., 0., 1., window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -625,6 +643,11 @@ impl Screen {
                     .items_baseline()
                     .gap(px(10.))
                     .cursor_pointer()
+                    .tab_index(0)
+                    .role(gpui::accesskit::Role::Button)
+                    .aria_label(c.name.clone())
+                    .rounded(px(8.))
+                    .focus_visible(|s| s.bg(t.raised))
                     .group("within")
                     .child(
                         div()
@@ -678,14 +701,20 @@ impl Screen {
     fn about(&self, film: &Title, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let tagline = Some(self.page.sheet.tagline.clone()).filter(|text| !text.is_empty());
+        let wide = (self.motion.frame.content() - layout::ABOUT_FACTS - 60.).min(680.);
         let story = div()
-            .flex_1()
-            .min_w_0()
-            .max_w(px(680.))
+            .flex_none()
+            .w(px(wide))
             .children(tagline.map(|text| {
                 div().mb(px(10.)).heading(21., "Geist T25").line_height(px(28.)).text_color(t.fg).child(text)
             }))
-            .child(div().body(15.5).line_height(px(25.)).text_color(t.fg).child(film.overview.clone()));
+            .child(
+                div()
+                    .body(15.5)
+                    .line_height(px(25.))
+                    .text_color(t.fg)
+                    .child(Paragraph::new(film.overview.clone(), wide)),
+            );
         let facts = data::about(film, &self.page.sheet).into_iter().map(|(name, value)| {
             div()
                 .flex()
@@ -693,7 +722,13 @@ impl Screen {
                 .child(div().flex_none().w(px(120.)).body(14.5).text_color(t.muted).child(name))
                 .child(div().flex_1().min_w_0().medium(14.5).text_color(t.fg).child(value))
         });
-        let facts = div().flex_none().w(px(420.)).flex().flex_col().gap(px(7.)).children(facts.collect::<Vec<_>>());
+        let facts = div()
+            .flex_none()
+            .w(px(layout::ABOUT_FACTS))
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .children(facts.collect::<Vec<_>>());
         div().flex().justify_between().gap(px(60.)).child(story).child(facts).into_any_element()
     }
 
@@ -937,7 +972,11 @@ fn face(
                 .top(px(4.))
                 .w(px(layout::MEMBER_W - FACE_W - 12.))
                 .child(
-                    div().medium(14.).line_height(px(17.5)).text_color(t.fg).line_clamp(2).child(member.name.clone()),
+                    div()
+                        .medium(14.)
+                        .line_height(px(17.5))
+                        .text_color(t.fg)
+                        .child(Paragraph::new(member.name.clone(), layout::MEMBER_W - FACE_W - 12.).lines(2)),
                 )
                 .child(
                     div()
@@ -945,8 +984,7 @@ fn face(
                         .body(13.)
                         .line_height(px(17.))
                         .text_color(t.muted)
-                        .line_clamp(3)
-                        .child(member.role.clone()),
+                        .child(Paragraph::new(member.role.clone(), layout::MEMBER_W - FACE_W - 12.).lines(3)),
                 ),
         )
         .into_any_element()
