@@ -79,7 +79,24 @@ fn watch_version(app: &App, node: Node<'_>) -> Option<Value> {
     version["intro"] = intro.unwrap_or_default();
     version["credits"] = credits.unwrap_or_default();
     version["trickplay_available"] = json!(has_trickplay(node));
+    // The catalog counts in kilobits, the player in bits.
+    version["bitrate"] = json!(version["bitrate"].as_u64().unwrap_or(0) * 1000);
     Some(compact(version))
+}
+
+/// The smaller file of the same film.
+fn small_version(node: Node<'_>, first: &Value) -> Option<Value> {
+    let mut version = first.clone();
+    version["file_id"] = json!(node.small_file_id()?);
+    version["resolution"] = json!("1080p");
+    version["codec_video"] = json!("h264");
+    version["bitrate"] = json!(first["bitrate"].as_u64().unwrap_or(0) / 4);
+    version["file_size"] = json!(first["file_size"].as_u64().unwrap_or(0) / 4);
+    version["trickplay_available"] = json!(false);
+    for (field, value) in [("width", 1920), ("height", 1080)] {
+        version["video_tracks"][0][field] = json!(value);
+    }
+    Some(version)
 }
 
 async fn watch(
@@ -92,7 +109,8 @@ async fn watch(
     let node = find_for(&app, viewer.child, &id)?;
     let data = viewer.profile.as_deref().map(|p| app.store().profile(p).clone()).unwrap_or_default();
     let mut detail = card::detail(&app, &data, node, sizes);
-    let versions: Vec<Value> = watch_version(&app, node).into_iter().collect();
+    let mut versions: Vec<Value> = watch_version(&app, node).into_iter().collect();
+    versions.extend(versions.first().and_then(|first| small_version(node, first)));
     let mut out = Map::new();
     for key in [
         "content_id",

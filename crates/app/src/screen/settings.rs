@@ -10,17 +10,18 @@ use serde_json::Value;
 use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
 use silo::types::EffectiveSettingValue;
 use ui::anim::{Entrance, use_spring};
-use ui::controls::text_width;
 use ui::spring::Tune;
-use ui::theme::{MONO, SANS, Type, over, theme};
+use ui::theme::{MONO, Type, theme};
 use ui::{Button, Look, Segments, Theme, Toggle};
 
 use super::Screen;
 use super::hello::{Step, host};
+use super::knobs::On;
 use crate::data::{capital, language};
 use crate::i18n::tr;
+use crate::knob::{Knob, PICTURE, STYLE};
 use crate::layout::{LEFT, SETTINGS_LEFT, SETTINGS_ROW, SETTINGS_TAB, SETTINGS_W};
-use crate::settings::{NEXT, Settings, Show};
+use crate::settings::{NEXT, Settings, Show, Sight};
 
 const SECTIONS: [(&str, &str); 7] = [
     ("Lecture", "Playback"),
@@ -33,6 +34,8 @@ const SECTIONS: [(&str, &str); 7] = [
 ];
 pub(super) const SOUND: usize = 2;
 pub(crate) const SUBTITLES: usize = 3;
+/// Between the output of the sound and its language.
+const HEARING: [Knob; 4] = [Knob::Raw, Knob::Night, Knob::Voices, Knob::AudioDelay];
 /// Longest choice shown on one line.
 const CHOICE_W: f32 = 520.;
 
@@ -41,7 +44,7 @@ pub(super) struct Page {
     /// Writes one after the other: an old one must not land last.
     saving: Task<()>,
     /// Outputs of the sound, once read.
-    outputs: Vec<AudioDevice>,
+    pub outputs: Vec<AudioDevice>,
     /// Changes on their way to the server, and what is wanted in the end. What it says meanwhile is older.
     pub habits: HashMap<&'static str, Value>,
     /// When the last of them ended.
@@ -109,6 +112,7 @@ impl Screen {
         change(&mut self.settings);
         self.dress(window, cx);
         self.state.fill = self.settings.fill;
+        self.dress_film();
         self.save_settings(cx);
         self.changed(cx);
     }
@@ -135,8 +139,12 @@ impl Screen {
         self.changed(cx);
     }
 
-    fn read_outputs(&mut self, cx: &mut Context<Self>) {
-        let read = cx.background_executor().spawn(async {
+    pub(super) fn read_outputs(&mut self, cx: &mut Context<Self>) {
+        let running = self.outputs();
+        let read = cx.background_executor().spawn(async move {
+            if let Some(outputs) = running {
+                return outputs.list();
+            }
             let (player, _events) = Player::new(PlayerConfig::default(), player::Backend::Headless)?;
             player.outputs().list()
         });
@@ -221,12 +229,13 @@ impl Screen {
     /// Height of the open section, in the page.
     pub(super) fn settings_height(&self) -> f32 {
         let lines = match self.state.section {
-            0 | SUBTITLES => 4,
-            1 => 1,
-            SOUND => 3 + if self.outputs_fit() { 1 } else { self.settings_page.outputs.len() + 2 },
+            0 => 5,
+            1 => PICTURE.len(),
+            SUBTITLES => 1 + STYLE.iter().filter(|k| k.useful(&self.settings)).count(),
+            SOUND => HEARING.len() + 1 + if self.outputs_fit() { 1 } else { self.settings_page.outputs.len() + 2 },
             4 => 2,
             5 => 3,
-            _ => SHORTCUTS.len(),
+            _ => EVERYWHERE.len() + FILM_KEYS.len(),
         };
         let nav = 30. + SETTINGS_TAB * SECTIONS.len() as f32;
         nav.max(24. + SETTINGS_ROW * lines as f32) + 24.
@@ -329,6 +338,7 @@ impl Screen {
                         tr("Épisode suivant", "Next episode"),
                         self.choice("next", next, at, |s, k| s.next = NEXT[k.min(2)], cx),
                     ),
+                    self.knob_line(Knob::Quality, cx),
                     Line {
                         note: Some(
                             tr("Le film tourne sans le son derrière la page", "The film runs behind the page, silent")
@@ -338,16 +348,9 @@ impl Screen {
                     },
                 ]
             }
-            1 => {
-                let bars = [tr("Garder", "Keep"), tr("Remplir", "Fill")];
-                let choice = self.choice("bars", bars, s.fill as usize, |s, k| s.fill = k > 0, cx);
-                vec![line(tr("Bandes noires", "Black bars"), choice)]
-            }
+            1 => PICTURE.map(|knob| self.knob_line(knob, cx)).into(),
             SOUND => self.sound_lines(cx),
             SUBTITLES => {
-                let sizes = [tr("Petite", "Small"), tr("Moyenne", "Medium"), tr("Grande", "Large")];
-                let backs = [tr("Aucun", "None"), tr("Noir", "Black")];
-                let colors = [tr("Blanc", "White"), tr("Jaune", "Yellow")];
                 let shows = [tr("Jamais", "Never"), tr("Si étranger", "If foreign"), tr("Toujours", "Always")];
                 let show = Show::ALL.iter().position(|w| *w == s.subtitles).unwrap_or(1);
                 let screen = cx.entity().downgrade();
@@ -357,29 +360,9 @@ impl Screen {
                         this.set_habit(SUBTITLE_MODE, show.mode().into(), window, cx);
                     });
                 });
-                vec![
-                    line(
-                        tr("Taille", "Size"),
-                        self.choice("sub-size", sizes, s.subtitle_size, |s, k| s.subtitle_size = k, cx),
-                    ),
-                    line(
-                        tr("Fond", "Background"),
-                        self.choice("sub-back", backs, s.subtitle_box as usize, |s, k| s.subtitle_box = k > 0, cx),
-                    ),
-                    line(
-                        tr("Couleur", "Colour"),
-                        self.choice(
-                            "sub-color",
-                            colors,
-                            s.subtitle_yellow as usize,
-                            |s, k| {
-                                s.subtitle_yellow = k > 0;
-                            },
-                            cx,
-                        ),
-                    ),
-                    line(tr("Afficher", "Show"), shows.into_any_element()),
-                ]
+                let mut lines = vec![line(tr("Afficher", "Show"), shows.into_any_element())];
+                lines.extend(STYLE.into_iter().filter(|k| k.useful(s)).map(|knob| self.knob_line(knob, cx)));
+                lines
             }
             4 => self.account_lines(cx),
             5 => {
@@ -408,29 +391,7 @@ impl Screen {
     fn sound_lines(&self, cx: &mut Context<Self>) -> Vec<Line> {
         let s = &self.settings;
         let mut lines = self.output_lines(cx);
-        let raw = tr("Envoyer le son tel quel à l’ampli", "Send the sound untouched to the amplifier");
-        // The night mode needs the sound decoded: one or the other.
-        lines.push(self.toggle(
-            raw,
-            s.passthrough,
-            |s, on| {
-                s.passthrough = on > 0;
-                s.night &= !s.passthrough;
-            },
-            cx,
-        ));
-        lines.push(Line {
-            note: Some(tr("Voix plus fortes, explosions plus douces", "Louder voices, softer explosions").into()),
-            ..self.toggle(
-                tr("Mode nuit", "Night mode"),
-                s.night,
-                |s, on| {
-                    s.night = on > 0;
-                    s.passthrough &= !s.night;
-                },
-                cx,
-            )
-        });
+        lines.extend(HEARING.map(|knob| self.knob_line(knob, cx)));
         let mine = tr("fr", "en");
         let mut codes: Vec<Option<String>> = vec![None, Some(mine.to_owned())];
         if let Some(chosen) = s.audio.as_ref().filter(|a| language(a) != language(mine)) {
@@ -524,6 +485,10 @@ impl Screen {
         ]
     }
 
+    fn knob_line(&self, knob: Knob, cx: &mut Context<Self>) -> Line {
+        Line { name: knob.name().into(), note: None, control: Some(self.knob(knob, On::Page, cx)) }
+    }
+
     fn toggle(&self, name: &'static str, on: bool, change: Change, cx: &mut Context<Self>) -> Line {
         let screen = cx.entity().downgrade();
         let control = Toggle::new(name, name, on, move |on, window, cx| {
@@ -547,77 +512,70 @@ impl Screen {
         choice.into_any_element()
     }
 
-    /// A line of dialogue on the picture, as the settings of the subtitles make it.
+    /// A line of dialogue on the picture, as the settings of the subtitles make it. What is left of the picture above the
+    /// drawer stands for the film: the line is as far from its bottom as it will be.
     pub(super) fn sample(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let opacity = self.motion.sample.alpha();
         if opacity < 0.02 {
             return None;
         }
-        let size = use_spring("sample-size", self.settings.subtitle_px(), Tune::PANEL, window, cx);
-        let boxed = self.settings.subtitle_box;
-        let back = use_spring("sample-back", if boxed { 0.8 } else { 0. }, Tune::FADE, window, cx).clamp(0., 1.);
-        let text: SharedString =
-            tr("Tu crois qu’ils nous entendent, de là-haut ?", "Do you think they hear us up there?").into();
-        let width = text_width(&text, SANS, gpui::FontWeight::MEDIUM, size, window).ceil() + 2.;
-        let height = size * 1.4;
-        let f = self.motion.frame;
-        let color = if self.settings.subtitle_yellow { over::subtitle_yellow() } else { over::text() };
-        let line = |color, dx: f32, dy: f32| {
-            let text = div().medium(size).whitespace_nowrap().text_color(color).child(text.clone());
-            div().absolute().left(px(12. + dx)).top(px(2. + dy)).child(text)
-        };
-        // Text has no shadow here: its outline is the text itself, in black, all around.
-        const AROUND: [(f32, f32); 8] =
-            [(-1., -1.), (0., -1.4), (1., -1.), (1.4, 0.), (1., 1.), (0., 1.8), (-1., 1.), (-1.4, 0.)];
-        let outline = AROUND.iter().filter(|_| !boxed).map(|(dx, dy)| line(over::outline(), *dx, *dy));
-        let sample = div()
-            .absolute()
-            .left(px((f.w - width) / 2. - 12.))
-            .top(px(self.motion.drawer_top() - 52. - height / 2.))
-            .w(px(width + 24.))
-            .h(px(height + 4.))
-            .rounded(px(8.))
-            .bg(gpui::black().opacity(back))
-            .opacity(opacity)
-            .children(outline.collect::<Vec<_>>())
-            .child(line(color, 0., 0.));
-        Some(sample.into_any_element())
+        let (h, style) = (self.motion.frame.h, self.settings.style);
+        let low = style.bottom(Sight { window: h, picture: h, covered: 0. });
+        // The tallest letters still have to be on screen.
+        let bottom = (self.motion.drawer_top() - low).max(style.px(h) * 2.);
+        Some(self.letters("sample", Self::sample_text(), bottom, opacity, window, cx))
     }
 }
 
 /// French, then English.
 type Words = (&'static str, &'static str);
+/// What keys do, and which ones.
+pub(super) type Shortcut = (Words, &'static [Words]);
 
-const SHORTCUTS: [(Words, &[Words]); 7] = [
-    (("Rechercher partout", "Search everywhere"), &[("Ctrl", "Ctrl"), ("K", "K")]),
+const EVERYWHERE: [Shortcut; 1] = [(("Rechercher partout", "Search everywhere"), &[("Ctrl", "Ctrl"), ("K", "K")])];
+
+/// The keys of the player.
+pub(super) const FILM_KEYS: [Shortcut; 16] = [
     (("Lecture, pause", "Play, pause"), &[("Espace", "Space")]),
     (("Reculer, avancer de 10 s", "Back, forward 10 s"), &[("←", "←"), ("→", "→")]),
-    (("Scènes ou épisodes pendant le film", "Scenes or episodes during the film"), &[("↓", "↓")]),
-    (("Audio et sous-titres", "Audio and subtitles"), &[("C", "C")]),
+    (("Image par image", "Frame by frame"), &[(",", ","), (".", ".")]),
+    (("Chapitre précédent, suivant", "Previous, next chapter"), &[("Page ↑", "Page Up"), ("Page ↓", "Page Down")]),
+    (("Épisode précédent, suivant", "Previous, next episode"), &[("P", "P"), ("N", "N")]),
+    (("Scènes ou épisodes", "Scenes or episodes"), &[("↓", "↓")]),
+    (("Moins fort, plus fort", "Quieter, louder"), &[("-", "-"), ("+", "+")]),
     (("Couper le son", "Mute"), &[("M", "M")]),
+    (("Moins vite, plus vite", "Slower, faster"), &[("<", "<"), (">", ">")]),
+    (("Sous-titres plus tôt, plus tard", "Subtitles earlier, later"), &[("G", "G"), ("H", "H")]),
+    (("Audio et sous-titres", "Audio and subtitles"), &[("C", "C")]),
+    (("Qualité", "Quality"), &[("Q", "Q")]),
+    (("Réglages", "Settings"), &[("S", "S")]),
+    (("Infos", "Info"), &[("I", "I")]),
     (("Plein écran", "Full screen"), &[("F", "F")]),
+    (("Raccourcis", "Shortcuts"), &[("?", "?")]),
 ];
 
+/// A key as it is written on the keyboard.
+pub(super) fn key_cap((fr, en): &Words, film: bool, cx: &gpui::App) -> gpui::Div {
+    let t = if film { Theme::dark() } else { theme(cx) };
+    div()
+        .font_family(MONO)
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_size(px(12.5))
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(7.))
+        .bg(t.tile)
+        .text_color(t.fg)
+        .child(tr(fr, en))
+}
+
 fn shortcuts(cx: &Context<Screen>) -> Vec<Line> {
-    let t = theme(cx);
-    let key = |&(fr, en): &Words| {
-        div()
-            .font_family(MONO)
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_size(px(12.5))
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(7.))
-            .bg(t.tile)
-            .text_color(t.fg)
-            .child(tr(fr, en))
+    let line = |((fr, en), keys): &Shortcut| {
+        let caps = keys.iter().map(|key| key_cap(key, false, cx));
+        let control = Some(div().flex().gap(px(6.)).children(caps).into_any_element());
+        Line { name: tr(fr, en).into(), note: None, control }
     };
-    let line = |((fr, en), keys): &(Words, &'static [Words])| Line {
-        name: tr(fr, en).into(),
-        note: None,
-        control: Some(div().flex().gap(px(6.)).children(keys.iter().map(key)).into_any_element()),
-    };
-    SHORTCUTS.iter().map(line).collect()
+    EVERYWHERE.iter().chain(&FILM_KEYS).map(line).collect()
 }
 
 /// The outputs of the sound server in use: mpv lists the same ones again for each way to reach them.

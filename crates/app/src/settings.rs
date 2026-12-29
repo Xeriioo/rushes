@@ -6,6 +6,7 @@ use player::{Player, Track, TrackKind};
 use serde::{Deserialize, Serialize};
 
 use crate::data::language;
+use crate::knob::{DEINTERLACE, Edge, TONES};
 
 /// When subtitles are shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,10 +55,24 @@ pub struct Settings {
     /// Language heard first. None is the original one.
     pub audio: Option<String>,
     pub subtitles: Show,
-    /// Small, medium or large.
-    pub subtitle_size: usize,
-    pub subtitle_box: bool,
-    pub subtitle_yellow: bool,
+    pub style: Style,
+    /// What Silo is asked for: the file as it is, or a height.
+    pub quality: String,
+    /// In percent.
+    pub volume: u8,
+    /// Milliseconds the sound comes later.
+    pub audio_delay: i32,
+    pub voices: bool,
+    /// The film takes the shape of the window.
+    pub stretch: bool,
+    /// From −50 to 50, as the two next ones.
+    pub brightness: i32,
+    pub contrast: i32,
+    pub saturation: i32,
+    pub tone: usize,
+    pub deinterlace: usize,
+    /// The player says how much is left rather than the length.
+    pub time_left: bool,
     /// The folders of this PC that hold films.
     pub folders: Vec<PathBuf>,
     pub light: bool,
@@ -79,9 +94,18 @@ impl Default for Settings {
             night: false,
             audio: None,
             subtitles: Show::Foreign,
-            subtitle_size: 1,
-            subtitle_box: false,
-            subtitle_yellow: false,
+            style: Style::default(),
+            quality: silo::playback::AUTO.to_owned(),
+            volume: 100,
+            audio_delay: 0,
+            voices: false,
+            stretch: false,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            tone: 0,
+            deinterlace: 0,
+            time_left: false,
             folders: Vec::new(),
             light: false,
             reduced: false,
@@ -92,12 +116,86 @@ impl Default for Settings {
 
 pub const NEXT: [Option<u32>; 3] = [None, Some(5), Some(10)];
 pub const ZOOMS: [f32; 3] = [0.9, 1., 1.15];
-/// Size of the subtitles over the sample of the settings, in pixels of a window 900 high.
-pub const SUBTITLES: [f32; 3] = [24., 32., 42.];
-/// The same for mpv, whose sizes are those of a picture 720 high and hold the space between two lines.
-const SUBTITLES_MPV: [&str; 3] = ["23", "31", "40"];
 /// Raises the voices, in percent of what the player can do.
 const VOICES: u8 = 60;
+
+/// How the subtitles look, each field a position of its knob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Style {
+    pub size: usize,
+    pub font: usize,
+    pub color: usize,
+    pub edge: usize,
+    /// Opacity of the box.
+    pub back: usize,
+    pub height: usize,
+    /// Also for subtitles that bring their own style.
+    pub force: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self { size: 4, font: 0, color: 0, edge: 0, back: 5, height: 0, force: false }
+    }
+}
+
+/// Where the film is in the window, in pixels: mpv only knows the picture, and measures everything on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sight {
+    pub window: f32,
+    pub picture: f32,
+    /// What the controls cover at the bottom of the window.
+    pub covered: f32,
+}
+
+/// mpv measures the letters on a picture this high.
+const MPV: f32 = 720.;
+/// Between the picture and the subtitles at their usual place, over the height of the window.
+const MARGIN: f32 = 0.045;
+/// Thickness of the outline, distance of the shadow and space in the box, over the size of the letters.
+pub const OUTLINE: f32 = 0.045;
+pub const SHADOW: f32 = 0.06;
+pub const PAD: f32 = 0.16;
+const SHADE: f32 = 0.8;
+
+impl Style {
+    /// From the bottom of the window to the bottom of the letters.
+    pub fn bottom(&self, sight: Sight) -> f32 {
+        let bar = ((sight.window - sight.picture) / 2.).max(0.);
+        (bar + (MARGIN + self.lift()) * sight.window).max(sight.covered)
+    }
+
+    pub fn options(&self, sight: Sight) -> Vec<(&'static str, String)> {
+        let (window, picture) = (sight.window.max(1.), sight.picture.max(1.));
+        let size = self.px(window) * MPV / picture;
+        let margin = (MARGIN * window * MPV / picture).round();
+        // mpv moves the text by a share of what is above its margin.
+        let kept = margin * picture / MPV;
+        let up = self.bottom(sight) - (window - picture) / 2. - kept;
+        let place = 100. - up.max(0.) / (picture - kept).max(1.) * 100.;
+        let black = |opacity: f32| format!("#{:02X}000000", (opacity * 255.).round() as u8);
+        let (style, back, outline, shadow) = match self.edge() {
+            Edge::Outline => ("outline-and-shadow", 0., OUTLINE, 0.),
+            Edge::Shadow => ("outline-and-shadow", SHADE, 0., SHADOW),
+            Edge::Box => ("background-box", self.back(), 0., PAD),
+            Edge::Nothing => ("outline-and-shadow", 0., 0., 0.),
+        };
+        let color = ui::theme::over::SUBTITLES[self.color.min(ui::theme::over::SUBTITLES.len() - 1)];
+        vec![
+            ("sub-font", self.face().full.to_owned()),
+            ("sub-font-size", (size * self.face().tall).to_string()),
+            ("sub-color", format!("#{color:06X}")),
+            ("sub-border-style", style.to_owned()),
+            ("sub-back-color", black(back)),
+            ("sub-border-size", (outline * size).to_string()),
+            ("sub-shadow-offset", (shadow * size).to_string()),
+            ("sub-margin-y", margin.to_string()),
+            ("sub-pos", place.to_string()),
+            ("sub-ass-override", if self.force { "force" } else { "scale" }.to_owned()),
+        ]
+    }
+}
 
 impl Settings {
     /// A file that is missing or damaged gives the settings of the first launch.
@@ -128,23 +226,41 @@ impl Settings {
         ZOOMS[self.size.min(ZOOMS.len() - 1)]
     }
 
-    pub fn subtitle_px(&self) -> f32 {
-        SUBTITLES[self.subtitle_size.min(SUBTITLES.len() - 1)]
+    /// What mpv is told, by the names of its options.
+    pub fn options(&self, sight: Sight) -> Vec<(&'static str, String)> {
+        let mut options = self.style.options(sight);
+        let spdif = if self.passthrough { "ac3,eac3,dts,dts-hd,truehd" } else { "" };
+        options.extend([
+            ("audio-spdif", spdif.to_owned()),
+            ("audio-delay", (f64::from(self.audio_delay) / 1000.).to_string()),
+            ("volume", self.volume.min(100).to_string()),
+            ("keepaspect", if self.stretch { "no" } else { "yes" }.to_owned()),
+            ("brightness", self.brightness.to_string()),
+            ("contrast", self.contrast.to_string()),
+            ("saturation", self.saturation.to_string()),
+            ("tone-mapping", TONES[self.tone.min(TONES.len() - 1)].to_owned()),
+            ("deinterlace", DEINTERLACE[self.deinterlace.min(DEINTERLACE.len() - 1)].to_owned()),
+        ]);
+        options
     }
 
-    /// Tells mpv, before a film. The output is told apart: it is slow.
-    pub fn apply(&self, player: &Player) -> player::Result<()> {
-        let size = SUBTITLES_MPV[self.subtitle_size.min(SUBTITLES_MPV.len() - 1)];
-        player.set_option("sub-font-size", size)?;
-        player.set_option("sub-color", if self.subtitle_yellow { "#FFE25A" } else { "#FFFFFF" })?;
-        let (style, back) = match self.subtitle_box {
-            true => ("background-box", "#CC000000"),
-            false => ("outline-and-shadow", "#00000000"),
-        };
-        player.set_option("sub-border-style", style)?;
-        player.set_option("sub-back-color", back)?;
-        player.set_option("audio-spdif", if self.passthrough { "ac3,eac3,dts,dts-hd,truehd" } else { "" })?;
-        player.set_audio_filters(self.night, if self.night { VOICES } else { 0 })
+    /// Tells mpv what changed since `told`. The output is told apart: it is slow.
+    pub fn apply(&self, player: &Player, sight: Sight, told: &mut Vec<(&'static str, String)>) {
+        let options = self.options(sight);
+        for option in options.iter().filter(|o| !told.contains(o)) {
+            if let Err(error) = player.set_option(option.0, &option.1) {
+                log::warn!("{error}");
+            }
+        }
+        // Built again, the filters cut the sound for a moment: only when they are others.
+        let filters = ("af", format!("{} {}", self.night, self.voices));
+        if !told.contains(&filters)
+            && let Err(error) = player.set_audio_filters(self.night, if self.voices { VOICES } else { 0 })
+        {
+            log::warn!("{error}");
+        }
+        *told = options;
+        told.push(filters);
     }
 
     /// The tracks of a file of this PC to play, by their mpv numbers, for somebody who reads `mine`. The server does the
@@ -231,14 +347,87 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    const WHOLE: Sight = Sight { window: 900., picture: 900., covered: 0. };
+
+    fn value(style: Style, sight: Sight, name: &str) -> f32 {
+        let options = style.options(sight);
+        options.iter().find(|o| o.0 == name).unwrap().1.parse().unwrap()
+    }
+
+    #[test]
+    fn subtitles_keep_their_size_whatever_the_picture_leaves_black() {
+        let style = Style::default();
+        // 32 pixels of a window 900 high, as mpv counts them on a picture 720 high.
+        assert!((value(style, WHOLE, "sub-font-size") - 32. * 0.8 * 1.35).abs() < 0.01);
+        let wide = Sight { picture: 600., ..WHOLE };
+        let on_screen = |sight: Sight| value(style, sight, "sub-font-size") * sight.picture / 720.;
+        assert!((on_screen(WHOLE) - on_screen(wide)).abs() < 0.01);
+        assert!((value(style, wide, "sub-pos") - 100.).abs() < 0.1, "on the picture, not in the black");
+    }
+
+    #[test]
+    fn subtitles_stay_above_what_covers_them() {
+        // Where mpv puts the bottom of the text, in pixels from the bottom of the window.
+        let place = |style: Style, sight: Sight| {
+            let margin = value(style, sight, "sub-margin-y") * sight.picture / 720.;
+            let up = (100. - value(style, sight, "sub-pos")) / 100. * (sight.picture - margin);
+            (sight.window - sight.picture) / 2. + margin + up
+        };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1., "{a} {b}");
+        let (low, high) = (Style::default(), Style { height: 3, ..Style::default() });
+        near(place(low, WHOLE), 40.5);
+        near(place(high, WHOLE), 130.5);
+        // A film that covers the window loses its bottom, not its subtitles.
+        near(place(low, Sight { picture: 1100., ..WHOLE }), 40.5);
+        let controls = Sight { covered: 120., ..WHOLE };
+        near(place(low, controls), 120.);
+        near(place(high, controls), 130.5);
+        for sight in [WHOLE, controls, Sight { picture: 600., ..controls }] {
+            near(place(high, sight), high.bottom(sight));
+        }
+    }
+
+    #[test]
+    fn each_edge_is_its_own_options() {
+        let of = |edge: usize| {
+            let style = Style { edge, back: 2, ..Style::default() };
+            let options = style.options(WHOLE);
+            let text = |name: &str| options.iter().find(|o| o.0 == name).unwrap().1.clone();
+            let (outline, shadow) = (value(style, WHOLE, "sub-border-size"), value(style, WHOLE, "sub-shadow-offset"));
+            (text("sub-border-style"), text("sub-back-color"), outline > 0., shadow > 0.)
+        };
+        assert_eq!(of(0), ("outline-and-shadow".into(), "#00000000".into(), true, false));
+        assert_eq!(of(1), ("outline-and-shadow".into(), "#CC000000".into(), false, true));
+        assert_eq!(of(2), ("background-box".into(), "#80000000".into(), false, true));
+        assert_eq!(of(3), ("outline-and-shadow".into(), "#00000000".into(), false, false));
+    }
+
     #[test]
     fn the_player_takes_every_setting() {
         let (player, _events) = Player::new(player::PlayerConfig::default(), player::Backend::Headless).unwrap();
-        for on in [true, false] {
-            let settings =
-                Settings { night: on, passthrough: !on, subtitle_box: on, subtitle_yellow: on, ..Settings::default() };
-            settings.apply(&player).unwrap();
-            assert_eq!(player.option("sub-font-size").unwrap(), "31.000000");
+        for k in 0..5 {
+            let style = Style { size: k * 2, font: k, color: k, edge: k, back: k, height: k, force: k == 1 };
+            let settings = Settings {
+                night: k == 1,
+                voices: k == 2,
+                passthrough: k == 3,
+                volume: k as u8 * 25,
+                audio_delay: k as i32 * -50,
+                stretch: k == 1,
+                brightness: k as i32 * 10,
+                tone: k,
+                deinterlace: k,
+                style,
+                ..Settings::default()
+            };
+            for (name, value) in settings.options(WHOLE) {
+                player.set_option(name, &value).unwrap();
+            }
+            let mut told = Vec::new();
+            settings.apply(&player, WHOLE, &mut told);
+            assert_eq!(player.property("af").unwrap().is_empty(), k != 1 && k != 2);
+            let late: f64 = player.option("audio-delay").unwrap().parse().unwrap();
+            assert!((late - k as f64 * -0.05).abs() < 1e-6, "{late}");
         }
     }
 }

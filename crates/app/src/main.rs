@@ -6,6 +6,7 @@ mod desktop;
 mod engine;
 mod files;
 mod i18n;
+mod knob;
 mod layout;
 mod meter;
 mod motion;

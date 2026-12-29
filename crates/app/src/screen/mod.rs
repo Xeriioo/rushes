@@ -7,8 +7,10 @@ mod film;
 mod find;
 mod hello;
 mod home;
+mod knobs;
 mod local;
 mod parts;
+mod player_menu;
 mod posters;
 mod preview;
 mod requests;
@@ -45,6 +47,7 @@ use crate::picture::{self, Picture};
 use crate::settings::Settings;
 use crate::state::{Page, State, View};
 use hello::{Hello, Step};
+use player_menu::Panel;
 pub(crate) use settings::SUBTITLES;
 
 /// The pointer rests this long on a poster before the picture follows.
@@ -670,14 +673,14 @@ impl Screen {
         cx.notify();
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.release_line(cx) {
             return;
         }
         let clicked = self.drag.as_ref().is_some_and(|d| d.axis.is_none());
         self.release(cx);
         if clicked {
-            self.click(window, cx);
+            self.click(event.click_count, window, cx);
         }
     }
 
@@ -727,13 +730,14 @@ impl Screen {
         self.changed(cx);
     }
 
-    fn click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `count` is 2 for the second click of a double one.
+    fn click(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
         let (x, y) = (self.pointer.x.into(), self.pointer.y.into());
         let card = self.motion.card_at(x, y);
         match (self.state.view, card) {
             (View::Title, Some(k)) => return self.open_card(k, window, cx),
             (View::Play, Some(k)) if self.state.scenes => return self.open_card(k, window, cx),
-            (View::Play, _) => return self.click_film(y, window, cx),
+            (View::Play, _) => return self.click_film(y, count, window, cx),
             (View::Title | View::End, _) => return,
             _ => {}
         }
@@ -760,7 +764,7 @@ impl Screen {
         let on = self.controls_on();
         let Some(p) = self.playing.as_mut().filter(|_| on) else { return false };
         let before = p.position();
-        let held = p.menu.is_none() && p.line.press(at.x.into(), at.y.into(), b);
+        let held = p.menu.is_none() && !p.keys && p.line.press(at.x.into(), at.y.into(), b);
         if held {
             p.taken = Some(before);
             let share = p.line.held().unwrap_or(0.);
@@ -796,17 +800,14 @@ impl Screen {
         released.is_some()
     }
 
-    fn click_film(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+    fn click_film(&mut self, y: f32, count: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.scenes {
             if y < self.motion.drawer.get() {
                 self.show_scenes(false, cx);
             }
             return;
         }
-        match self.playing.as_mut().and_then(|p| p.menu.take()) {
-            Some(_) => cx.notify(),
-            None => self.toggle_play(window, cx),
-        }
+        self.click_picture(count, window, cx);
     }
 
     fn wheel_on_film(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
@@ -822,15 +823,14 @@ impl Screen {
     /// Returns whether the key means something.
     fn film_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (end, scenes) = (self.state.view == View::End, self.state.scenes);
-        if matches!(key, "up" | "down" | "enter") && !scenes && !end && self.menu_key(key, cx) {
+        if !scenes && !end && self.menu_key(key, window, cx) {
             return true;
         }
         match key {
             "escape" if scenes => self.show_scenes(false, cx),
-            "escape" => match self.playing.as_mut().filter(|_| !end).and_then(|p| p.menu.take()) {
-                Some(_) => cx.notify(),
-                None => self.quit_film(window, cx),
-            },
+            "escape" if self.playing.as_ref().is_some_and(|p| p.keys) => self.toggle_keys(cx),
+            "escape" if !end && self.leave_panel(cx) => {}
+            "escape" => self.quit_film(window, cx),
             "enter" if end => self.play_next(window, cx),
             _ if end => return false,
             "enter" if scenes => match self.state.hot_card {
@@ -839,18 +839,34 @@ impl Screen {
             },
             "right" | "left" if scenes => self.walk_cards(key == "right", cx),
             "space" => self.toggle_play(window, cx),
-            "right" => self.jump(film::JUMP, cx),
-            "left" => self.jump(-film::JUMP, cx),
-            "down" | "up" => self.show_scenes(key == "down", cx),
-            "c" => self.toggle_menu(film::Menu::Tracks, cx),
-            "m" => self.toggle_mute(cx),
             "f" => self.toggle_full(window, cx),
+            // The rest is about the film alone.
+            _ if scenes => return false,
+            "right" => self.jump_said(film::JUMP, cx),
+            "left" => self.jump_said(-film::JUMP, cx),
+            "down" | "up" => self.show_scenes(key == "down", cx),
+            "," | "." => self.step_image(key == ".", window, cx),
+            "pageup" | "pagedown" => self.step_chapter(key == "pagedown", cx),
+            "p" | "n" => self.go_episode(key == "n", window, cx),
+            "+" | "=" | "add" | "-" | "subtract" => self.turn_volume(!matches!(key, "-" | "subtract"), window, cx),
+            "m" => self.mute_said(cx),
+            "<" | "[" | ">" | "]" => self.speed_said(matches!(key, ">" | "]"), cx),
+            "g" | "h" => self.delay_said(key == "h", cx),
+            "c" => self.toggle_menu(Panel::Tracks, cx),
+            "s" => self.toggle_menu(Panel::Root, cx),
+            "q" => self.toggle_menu(Panel::Quality, cx),
+            "i" => self.toggle_menu(Panel::Facts, cx),
+            "?" => self.toggle_keys(cx),
             _ => return false,
         }
         true
     }
 
     fn aspect(&self) -> f32 {
+        // Stretched, a film has the shape of the window.
+        if self.settings.stretch && self.playing.is_some() {
+            return self.motion.frame.w / self.motion.frame.h.max(1.);
+        }
         self.aspect.unwrap_or(ASPECT)
     }
 

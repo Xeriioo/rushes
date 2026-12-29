@@ -15,7 +15,8 @@ macro_rules! icons {
 
 icons!(
     "back", "book", "cc", "check", "down", "film", "fold", "folder", "fwd", "gear", "grid", "heart", "home", "inbox",
-    "info", "left", "max", "mute", "pause", "play", "right", "search", "stack", "star", "tv", "up", "vol",
+    "info", "left", "max", "min", "minus", "moon", "mute", "next", "pause", "play", "plus", "prev", "quiet", "right",
+    "search", "stack", "star", "tv", "up", "vol",
 );
 
 /// The icons, built into the program.
@@ -31,6 +32,14 @@ impl AssetSource for Assets {
     }
 }
 
+/// The fonts of the subtitles, by the name of their file: the player draws with them, and the settings show them.
+pub const SUBTITLE_FONTS: [(&str, &[u8]); 4] = [
+    ("Geist-Medium.ttf", include_bytes!("../fonts/Geist-Medium.ttf")),
+    ("AtkinsonHyperlegibleNext-Medium.ttf", include_bytes!("../fonts/AtkinsonHyperlegibleNext-Medium.ttf")),
+    ("NotoSerif-Medium.ttf", include_bytes!("../fonts/NotoSerif-Medium.ttf")),
+    ("GeistMono-Medium.ttf", include_bytes!("../fonts/GeistMono-Medium.ttf")),
+];
+
 /// Registers Geist and Geist Mono. To be called before the first window.
 pub fn load_fonts(cx: &App) -> Result<()> {
     macro_rules! font {
@@ -38,9 +47,8 @@ pub fn load_fonts(cx: &App) -> Result<()> {
             Cow::Borrowed(include_bytes!(concat!("../fonts/", $name, ".ttf")).as_slice())
         };
     }
-    cx.text_system().add_fonts(vec![
+    let mut fonts = vec![
         font!("Geist-Regular"),
-        font!("Geist-Medium"),
         font!("Geist-SemiBold"),
         font!("Geist-T18-SemiBold"),
         font!("Geist-T25-SemiBold"),
@@ -48,6 +56,7 @@ pub fn load_fonts(cx: &App) -> Result<()> {
         font!("Geist-T35-SemiBold"),
         font!("Geist-T40-SemiBold"),
         font!("GeistMono-Regular"),
-        font!("GeistMono-Medium"),
-    ])
+    ];
+    fonts.extend(SUBTITLE_FONTS.map(|(_, bytes)| Cow::Borrowed(bytes)));
+    cx.text_system().add_fonts(fonts)
 }

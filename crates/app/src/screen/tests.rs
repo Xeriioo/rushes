@@ -15,6 +15,8 @@ use super::*;
 use crate::backend::{Account, Session, Who};
 use crate::settings::Show;
 
+mod player;
+
 const PROFILE: &str = "pr-camille";
 
 struct Walk<'a> {
@@ -173,6 +175,16 @@ impl<'a> Walk<'a> {
             self.click(name);
             assert_eq!(self.get(|s| read(&s.settings)), expected, "`{name}`");
         }
+    }
+
+    /// One step up, and back.
+    #[track_caller]
+    fn steps(&mut self, id: &str, read: fn(&Settings) -> usize) {
+        let before = self.get(|s| read(&s.settings));
+        self.click(&format!("{id}-more"));
+        assert_eq!(self.get(|s| read(&s.settings)), before + 1, "`{id}`");
+        self.click(&format!("{id}-less"));
+        assert_eq!(self.get(|s| read(&s.settings)), before, "`{id}`");
     }
 
     fn known(&self, key: &str) -> serde_json::Value {
@@ -386,19 +398,25 @@ fn every_setting_does_something(cx: &mut TestAppContext) {
     w.toggles("Reprendre là où je me suis arrêté", |s| s.resume);
     w.toggles("Passer les génériques de début", |s| s.skip_intros);
     w.choices("next", 3, |s| s.next);
+    w.choices("quality", 4, |s| s.quality.clone());
     w.toggles("Animer l’image sur l’accueil", |s| s.animate);
     w.click("section-1");
-    w.choices("bars", 2, |s| s.fill);
+    w.choices("shape", 3, |s| (s.fill, s.stretch));
+    w.choices("deinterlace", 3, |s| s.deinterlace);
     w.click("section-2");
-    w.toggles("Envoyer le son tel quel à l’ampli", |s| s.passthrough);
-    w.toggles("Mode nuit", |s| s.night);
+    w.toggles("raw", |s| s.passthrough);
+    w.toggles("night", |s| s.night);
+    w.toggles("voices", |s| s.voices);
     w.choices("language", 2, |s| s.audio.clone());
     w.until("the server knows the language", |s| s.settings_page.settled());
     assert_eq!(w.known(AUDIO_LANGUAGE), "fr");
     w.click("section-3");
-    w.choices("sub-size", 3, |s| s.subtitle_size);
-    w.choices("sub-back", 2, |s| s.subtitle_box);
-    w.choices("sub-color", 2, |s| s.subtitle_yellow);
+    w.steps("sub-size", |s| s.style.size);
+    w.choices("sub-font", 4, |s| s.style.font);
+    w.choices("sub-color", 5, |s| s.style.color);
+    w.click("sub-edge-2");
+    w.steps("sub-back", |s| s.style.back);
+    w.choices("sub-edge", 4, |s| s.style.edge);
     w.choices("show", 3, |s| s.subtitles);
     w.until("the server knows the subtitles", |s| s.settings_page.settled());
     assert_eq!(w.known(SUBTITLE_MODE), Show::ALL[2].mode());

@@ -11,6 +11,7 @@ use gpui::{
 use crate::anim::use_spring;
 use crate::spring::Tune;
 use crate::theme::{Theme, Type, mix, over, theme};
+use crate::tooltip::Tip;
 
 pub type OnClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -48,6 +49,7 @@ pub struct Button {
     wide: bool,
     on: bool,
     disabled: bool,
+    tip: Option<Tip>,
     on_click: Option<OnClick>,
 }
 
@@ -63,6 +65,7 @@ impl Button {
             wide: false,
             on: false,
             disabled: false,
+            tip: None,
             on_click: None,
         }
     }
@@ -80,6 +83,12 @@ impl Button {
     /// What a screen reader says for a button without a label.
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Says its name next to it when the pointer rests, and to a screen reader.
+    pub fn tip(mut self, tip: Tip) -> Self {
+        self.tip = Some(tip);
         self
     }
 
@@ -127,15 +136,15 @@ impl Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = theme(cx);
         let (bg, hover, fg) = self.colors(&t);
         let height = if self.small { 34. } else { 44. };
-        let name = self.name.clone().or(self.label.clone()).unwrap_or_default();
+        let name = self.name.clone().or(self.label.clone()).or(self.tip.as_ref().map(Tip::name)).unwrap_or_default();
         let labelled = self.label.is_some();
         let selector = self.id.to_string();
-        div()
-            .id(self.id)
+        let button = div()
+            .id(self.id.clone())
             .debug_selector(|| selector)
             .role(gpui::accesskit::Role::Button)
             .aria_label(name)
@@ -166,7 +175,11 @@ impl RenderOnce for Button {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when_some(self.on_click.filter(|_| !self.disabled), |d, f| {
                 d.on_click(move |event, window, cx| f(event, window, cx))
-            })
+            });
+        match self.tip {
+            Some(tip) => tip.on(&self.id, button, window, cx),
+            None => button,
+        }
     }
 }
 
@@ -277,6 +290,7 @@ pub struct Toggle {
     id: SharedString,
     name: SharedString,
     on: bool,
+    over: bool,
     on_change: OnToggle,
 }
 
@@ -287,13 +301,19 @@ impl Toggle {
         on: bool,
         on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
     ) -> Self {
-        Self { id: id.into(), name: name.into(), on, on_change: Rc::new(on_change) }
+        Self { id: id.into(), name: name.into(), on, over: false, on_change: Rc::new(on_change) }
+    }
+
+    /// In the player: always dark.
+    pub fn over_film(mut self) -> Self {
+        self.over = true;
+        self
     }
 }
 
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let t = theme(cx);
+        let t = if self.over { Theme::dark() } else { theme(cx) };
         let at =
             use_spring(SharedString::from(format!("{}-at", self.id)), self.on as u8 as f32, Tune::PANEL, window, cx);
         let shade = at.clamp(0., 1.);

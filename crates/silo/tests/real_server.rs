@@ -361,7 +361,14 @@ fn machine() -> Arc<Machine> {
 }
 
 fn wanted(film: &Film, position: f64) -> Wanted {
-    Wanted { id: uuid().unwrap(), file: film.file.clone(), position, audio: None, subtitle: None }
+    Wanted {
+        id: uuid().unwrap(),
+        file: film.file.clone(),
+        position,
+        audio: None,
+        subtitle: None,
+        quality: "auto".into(),
+    }
 }
 
 fn ready(opened: Opened) -> Attempt {

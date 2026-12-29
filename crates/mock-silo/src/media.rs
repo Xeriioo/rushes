@@ -29,6 +29,13 @@ impl Media {
         self.dir.join(name)
     }
 
+    /// What stands for a conversion to `height` lines: `film.480p.mkv` next to `film.mkv` when there is one, for a
+    /// quality that can be seen, the file itself otherwise.
+    pub fn at_height(&self, name: &str, height: u32) -> PathBuf {
+        let smaller = self.path(&name.replace(".mkv", &format!(".{height}p.mkv")));
+        if smaller.exists() { smaller } else { self.path(name) }
+    }
+
     pub fn size(&self, name: &str) -> u64 {
         std::fs::metadata(self.path(name)).map_or(0, |m| m.len())
     }
