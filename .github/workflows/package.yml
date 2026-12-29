@@ -1,7 +1,12 @@
 name: Package
-# The Arch package, on demand: an artifact of the run, never published.
+# The packages, on demand: artifacts of the run, never published.
 on:
   workflow_dispatch:
+    inputs:
+      flatpak:
+        description: Build the Flatpak as well
+        type: boolean
+        default: false
   push:
     branches: [package-arch]
 concurrency:
@@ -46,3 +51,17 @@ jobs:
           name: rushes-arch
           path: packaging/arch/rushes-*.pkg.tar.zst
           retention-days: 14
+  flatpak:
+    if: inputs.flatpak
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: packaging/flatpak.yml
+          bundle: rushes.flatpak
+          artifact-name: rushes-flatpak
