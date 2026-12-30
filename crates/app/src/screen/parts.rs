@@ -231,6 +231,14 @@ impl Screen {
             Page::History if page > 0.02 => Some(self.history_page(page, window, cx)),
             _ => None,
         };
+        // Pages without a heading of their own scroll up to the handle.
+        let bare = matches!(self.shown, Page::Home | Page::Settings | Page::Collections | Page::Person);
+        let edge = (bare && self.state.open && m.scroll() > 0.).then(|| {
+            // Beside the round corners of the drawer.
+            let band = div().absolute().left(px(24.)).right(px(24.)).top_0().h(px(layout::GRIP)).bg(t.bg);
+            let veil = div().absolute().left(px(2.)).right(px(2.)).top(px(layout::GRIP)).h(px(layout::GRIP));
+            div().absolute().inset_0().child(band).child(veil.child(ui::veil(m.scroll(), cx)))
+        });
         let low = self.title_low(cx);
         let below = self.low_page(window, cx);
         let nothing = (self.library.titles.is_empty() && self.state.view == View::Home && self.shown != Page::ThisPc)
@@ -258,6 +266,7 @@ impl Screen {
             .bg(t.bg)
             .overflow_hidden()
             .children(content)
+            .children(edge)
             .children(nothing)
             .children(head)
             .child(

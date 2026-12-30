@@ -43,7 +43,7 @@ const GROUP_GAP: f32 = 26.;
 const PEEK: f32 = 232.;
 pub const OPEN_TOP: f32 = 148.;
 /// The page of a title, once open: its drawer goes up to there, under its small poster and its name.
-/// Top of the drawer kept for its handle: what scrolls stops under it.
+/// Top of the drawer kept for its handle: what scrolls fades under it.
 pub const GRIP: f32 = 16.;
 pub const TITLE_TOP: f32 = 200.;
 /// Same page: top of the cards, and of what comes under them.
@@ -189,7 +189,8 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         Box2 { x: -50., y: -40., w: f.w + 100., h: f.h - 34., r: 0. }
     } else {
         let h = if s.idle || over { f.h } else { f.h - 90. };
-        Box2 { x: 0., y: if s.open { -70. } else { 0. }, w: f.w, h, r: 0. }
+        // The search is over the whole picture, whatever page it is opened from.
+        Box2 { x: 0., y: if s.open && !over { -70. } else { 0. }, w: f.w, h, r: 0. }
     };
     Goals {
         drawer,
@@ -215,7 +216,7 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         } else if s.page.is_wall() {
             76.
         } else {
-            0.
+            GRIP
         },
         black: show(play || end),
         shade: show(!(play || end || s.idle)),

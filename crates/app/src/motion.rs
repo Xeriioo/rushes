@@ -243,7 +243,9 @@ impl Motion {
             self.cards.push(Card { y, scale: Spring::unit(1., Tune::PANEL) });
         }
         for (k, card) in self.cards.iter_mut().enumerate() {
-            card.y.goal = layout::card_top(drawer, k.saturating_sub(first), f);
+            // Under the window however far the page was scrolled: that is taken out when they are drawn.
+            let scrolled = if shown { 0. } else { s.ly };
+            card.y.goal = layout::card_top(drawer, k.saturating_sub(first), f) + scrolled;
             card.scale.goal = if shown && s.hot_card == Some(k) { 1.04 } else { 1. };
         }
     }
@@ -603,7 +605,7 @@ const WALL_MARGIN: f32 = 600.;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Page;
+    use crate::state::{Page, Strip};
 
     const F: Frame = Frame { w: 1440., h: 900. };
     const DT: f32 = 1. / 60.;
@@ -795,6 +797,21 @@ mod tests {
         m.aim(&s, F, 2.4);
         settle(&mut m, &s);
         assert!(m.cards.iter().all(|c| c.y.get() > F.h));
+    }
+
+    #[test]
+    fn cards_leave_with_a_page_that_was_scrolled() {
+        let mut s = state(100);
+        s.open_title(3);
+        (s.open, s.ly) = (true, 600.);
+        s.strip = Strip { count: 6, ..s.strip };
+        let mut m = Motion::new(&s, F, 2.4);
+        settle(&mut m, &s);
+        s.open_person("p".into());
+        m.aim(&s, F, 2.4);
+        settle(&mut m, &s);
+        let tops: Vec<f32> = (0..6).map(|k| m.card_y(k).unwrap()).collect();
+        assert!(tops.iter().all(|y| *y > F.h - 1.), "they stay in the window: {tops:?}");
     }
 
     #[test]

@@ -36,7 +36,7 @@ impl Screen {
             .h(px((f.h - top).max(0.)))
             .overflow_hidden()
             .children(posters)
-            .when(self.shown.is_wall(), |d| d.child(ui::veil(self.motion.scroll(), cx)))
+            .when(self.shown.is_wall() || self.state.open, |d| d.child(ui::veil(self.motion.scroll(), cx)))
     }
 
     fn poster(

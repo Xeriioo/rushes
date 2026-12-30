@@ -245,10 +245,14 @@ impl Screen {
         let t = theme(cx);
         let here = self.state.section;
         let at = use_spring("settings-at", here as f32 * SETTINGS_TAB, Tune::NAV, window, cx);
+        // The sections stay while their lines scroll, unless the window is too low for all of them.
+        let (frame, scroll) = (self.motion.frame, self.motion.scroll());
+        let room = frame.h - frame.drawer_top(crate::state::Page::Settings);
+        let over = (54. + SETTINGS_TAB * SECTIONS.len() as f32 - room).max(0.);
         let nav = div()
             .absolute()
             .left_0()
-            .top(px(30.))
+            .top(px(30. + (scroll - over).max(0.)))
             .w(px(200.))
             .child(div().absolute().top(px(at)).w_full().h(px(SETTINGS_TAB)).rounded(px(11.)).bg(t.tile))
             .children(SECTIONS.iter().enumerate().map(|(i, &(fr, en))| {
@@ -299,7 +303,7 @@ impl Screen {
         div()
             .absolute()
             .left(px(LEFT))
-            .top(px(-self.motion.scroll()))
+            .top(px(-scroll))
             .opacity(opacity)
             .child(nav)
             .child(

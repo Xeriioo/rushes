@@ -557,7 +557,8 @@ impl Screen {
                     .w(px(width))
                     .h(px(f.h - PC_HEAD))
                     .overflow_hidden()
-                    .children(lines),
+                    .children(lines)
+                    .child(ui::veil(sy, cx)),
             )
             .child(head)
             .into_any_element()

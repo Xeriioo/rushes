@@ -620,11 +620,12 @@ impl Screen {
         };
         let aside_w = layout::aside_w(f);
         let aside = f.w - RIGHT - aside_w;
+        let aside_sy = self.motion.aside_scroll();
         let tall = page.tall.clone();
         let column = div()
             .absolute()
             .left(px(10.))
-            .top(px(ASK_TOP - ASK_HEAD - self.motion.aside_scroll()))
+            .top(px(ASK_TOP - ASK_HEAD - aside_sy))
             .w(px(aside_w))
             .flex()
             .flex_col()
@@ -637,9 +638,9 @@ impl Screen {
             .absolute()
             .inset_0()
             .opacity(opacity)
-            .child(below(LEFT - 10., wide + 20.).children(posters))
+            .child(below(LEFT - 10., wide + 20.).children(posters).child(ui::veil(sy, cx)))
             .child(head)
-            .child(below(aside - 10., aside_w + 20.).child(column))
+            .child(below(aside - 10., aside_w + 20.).child(column).child(ui::veil(aside_sy, cx)))
             .into_any_element()
     }
 

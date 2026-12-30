@@ -269,7 +269,8 @@ impl Screen {
                     .top(px(DATED_HEAD))
                     .h(px((self.motion.frame.h - OPEN_TOP - DATED_HEAD).max(0.)))
                     .overflow_hidden()
-                    .child(div().absolute().left(px(LEFT)).right_0().top_0().children(parts).children(empty)),
+                    .child(div().absolute().left(px(LEFT)).right_0().top_0().children(parts).children(empty))
+                    .child(ui::veil(scroll, cx)),
             )
             .child(head)
             .into_any_element()
