@@ -35,7 +35,6 @@ const DHEIGHT: u64 = 12;
 const HARDENING: &[(&str, &str)] = &[
     ("config", "no"),
     ("load-scripts", "no"),
-    ("ytdl", "no"),
     ("load-unsafe-playlists", "no"),
     ("input-ipc-server", ""),
     ("input-terminal", "no"),
@@ -43,6 +42,15 @@ const HARDENING: &[(&str, &str)] = &[
     ("sub-auto", "no"),
     ("audio-file-auto", "no"),
 ];
+
+/// Switches of the Lua scripts of mpv. An mpv built without Lua has neither the scripts nor
+/// the options.
+const LUA_ONLY: &[(&str, &str)] = &[("ytdl", "no"), ("osc", "no")];
+
+/// Whether mpv answered that it has no option of that name.
+fn is_unknown_option(error: &Error) -> bool {
+    matches!(error, Error::Raw(code) if *code == mpv_error::OptionNotFound)
+}
 
 /// Create and configure an mpv core for `backend`.
 pub(crate) fn create_core(cfg: &PlayerConfig, backend: Backend) -> Result<Mpv> {
@@ -53,12 +61,17 @@ pub(crate) fn create_core(cfg: &PlayerConfig, backend: Backend) -> Result<Mpv> {
         for (name, value) in HARDENING {
             init.set_option(name, *value)?;
         }
+        for (name, value) in LUA_ONLY {
+            match init.set_option(name, *value) {
+                Err(error) if is_unknown_option(&error) => {}
+                result => result?,
+            }
+        }
         init.set_option("keep-open", "no")?;
         init.set_option("force-seekable", "no")?;
         match backend {
             Backend::Embedded => {
                 init.set_option("vo", "libmpv")?;
-                init.set_option("osc", "no")?;
                 init.set_option("input-default-bindings", "no")?;
             }
             Backend::Headless => {
