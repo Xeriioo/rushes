@@ -157,6 +157,8 @@ pub struct Wanted {
     pub subtitle: Option<TrackIdentityV3>,
     /// [`AUTO`], a height such as `1080p`, or the label of one of the qualities of a plan.
     pub quality: String,
+    /// Exactly this file: everyone in a room has the same.
+    pub fixed: bool,
 }
 
 /// Why the server is asked again.
@@ -257,6 +259,9 @@ impl Attempt {
         if let Some(subtitle) = &wanted.subtitle {
             body["subtitle_track_id"] = subtitle.id.clone().into();
         }
+        if wanted.fixed {
+            body["allow_alternate_versions"] = false.into();
+        }
         if !remembered {
             body["progress_persistence"] = "client".into();
         }
@@ -281,6 +286,11 @@ impl Attempt {
             sequence: 0,
             unanswered: None,
         })))
+    }
+
+    /// Names it to a room.
+    pub fn session(&self) -> &str {
+        &self.session
     }
 
     pub fn quality(&self) -> &str {
@@ -540,7 +550,7 @@ mod tests {
 
     fn wanted(file: &str, position: f64) -> Wanted {
         let (id, quality) = (uuid().unwrap(), AUTO.to_owned());
-        Wanted { id, file: file.into(), position, audio: None, subtitle: None, quality }
+        Wanted { id, file: file.into(), position, audio: None, subtitle: None, quality, fixed: false }
     }
 
     async fn start(client: &Client, file: &str, position: f64) -> Opened {

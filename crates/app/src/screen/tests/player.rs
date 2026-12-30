@@ -29,6 +29,7 @@ fn load(quality: &str, active: Option<&str>) -> Box<Load> {
     };
     Box::new(Load {
         url: "http://127.0.0.1:1/film".into(),
+        session: Some("session-1".into()),
         same: false,
         start: 0.,
         offset: 0.,
@@ -97,7 +98,10 @@ impl<'a> Film<'a> {
             match lines.into_iter().nth(p.row.unwrap()).unwrap() {
                 Line::Head(name) | Line::Fact(name, _) | Line::Do(name, _) => name.into(),
                 Line::Go(panel, _) => format!("{panel:?}"),
-                Line::Pick { name, .. } => name,
+                Line::Pick { name, .. } | Line::Name(name) | Line::Who(name, _) => name,
+                Line::Give(name, ..) | Line::Code(name, ..) => name.into(),
+                Line::Main(name, _) => name,
+                Line::Gap => String::new(),
                 Line::Knob(knob) => format!("{knob:?}"),
                 Line::Turn(turn, _) => format!("{turn:?}"),
             }

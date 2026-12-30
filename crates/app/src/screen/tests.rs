@@ -17,6 +17,7 @@ use crate::settings::Show;
 
 mod dated;
 mod player;
+mod together;
 
 const PROFILE: &str = "pr-camille";
 

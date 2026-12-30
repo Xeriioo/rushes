@@ -515,6 +515,149 @@ pub struct EventsSocketTicket {
     pub protocol: String,
 }
 
+// ---- watching together -------------------------------------------------------------------
+
+/// Absent from a server that does not know rooms, false when the session may not.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WatchTogetherCapabilities {
+    pub allowed: bool,
+    pub state: String,
+    pub socket_protocol: String,
+    /// False for a session that may join a room and not open one.
+    pub staged_selection: bool,
+}
+
+#[derive(Deserialize)]
+pub struct WatchTogetherRoomReadOutputBody {
+    pub room: WatchTogetherRoomSnapshot,
+    pub room_access_token: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomPhase {
+    /// A title may be chosen, nothing plays.
+    #[default]
+    Lobby,
+    Playing,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomPlayback {
+    #[default]
+    Idle,
+    /// For everyone to be ready.
+    Waiting,
+    Paused,
+    Playing,
+}
+
+/// Opens a door: never in a log, even by mistake.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("…")
+    }
+}
+
+/// The room as one member sees it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct WatchTogetherRoomSnapshot {
+    pub room_id: String,
+    pub code: String,
+    /// Only for who may invite.
+    pub invite_path: Option<Secret>,
+    pub phase: RoomPhase,
+    pub playback_state: RoomPlayback,
+    /// Grows with every change.
+    pub generation: i64,
+    /// Grows with every title: what plays has to start again.
+    pub selection_revision: i64,
+    pub selected_content_id: Option<String>,
+    #[serde(deserialize_with = "text_or_number")]
+    pub selected_file_id: Option<String>,
+    /// Where this party had left the title that is chosen.
+    pub resume_position_seconds: Option<f64>,
+    pub anchor_position_seconds: f64,
+    pub anchor_updated_at: String,
+    pub host_connected: bool,
+    pub guest_control_policy: String,
+    pub guests_can_seek: bool,
+    pub self_can_control_transport: bool,
+    pub self_can_seek: bool,
+    pub self_can_manage_room: bool,
+    pub self_ignore_wait: bool,
+    pub members: Vec<WatchTogetherRoomMember>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct WatchTogetherRoomMember {
+    pub profile_id: String,
+    pub display_name: String,
+    pub is_host: bool,
+    pub is_self: bool,
+    pub connected: bool,
+    pub is_ready: bool,
+    pub is_buffering: bool,
+    pub is_syncing: bool,
+}
+
+/// Identifiers are text in an answer, and numbers on the socket.
+fn text_or_number<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Text(String),
+        Number(i64),
+    }
+    Ok(Option::<Id>::deserialize(from)?.map(|id| match id {
+        Id::Text(text) => text,
+        Id::Number(number) => number.to_string(),
+    }))
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherCreateInputBody<'a> {
+    pub room_id: &'a str,
+    pub selection_mode: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherJoinInputBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_token: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherStageInputBody<'a> {
+    pub content_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherPolicyInputBody<'a> {
+    pub guest_control_policy: &'a str,
+    pub guests_can_seek: bool,
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherSourceFallbackInputBody<'a> {
+    pub selection_revision: i64,
+    pub failed_file_id: &'a str,
+    pub reason: &'a str,
+}
+
 // ---- playback ----------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Deserialize)]
@@ -680,7 +823,11 @@ pub struct PlaybackMutation {
 #[derive(Clone, Debug, Deserialize)]
 pub struct WatchDetail {
     pub content_id: String,
+    pub title: Option<String>,
     pub series_id: Option<String>,
+    pub series_title: Option<String>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
     pub versions: Vec<WatchFileVersion>,
     /// BCP 47, empty for none.
     pub effective_subtitle_language: Option<String>,

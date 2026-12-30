@@ -104,6 +104,8 @@ pub struct Motion {
     pub grip: Spring,
     pub page: Spring,
     pub sample: Spring,
+    pub room: Spring,
+    pub room_open: Spring,
     pub sx: Spring,
     pub sy: Spring,
     pub aside: Spring,
@@ -166,6 +168,8 @@ impl Motion {
             grip: fade(g.grip),
             page: fade(g.page),
             sample: fade(g.sample),
+            room: fade(g.room),
+            room_open: Spring::unit(g.room_open, Tune::PANEL),
             sx: Spring::px(state.sx, Tune::SCROLL),
             sy: Spring::px(state.sy, Tune::SCROLL),
             aside: Spring::px(state.aside, Tune::SCROLL),
@@ -298,6 +302,8 @@ impl Motion {
             (&mut self.grip, g.grip),
             (&mut self.page, g.page),
             (&mut self.sample, g.sample),
+            (&mut self.room, g.room),
+            (&mut self.room_open, g.room_open),
         ] {
             spring.goal = goal;
         }
@@ -462,6 +468,8 @@ impl Motion {
             &mut self.grip,
             &mut self.page,
             &mut self.sample,
+            &mut self.room,
+            &mut self.room_open,
             &mut self.lift,
         ]) {
             moving |= spring.step(dt, reduced);

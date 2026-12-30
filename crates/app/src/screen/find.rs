@@ -7,6 +7,7 @@ use gpui::{AnyElement, Context, Entity, Focusable, MouseButton, MouseMoveEvent, 
 use library::model::Only;
 use library::text::fold;
 use library::{Art, Kind};
+use silo::together::Invite;
 use ui::anim::{Entrance, use_spring};
 use ui::spring::Tune;
 use ui::theme::{Type, theme};
@@ -40,6 +41,11 @@ enum What {
     Dated(Page),
     Theme,
     Profile,
+    /// Asks for the code of a room, or goes in it with the one that was typed.
+    Join,
+    Enter,
+    /// The room this window is in.
+    Company,
     /// Nothing here has this name: it can be asked for.
     Request,
 }
@@ -58,6 +64,8 @@ pub(super) struct Find {
     pub field: Entity<TextField>,
     hits: Vec<Hit>,
     at: usize,
+    /// The field is for the code of a room.
+    joining: bool,
     /// Where the user was, and the title in the picture then.
     before: Option<(View, Option<String>)>,
     people: Vec<Somebody>,
@@ -74,14 +82,22 @@ impl Find {
 
     pub fn new(cx: &mut Context<Screen>) -> Self {
         Self {
-            field: cx.new(|cx| TextField::new(tr("Film, série, personne", "Movie, series, person"), cx)),
+            field: cx.new(|cx| TextField::new(Self::asks(false), cx)),
             hits: Vec::new(),
             at: 0,
+            joining: false,
             before: None,
             people: Vec::new(),
             reading: Task::ready(()),
             following: Task::ready(()),
             entered: Entrance::now(),
+        }
+    }
+
+    fn asks(joining: bool) -> &'static str {
+        match joining {
+            true => tr("Code ou lien de la séance", "Code or link of the session"),
+            false => tr("Film, série, personne", "Movie, series, person"),
         }
     }
 }
@@ -98,11 +114,20 @@ impl Screen {
         (self.state.rail_open, self.state.hot, self.state.hot_card) = (false, None, None);
         (self.hover, self.hovered) = (None, None);
         self.find.entered = Entrance::now();
-        self.find.field.update(cx, |field, cx| field.set_text(typed.to_owned(), cx));
+        self.ask_find(false, typed, cx);
         window.focus(&self.find.field.focus_handle(cx), cx);
         // Even when the text did not change.
         self.find_typed(cx);
         self.changed(cx);
+    }
+
+    /// What the field is for.
+    fn ask_find(&mut self, joining: bool, typed: &str, cx: &mut Context<Self>) {
+        self.find.joining = joining;
+        self.find.field.update(cx, |field, cx| {
+            field.set_placeholder(Find::asks(joining));
+            field.set_text(typed.to_owned(), cx);
+        });
     }
 
     /// Back to where the search was opened from. What follows shows it.
@@ -134,7 +159,7 @@ impl Screen {
         self.list_hits(&query);
         self.follow_hit(cx);
         self.find.reading = Task::ready(());
-        if query.is_empty() {
+        if query.is_empty() || self.find.joining {
             return;
         }
         let Some(backend) = &self.backend else {
@@ -179,6 +204,22 @@ impl Screen {
 
     fn list_hits(&mut self, query: &str) {
         let since = std::time::Instant::now();
+        let invite = Invite::read(query).filter(|_| self.together.can.join && self.together.party.is_none());
+        let enter = Hit {
+            what: What::Enter,
+            name: tr("Rejoindre la séance", "Join the session").to_owned(),
+            note: match &invite {
+                Some(Invite::Code(code)) => code.clone(),
+                _ => tr("Lien", "Link").to_owned(),
+            },
+            art: None,
+            icon: "people",
+        };
+        // A link is nothing else. A code can be a word.
+        if self.find.joining || matches!(invite, Some(Invite::Token(_))) {
+            (self.find.at, self.find.hits) = (0, invite.map(|_| enter).into_iter().collect());
+            return;
+        }
         let q = fold(query);
         let titles = &self.library.titles;
         let found: Vec<usize> = if q.is_empty() {
@@ -229,9 +270,15 @@ impl Screen {
         if self.client().is_some() {
             actions.push(plain(What::Profile, tr("Changer de profil", "Switch profile"), action, "home"));
         }
+        if self.together.party.is_some() {
+            actions.push(plain(What::Company, tr("Séance en cours", "Current session"), action, "people"));
+        } else if self.together.can.join {
+            actions.push(plain(What::Join, tr("Rejoindre une séance", "Join a session"), action, "people"));
+        }
         actions.retain(|a| fold(&a.name).contains(&q));
         let mut hits: Vec<Hit> = titles.chain(names).chain(people).chain(actions).take(LINES).collect();
         if hits.is_empty() {
+            hits.extend(invite.map(|_| enter));
             let name = format!("{} « {query} »", tr("Demander", "Request"));
             hits.push(plain(What::Request, &name, tr("Pas dans ta bibliothèque", "Not in your library"), "inbox"));
         }
@@ -340,7 +387,17 @@ impl Screen {
         let Some(hit) = self.find.hits.get(k) else { return };
         let what = hit.what.clone();
         let query = self.find.field.read(cx).text().trim().to_owned();
-        self.leave_find(window, cx);
+        match what {
+            What::Join => {
+                self.ask_find(true, "", cx);
+                return self.find_typed(cx);
+            }
+            // The field stays until the room answers: a wrong letter is quickly changed.
+            What::Enter => {
+                return Invite::read(&query).into_iter().for_each(|invite| self.join_room(invite, window, cx));
+            }
+            _ => self.leave_find(window, cx),
+        }
         match what {
             What::Title(title) => self.open_title(title, window, cx),
             What::Person(id) => {
@@ -358,7 +415,9 @@ impl Screen {
             What::Dated(page) => self.open_dated(page, window, cx),
             What::Theme => self.set(|s| s.light = !s.light, window, cx),
             What::Profile => self.change_profile(window, cx),
+            What::Company => self.unfold_company(cx),
             What::Request => self.search_requests(&query, window, cx),
+            What::Join | What::Enter => {}
         }
     }
 
@@ -412,7 +471,8 @@ impl Screen {
                 .on_click(cx.listener(move |this, _, window, cx| this.run_hit(k, window, cx)));
             lines.push(line);
         }
-        let mark = div().absolute().left_0().right_0().top(px(mark)).h(px(FIND_ROW)).rounded(px(13.)).bg(t.tile);
+        let mark = (!lines.is_empty())
+            .then(|| div().absolute().left_0().right_0().top(px(mark)).h(px(FIND_ROW)).rounded(px(13.)).bg(t.tile));
         let panel = div()
             .id("find")
             .absolute()
@@ -439,7 +499,7 @@ impl Screen {
                     .text_color(t.fg)
                     .child(div().w_full().child(find.field.clone())),
             )
-            .child(div().relative().mx(px(PAD)).child(mark).children(lines));
+            .child(div().relative().mx(px(PAD)).children(mark).children(lines));
         Some(panel.into_any_element())
     }
 }

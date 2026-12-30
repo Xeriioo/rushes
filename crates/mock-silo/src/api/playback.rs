@@ -602,7 +602,8 @@ fn apply(app: &App, id: &str, profile: &str, sample: Sample) -> Result<&'static 
         }
     }
     session.sample = Some(sample);
-    if session.persist {
+    // Nobody goes back to the start: it says nothing, and leaves what is known.
+    if session.persist && sample.position > 0.0 {
         let content_id = session.content_id.clone();
         if let Some(node) = app.catalog.find(&content_id) {
             let duration = app.duration_of(node);
@@ -691,15 +692,16 @@ async fn stop(
     session.stopped = Some(receipt.clone());
     if session.persist {
         let content_id = session.content_id.clone();
-        let (reported, started_at) = (session.sample.is_some(), session.started_at);
+        let (reported, started_at) = (session.sample, session.started_at);
         // The real server keeps where a session started even when nothing was ever
         // reported, as long as that is far enough in to be resumed.
         let duration = app.catalog.find(&content_id).map_or(0.0, |node| app.duration_of(node));
-        let kept_start = !reported && duration > 0.0 && started_at >= duration * MIN_RESUME;
+        let kept_start = reported.is_none() && duration > 0.0 && started_at >= duration * MIN_RESUME;
         if kept_start {
             store.profile(&viewer.profile).record(&content_id, started_at, duration, jiff::Timestamp::now());
         }
-        if reported || kept_start {
+        // A session that ends at its start leaves no trace.
+        if reported.is_some_and(|s| s.position > 0.0) || kept_start {
             store.profile(&viewer.profile).watched(&content_id, "playback");
             app.user_changed(&viewer.profile, &content_id, "progress", json!({ "playback_stopped": true }));
         }

@@ -11,6 +11,7 @@ mod marks;
 pub mod playback;
 pub mod requests;
 pub mod settings;
+pub mod together;
 pub mod types;
 
 pub use auth::{Poll, Waiting};

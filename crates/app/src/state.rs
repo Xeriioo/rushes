@@ -68,6 +68,16 @@ impl Page {
     }
 }
 
+/// The room this window is in, as the pages show it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Room {
+    #[default]
+    None,
+    /// One line.
+    Folded,
+    Open,
+}
+
 /// A place the user went on from, to go back there as it was.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
@@ -108,6 +118,7 @@ pub struct State {
     pub open: bool,
     /// The film that plays is in the corner of the window.
     pub mini: bool,
+    pub room: Room,
     /// The strip of scenes is up during playback.
     pub scenes: bool,
     /// The title in the picture.

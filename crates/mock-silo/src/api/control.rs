@@ -23,6 +23,7 @@ pub(super) fn routes() -> Routes {
         .route("/mock/playback", post(playback))
         .route("/mock/events/close", post(close_events))
         .route("/mock/library/changed", post(library_changed))
+        .route("/mock/room", post(super::together::pull))
         .route("/mock/log", get(log))
         .route("/mock/state", get(state))
 }

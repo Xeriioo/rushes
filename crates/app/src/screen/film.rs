@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, ScrollHandle, Task, Window};
 use library::sheet::Episode;
 use library::{Art, Title, sync};
 use player::{Beside, EndReason, LoadRequest, PlayerEvent, PlayerStats, SeekTo, Track, TrackKind};
-use silo::playback::{AUTO, Again};
+use silo::playback::{AUTO, Again, Machine};
 use silo::types::{
     AudioPreferenceUpdate, SelectedTracksV3, SubtitleInventoryItemV3, SubtitlePreferenceUpdate, SubtitleSearchResult,
     TrackIdentityV3, WatchDetail, WatchFileVersion, WatchMarker, WatchTrickplay,
@@ -27,10 +28,11 @@ use crate::i18n::tr;
 use crate::knob::{self, DELAY, Knob};
 use crate::layout::{self, Box2};
 use crate::meter;
-use crate::play::{self, Load, Order, Place, Refusal, Told};
+use crate::play::{self, Load, Order, Place, Refusal, Told, Window as Reach, Worth};
 use crate::settings::Sight;
 use crate::state::{State, Tab, View};
 use crate::timeline::Timeline;
+use crate::together::{Here, Want};
 
 /// Dolby Vision without a base layer that other players understand.
 pub(super) fn unshowable(tracks: &[Track]) -> bool {
@@ -39,6 +41,8 @@ pub(super) fn unshowable(tracks: &[Track]) -> bool {
 
 /// The controls leave this long after the last sign of the user.
 const CALM: Duration = Duration::from_millis(2800);
+/// Without news of mpv for this long, a film that should go on does not.
+const STUCK: Duration = Duration::from_millis(500);
 /// Without a new picture, the film waits: said after this long…
 const STALL: Duration = Duration::from_secs(2);
 /// …and the server is asked again after this one.
@@ -62,6 +66,10 @@ pub(super) const FADE: Duration = Duration::from_millis(420);
 const ABOVE: f32 = 14.;
 /// What a key did is said for this long.
 pub(super) const FLASH: Duration = Duration::from_millis(900);
+/// A film that others move has to play for this long somewhere before that place is worth keeping.
+const WATCHED: f64 = 10.;
+/// Two positions mpv says one after the other are not further apart than this.
+const STRIDE: std::ops::RangeInclusive<f64> = -0.5..=2.;
 /// The chapter before, rather than the start of this one, for this many seconds after it started.
 const AGAIN: f64 = 3.;
 
@@ -75,6 +83,15 @@ pub(super) struct What {
     /// Season and number.
     pub episode: Option<(u32, u32)>,
     pub minutes: f32,
+}
+
+/// How a film is opened for a room.
+pub(super) struct Shared {
+    /// Its title in the library, which may not have it.
+    pub key: Option<String>,
+    pub file: Option<String>,
+    /// The room is not paused.
+    pub on: bool,
 }
 
 /// When the film stops by itself.
@@ -141,8 +158,23 @@ pub(super) struct Playing {
     /// What the user wants, whatever the film does.
     pub on: bool,
     place: Place,
+    /// When mpv last said so.
+    placed: Instant,
     /// Where the film is being taken, until it is there.
     seeking: Option<f64>,
+    /// Where the room was asked to go. The film goes when it answers.
+    pub wanted: Option<f64>,
+    /// The film of the room: what the user does with it goes through the room.
+    pub shared: bool,
+    /// Others chose where it is: only what is really watched is kept.
+    guided: bool,
+    /// Seconds played since the last jump, and the last one worth keeping.
+    played: f64,
+    watched: Option<f64>,
+    /// The file everyone in the room watches.
+    fixed: Option<String>,
+    /// How fast it goes to come back to the room.
+    rate: f64,
     pub load: Option<Box<Load>>,
     pub detail: Option<Box<WatchDetail>>,
     /// The file is open, and its tracks were chosen.
@@ -270,7 +302,15 @@ impl Playing {
             orders: None,
             on: true,
             place,
+            placed: Instant::now(),
             seeking: None,
+            wanted: None,
+            shared: false,
+            guided: false,
+            played: 0.,
+            watched: None,
+            fixed: None,
+            rate: 1.,
             load: None,
             detail: None,
             loaded: false,
@@ -325,14 +365,68 @@ impl Playing {
         }
     }
 
-    /// Second of the film on screen, or being taken to.
     /// The next size is given to mpv at once.
     pub fn forget_size(&mut self) {
         self.size = (0, 0);
     }
 
+    /// Second of the film to show: where it is, or is asked to go.
     pub fn position(&self) -> f64 {
+        self.wanted.unwrap_or(self.at())
+    }
+
+    /// Second of the film on screen, or being taken to. The room may refuse the one it was asked for.
+    fn at(&self) -> f64 {
         self.seeking.unwrap_or(self.place.position)
+    }
+
+    /// mpv is at this second.
+    fn advance(&mut self, at: f64) {
+        let step = at - self.place.position;
+        if !STRIDE.contains(&step) {
+            self.played = 0.;
+        } else if self.seeking.is_none() {
+            self.played += step.max(0.);
+        }
+        self.place.position = at;
+        self.watch();
+    }
+
+    fn watch(&mut self) {
+        if self.guided && self.played >= WATCHED {
+            self.watched = Some(self.place.position);
+            // Nobody else moves it any more, and it was watched where they left it.
+            self.guided = self.shared;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn seeking(&self) -> Option<f64> {
+        self.seeking
+    }
+
+    /// What a room has to know of it.
+    pub fn beside_others(&self, now: Instant) -> Here {
+        let since = now.saturating_duration_since(self.placed);
+        let busy = self.seeking.is_some() || self.held.is_some();
+        let still = self.on && self.loaded && !busy && since > STUCK;
+        // mpv does not speak at each image.
+        let since = if self.on && self.loaded && !busy { since.min(STUCK).as_secs_f64() * self.rate } else { 0. };
+        Here {
+            position: self.place.position + since,
+            duration: self.place.duration,
+            on: self.on,
+            open: self.loaded || self.ended,
+            busy,
+            still,
+            ended: self.ended,
+            window: self.load.as_ref().map_or(Reach::default(), |l| l.window),
+        }
+    }
+
+    pub fn set_rate(&mut self, rate: f64) {
+        self.rate = rate;
+        self.tell(|p| p.set_speed(rate));
     }
 
     pub fn duration(&self) -> f64 {
@@ -400,7 +494,7 @@ impl Playing {
         if self.held.is_none() {
             self.undo = (self.audio, self.subtitle.clone());
         }
-        (self.held, self.waiting) = (Some(self.position()), true);
+        (self.held, self.waiting) = (Some(self.at()), true);
         self.tell(|p| p.pause());
     }
 
@@ -414,7 +508,12 @@ impl Playing {
 
     fn here(&self) -> Place {
         let looking = self.taken.filter(|_| self.line.held().is_some());
-        Place { position: looking.unwrap_or(self.position()), paused: !self.on, ..self.place }
+        let worth = match self.watched {
+            _ if !self.guided => Worth::Here,
+            Some(at) => Worth::Only(at),
+            None => Worth::Nothing,
+        };
+        Place { position: looking.unwrap_or(self.at()), paused: !self.on, worth, ..self.place }
     }
 
     /// Opens `load` at this second of it, with the tracks that were chosen.
@@ -580,9 +679,17 @@ impl Screen {
         }
     }
 
-    pub(super) fn play(&mut self, what: What, from: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
-        (self.page.play, self.page.strip) = (false, false);
-        if self.state.mini && self.playing.as_ref().is_some_and(|p| p.what.id == what.id) {
+    /// Plays it here, for the room when `shared` says so.
+    pub(super) fn play_here(
+        &mut self,
+        what: What,
+        from: Option<f64>,
+        shared: Option<Shared>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let again = self.state.mini && shared.is_none();
+        if again && self.playing.as_ref().is_some_and(|p| p.what.id == what.id) {
             self.grow_film(window, cx);
             return from.into_iter().for_each(|at| self.seek(at, cx));
         }
@@ -618,8 +725,16 @@ impl Screen {
                 engine
             }
         };
+        playing.key = match &shared {
+            Some(shared) => shared.key.clone(),
+            None => self.library.titles.get(self.state.current).map(|t| t.id.clone()),
+        }
+        .unwrap_or_default();
+        if let Some(Shared { file, on, .. }) = shared {
+            (playing.shared, playing.guided) = (true, true);
+            (playing.fixed, playing.on, playing.speed) = (file, on, 100);
+        }
         playing.place.position = from.unwrap_or(0.);
-        playing.key = self.library.titles.get(self.state.current).map(|t| t.id.clone()).unwrap_or_default();
         self.aspect = None;
         self.playing = Some(playing);
         self.state.view = View::Play;
@@ -630,6 +745,8 @@ impl Screen {
         window.focus(&self.focus, cx);
         self.read_tiles(cx);
         match engine {
+            #[cfg(test)]
+            _ if self.pretends.is_some() => self.run_film(Arc::default(), from, window, cx),
             Some(engine) => self.start(engine, from, window, cx),
             None => {
                 let ahead = self.preview.ahead.take();
@@ -640,7 +757,7 @@ impl Screen {
                         Ok(engine) => this.start(engine, from, window, cx),
                         Err(error) => {
                             log::error!("no player: {error}");
-                            this.quit_film(window, cx);
+                            this.close_film(window, cx);
                             let text = tr("La vidéo ne démarre pas sur ce PC.", "Video does not start on this PC.");
                             this.complain(text, cx);
                         }
@@ -661,35 +778,16 @@ impl Screen {
         // What the last film still had to say.
         while engine.events.try_recv().is_ok() {}
         playing.before = engine.film().and_then(|f| f.picture()).map_or(0, |p| p.sequence());
-        let (orders, receive) = mpsc::unbounded_channel();
-        let (tell, told) = flume::unbounded();
-        let film = play::Film {
-            id: playing.what.id.clone(),
-            file: playing.what.file.clone(),
-            from,
-            quality: playing.quality.clone(),
-        };
-        let (client, db) = self.backend.as_ref().map_or((None, None), |b| (b.client.clone(), b.db()));
-        let work = play::run(client, db, engine.machine.clone(), film, receive, tell);
-        match &mut self.backend {
-            Some(backend) => {
-                let done = backend.run_film(work);
-                cx.spawn(async move |this, cx| {
-                    done.await;
-                    // How far each title is changed.
-                    _ = this.update(cx, |this, _| this.backend.as_ref().map(|b| b.show_again()));
-                })
-                .detach();
-            }
-            None => cx.background_executor().spawn(work).detach(),
-        }
         let (frames, events) = (engine.frames.clone(), engine.events.clone());
         let (mute, speed) = (playing.mute, f64::from(playing.speed) / 100.);
         engine.tell(|p| p.set_mute(mute));
         engine.tell(|p| p.set_speed(speed));
         engine.tell(|p| p.shift_subtitles(0.));
-        (playing.engine, playing.orders) = (Some(engine), Some(orders));
-        playing._tasks = vec![
+        let machine = engine.machine.clone();
+        playing.engine = Some(engine);
+        self.run_film(machine, from, window, cx);
+        let Some(playing) = &mut self.playing else { return };
+        playing._tasks.extend([
             cx.spawn(async move |this, cx| {
                 while frames.recv_async().await.is_ok() {
                     if this.update(cx, |this, cx| this.new_frame(cx)).is_err() {
@@ -704,6 +802,41 @@ impl Screen {
                     }
                 }
             }),
+        ]);
+        self.size_film(window);
+        self.dress_film();
+        self.send_sound(cx);
+    }
+
+    /// What talks to the server about the film, for as long as it plays.
+    fn run_film(&mut self, machine: Arc<Machine>, from: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(playing) = &mut self.playing else { return };
+        let (orders, receive) = mpsc::unbounded_channel();
+        let (tell, told) = flume::unbounded();
+        let film = play::Film {
+            id: playing.what.id.clone(),
+            file: playing.what.file.clone(),
+            from,
+            quality: playing.quality.clone(),
+            fixed: playing.fixed.clone(),
+            shared: playing.shared,
+        };
+        let (client, db) = self.backend.as_ref().map_or((None, None), |b| (b.client.clone(), b.db()));
+        let work = play::run(client, db, machine, film, receive, tell);
+        match &mut self.backend {
+            Some(backend) => {
+                let done = backend.run_film(work);
+                cx.spawn(async move |this, cx| {
+                    done.await;
+                    // How far each title is changed.
+                    _ = this.update(cx, |this, _| this.backend.as_ref().map(|b| b.show_again()));
+                })
+                .detach();
+            }
+            None => cx.background_executor().spawn(work).detach(),
+        }
+        playing.orders = Some(orders);
+        playing._tasks = vec![
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok(told) = told.recv_async().await {
                     if this.update_in(cx, |this, window, cx| this.told(told, window, cx)).is_err() {
@@ -720,9 +853,6 @@ impl Screen {
                 }
             }),
         ];
-        self.size_film(window);
-        self.dress_film();
-        self.send_sound(cx);
     }
 
     /// Sends the sound where the settings say.
@@ -798,7 +928,8 @@ impl Screen {
                 if at != p.place.position {
                     (p.moved, p.waiting) = (Instant::now(), false);
                 }
-                p.place.position = at;
+                p.advance(at);
+                p.placed = Instant::now();
                 if (at - p.tries.1).abs() > 20. {
                     p.tries = (0, at);
                 }
@@ -809,7 +940,7 @@ impl Screen {
                 if p.held.is_none() {
                     (p.seeking, p.waiting) = (None, false);
                 }
-                p.moved = Instant::now();
+                (p.moved, p.placed) = (Instant::now(), Instant::now());
             }
             // The server knows the length better than a stream that starts in the middle.
             PlayerEvent::Duration(length) if p.load.as_ref().is_some_and(|l| l.source.duration_seconds.is_none()) => {
@@ -842,6 +973,7 @@ impl Screen {
                 } else {
                     p.ended = true;
                     p.place.position = p.place.duration;
+                    p.watch();
                     self.finish(window, cx);
                 }
             }
@@ -852,7 +984,7 @@ impl Screen {
                 self.broken("load_failed", window, cx);
             }
             PlayerEvent::Error(error) => log::debug!("player: {error}"),
-            PlayerEvent::Shutdown => self.quit_film(window, cx),
+            PlayerEvent::Shutdown => self.close_film(window, cx),
             _ => {}
         }
         cx.notify();
@@ -861,11 +993,11 @@ impl Screen {
     /// The film stopped before its end.
     fn broken(&mut self, why: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.playing else { return };
-        let at = p.position();
+        let at = p.at();
         p.tries.0 += 1;
         if p.local() || p.tries.0 > TRIES {
             let text = tr("La lecture s’est arrêtée : ce fichier ne se lit pas.", "Playback stopped: unreadable file.");
-            self.quit_film(window, cx);
+            self.close_film(window, cx);
             return self.complain(text, cx);
         }
         (p.seeking, p.waiting, p.moved) = (Some(at), true, Instant::now());
@@ -899,7 +1031,7 @@ impl Screen {
                 let place = p.let_go();
                 self.complain(tr("Silo n’a pas pu changer la lecture.", "Silo could not change the playback."), cx);
                 if let Some(at) = place {
-                    self.seek(at, cx);
+                    self.seek_here(at, false, cx);
                 }
             }
             Told::Instead => {
@@ -908,8 +1040,14 @@ impl Screen {
             }
             Told::Waiting => p.waiting = true,
             Told::Refused(refusal) => {
-                let text = refused(&refusal, p.local());
-                self.quit_film(window, cx);
+                let (text, shared) = (refused(&refusal, p.local()), p.shared);
+                if let Refusal::Server(reason) = &refusal
+                    && shared
+                    && self.ask_another_file(reason, window, cx)
+                {
+                    return cx.notify();
+                }
+                self.close_film(window, cx);
                 self.complain(text, cx);
             }
             Told::Gone { paused_too_long } => {
@@ -976,7 +1114,7 @@ impl Screen {
             p.load = Some(load);
             self.apply_subtitle();
             if let Some(at) = held {
-                self.seek(at, cx);
+                self.seek_here(at, false, cx);
             }
             return self.changed(cx);
         }
@@ -1011,7 +1149,7 @@ impl Screen {
         p.settled = true;
         if !p.local() && p.tracks_of(TrackKind::Video).any(|t| t.dolby_vision_profile == Some(5)) {
             // Its colours only make sense to a Dolby Vision screen: green and purple faces otherwise.
-            return p.order(Order::Again(Again::Failed("unsupported_dynamic_range"), p.position()));
+            return p.order(Order::Again(Again::Failed("unsupported_dynamic_range"), p.at()));
         }
         if p.local() {
             let number = |p: &Playing, k: usize| p.tracks_of(TrackKind::Audio).nth(k).map(|t| t.id);
@@ -1067,7 +1205,7 @@ impl Screen {
             return p.tell(|p| p.select_subtitle(Some(inside)));
         }
         if track.delivery == "burn_in_only" {
-            return p.order(Order::Again(Again::Tracks(p.selection()), p.position()));
+            return p.order(Order::Again(Again::Tracks(p.selection()), p.at()));
         }
         match p.texts.get(id) {
             Some(path) => p.tell(|p| p.add_subtitle(&path.to_string_lossy(), Some(id), track.language.as_deref())),
@@ -1094,6 +1232,10 @@ impl Screen {
             if let Some(next) = &mut self.next {
                 next.wait = None;
             }
+            // The others go on without who sleeps, unless they are their host: then everyone stops.
+            if !self.hosts() {
+                self.leave_room(cx);
+            }
             self.set_playing(false, window, cx);
             self.flash("moon", tr("Bonne nuit", "Good night").to_owned(), cx);
         }
@@ -1113,7 +1255,8 @@ impl Screen {
         if let Some(left) = self.next.as_mut().filter(|_| on).and_then(|n| n.wait.as_mut()) {
             *left = left.saturating_sub(1);
             if *left == 0 {
-                self.play_next(window, cx);
+                // Nobody pressed anything: it is not for the room this window may be in.
+                self.go_on(false, window, cx);
             }
         }
     }
@@ -1135,17 +1278,18 @@ impl Screen {
         .detach();
     }
 
-    fn remote(&mut self, remote: Remote, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remote(&mut self, remote: Remote, window: &mut Window, cx: &mut Context<Self>) {
         let end = self.state.view == View::End;
         let Some(p) = &self.playing else { return };
         match remote {
             Remote::PlayPause => self.toggle_play(window, cx),
             Remote::Play => self.set_playing(true, window, cx),
             Remote::Pause => self.set_playing(false, window, cx),
-            Remote::Stop => self.quit_film(window, cx),
+            // A headset that is put down says so too: it is not for everyone.
+            Remote::Stop => self.close_film(window, cx),
             Remote::Next if end => self.play_next(window, cx),
             // Only from one episode to the next: a film left by mistake is a nuisance.
-            Remote::Next if p.what.episode.is_some() => {
+            Remote::Next if p.what.episode.is_some() && (!p.shared || self.hosts()) => {
                 self.next = self.what_next();
                 self.play_next(window, cx);
             }
@@ -1222,13 +1366,38 @@ impl Screen {
 
     pub(super) fn set_playing(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.playing else { return };
+        if p.gone {
+            return if on {
+                self.play_again(window, cx)
+            };
+        }
+        if !p.shared {
+            return self.set_playing_here(on, window, cx);
+        }
+        self.ask_company(if on { Want::Play } else { Want::Pause }, window, cx);
+    }
+
+    /// Opens again a film whose session the server ended.
+    fn play_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.playing else { return };
+        let (what, at) = (p.what.clone(), p.position());
+        if p.shared {
+            return self.open_shared(window, cx);
+        }
+        self.play_here(what, Some(at), None, window, cx);
+    }
+
+    /// Without asking the room.
+    pub(super) fn set_playing_here(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.playing else { return };
+        if p.gone && on {
+            return self.play_again(window, cx);
+        }
         if p.on == on {
             return;
         }
-        if p.gone {
-            let (what, at) = (p.what.clone(), p.position());
-            return self.play(what, Some(at), window, cx);
-        }
+        // Counted from now: nothing was said while it was paused.
+        p.placed = Instant::now();
         (p.on, p.moved, p.waiting) = (on, Instant::now(), p.held.is_some());
         if p.held.is_none() {
             p.tell(|p| p.set_paused(!on));
@@ -1248,8 +1417,22 @@ impl Screen {
     }
 
     pub(super) fn seek_to(&mut self, to: f64, near: bool, cx: &mut Context<Self>) {
-        let Some(p) = &mut self.playing else { return };
         self.last_input = Instant::now();
+        let Some(p) = self.playing.as_ref().filter(|p| p.shared) else {
+            // A place that was chosen here is ours, wherever the film was before.
+            self.playing.iter_mut().for_each(|p| p.guided = false);
+            return self.seek_here(to, near, cx);
+        };
+        // What the hand looks for on the line is not for everyone: only where it stops.
+        if !near {
+            let to = to.clamp(0., (p.place.duration - 1.).max(0.));
+            self.ask_company_to_seek(to, cx);
+        }
+    }
+
+    /// Without asking the room.
+    pub(super) fn seek_here(&mut self, to: f64, near: bool, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.playing else { return };
         let to = to.clamp(0., (p.place.duration - 1.).max(0.));
         if p.held.is_some() {
             // Another stream is on its way: it starts there.
@@ -1267,7 +1450,7 @@ impl Screen {
                 _ = this.update(cx, |this, cx| {
                     let held = this.playing.as_ref().and_then(|p| Some(f64::from(p.line.held()?) * p.duration()));
                     if let Some(at) = held {
-                        this.seek_to(at, false, cx);
+                        this.seek_here(at, false, cx);
                     }
                 });
             });
@@ -1275,8 +1458,10 @@ impl Screen {
         (p.seeking, p.moved) = (Some(to), Instant::now());
         // mpv let go of the file at its end.
         if p.ended && whole {
-            let request = LoadRequest { paused: false, ..p.request(load, to - load.offset) };
-            (p.ended, p.settled, p.on) = (false, false, true);
+            // Going back in it starts it again. In a room, the room says.
+            p.on |= !p.shared;
+            let request = p.request(load, to - load.offset);
+            (p.ended, p.settled) = (false, false);
             p.tracks.clear();
             p.tell(|p| p.load(&request));
         } else if p.loaded && inside {
@@ -1306,7 +1491,7 @@ impl Screen {
     }
 
     pub(super) fn set_speed(&mut self, percent: u32, cx: &mut Context<Self>) {
-        let Some(p) = &mut self.playing else { return };
+        let Some(p) = self.playing.as_mut().filter(|p| !p.shared) else { return };
         p.speed = percent.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1]);
         let speed = f64::from(p.speed) / 100.;
         p.tell(|p| p.set_speed(speed));
@@ -1321,6 +1506,9 @@ impl Screen {
     // The keys act where no menu shows it: they say what they did.
 
     pub(super) fn speed_said(&mut self, up: bool, cx: &mut Context<Self>) {
+        if self.playing.as_ref().is_some_and(|p| p.shared) {
+            return;
+        }
         self.turn_speed(up, cx);
         let speed = self.playing.as_ref().map_or(100, |p| p.speed);
         self.flash("play", speed_text(speed), cx);
@@ -1374,6 +1562,9 @@ impl Screen {
 
     /// One image further or back, on a film that is paused.
     pub(super) fn step_image(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.playing.as_ref().is_some_and(|p| p.shared) {
+            return;
+        }
         self.set_playing(false, window, cx);
         if let Some(p) = self.playing.as_ref().filter(|p| p.loaded && p.held.is_none()) {
             p.tell(|p| p.step_frame(forward));
@@ -1398,7 +1589,8 @@ impl Screen {
 
     /// The episode before or after this one, in the order of the page.
     pub(super) fn beside(&self, forward: bool) -> Option<What> {
-        let playing = self.playing.as_ref()?;
+        // What a room watches is for its host to choose.
+        let playing = self.playing.as_ref().filter(|p| !p.shared || self.hosts())?;
         let title = self.library.titles.get(self.state.current).filter(|t| t.is_series())?;
         let episodes = &Some(&self.page.sheet).filter(|s| s.id == title.id)?.episodes;
         let at = episodes.iter().position(|e| e.id == playing.what.id)?;
@@ -1436,7 +1628,7 @@ impl Screen {
         }
         p.hold();
         p.quality.clone_from(&label);
-        p.order(Order::Again(Again::Quality(label, p.selection()), p.position()));
+        p.order(Order::Again(Again::Quality(label, p.selection()), p.at()));
         cx.notify();
     }
 
@@ -1444,7 +1636,7 @@ impl Screen {
     pub(super) fn choose_version(&mut self, file: &str, cx: &mut Context<Self>) {
         let Some(p) = &mut self.playing else { return };
         // Before the first image, the place to start at is only known by the server.
-        if p.load.is_none() || p.gone {
+        if p.load.is_none() || p.gone || p.shared {
             return;
         }
         let here = p.version().map(|v| v.file_id.clone());
@@ -1454,7 +1646,7 @@ impl Screen {
         let same = (0..wanted.audio_tracks.len()).find(|k| heard.is_some() && spoken(wanted, *k) == heard);
         let audio = same.map(|k| k as i64).or(wanted.effective_audio_track_index);
         p.hold();
-        p.order(Order::Version(file.to_owned(), p.position(), audio));
+        p.order(Order::Version(file.to_owned(), p.at(), audio));
         cx.notify();
     }
 
@@ -1504,7 +1696,7 @@ impl Screen {
         if p.converted() {
             p.hold();
             p.audio = Some(k);
-            p.order(Order::Again(Again::Tracks(p.selection()), p.position()));
+            p.order(Order::Again(Again::Tracks(p.selection()), p.at()));
         } else {
             p.audio = Some(k);
             if let Some(id) = p.tracks_of(TrackKind::Audio).nth(k).map(|t| t.id) {
@@ -1537,7 +1729,7 @@ impl Screen {
         }
         p.subtitle = wanted;
         if burned {
-            p.order(Order::Again(Again::Tracks(p.selection()), p.position()));
+            p.order(Order::Again(Again::Tracks(p.selection()), p.at()));
         } else {
             p.order(Order::Chose(p.selection()));
             self.apply_subtitle();
@@ -1565,16 +1757,37 @@ impl Screen {
         cx.notify();
     }
 
-    /// Back to the page of the title. The last picture stays while the still comes back.
+    /// The way back from the film. The one of a room goes on in the corner: leaving is a choice of its own.
+    pub(super) fn leave_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.playing.as_ref().is_some_and(|p| p.shared) {
+            true => self.shrink_film(window, cx),
+            false => self.quit_film(window, cx),
+        }
+    }
+
+    /// The film is over for this window, and for the room when it is its host who says so.
     pub(super) fn quit_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.playing.as_ref().is_some_and(|p| p.shared) {
+            self.stop_company(window, cx);
+        }
+        self.close_film(window, cx);
+    }
+
+    /// Back to the page of the title. A room goes on without this window, which may come back: that is all a failure
+    /// of this PC may do. The last picture stays while the still comes back.
+    pub(super) fn close_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_over_film();
         let Some(mut p) = self.playing.take() else { return };
         let mini = std::mem::take(&mut self.state.mini);
         self.leaving = p.picture().filter(|_| !mini).map(|(picture, _)| (picture, Instant::now()));
-        let at = p.here().position;
-        let share = at / p.place.duration.max(1.);
-        let over = share >= OVER;
-        if p.shown.is_some() {
+        let kept = match p.here() {
+            Place { worth: Worth::Here, position, .. } => Some(position),
+            Place { worth: Worth::Only(at), .. } => Some(at),
+            _ => None,
+        };
+        if let Some(at) = kept.filter(|_| p.shown.is_some()) {
+            let share = at / p.place.duration.max(1.);
+            let over = share >= OVER;
             self.left = Some((p.what.id.clone(), if over { 0. } else { at }));
             // The button says so at once: the database is read again a little later.
             let film = self.library.find(&p.key).and_then(|k| self.library.titles.get_mut(k));
@@ -1609,7 +1822,9 @@ impl Screen {
     /// Once: going back to an intro means it is wanted.
     fn skip_intro(&mut self, cx: &mut Context<Self>) {
         let wanted = self.settings.skip_intros && self.state.view == View::Play;
-        let Some(p) = self.playing.as_mut().filter(|p| wanted && !p.skipped && p.seeking.is_none()) else { return };
+        let Some(p) = self.playing.as_mut().filter(|p| wanted && !p.shared && !p.skipped && p.seeking.is_none()) else {
+            return;
+        };
         if let Some(end) = p.intro().filter(|_| p.line.held().is_none()) {
             p.skipped = true;
             self.seek(end, cx);
@@ -1619,7 +1834,13 @@ impl Screen {
     fn look_for_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.playing else { return };
         let there = p.credits().is_some_and(|at| p.place.position >= at);
-        if there && !p.stay && p.seeking.is_none() && p.line.held().is_none() && self.state.view == View::Play {
+        if there
+            && !p.stay
+            && !p.shared
+            && p.seeking.is_none()
+            && p.line.held().is_none()
+            && self.state.view == View::Play
+        {
             self.finish(window, cx);
         }
     }
@@ -1627,6 +1848,10 @@ impl Screen {
     /// Presents what follows. A film that has nothing after it goes on to its last image.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ended = self.playing.as_ref().is_some_and(|p| p.ended);
+        if self.playing.as_ref().is_some_and(|p| p.shared) {
+            // The room says what comes after, once everyone is there.
+            return;
+        }
         if self.state.mini {
             // Nothing takes the place of what is being looked at.
             if ended {
@@ -1700,6 +1925,11 @@ impl Screen {
     }
 
     pub(super) fn play_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_on(true, window, cx);
+    }
+
+    /// Plays what follows, for the room too when it was `asked`.
+    fn go_on(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(next) = self.next.take() else { return };
         if next.title != self.state.current {
             self.state.current = next.title;
@@ -1711,7 +1941,8 @@ impl Screen {
             self.read_sheet(cx);
         }
         match next.what {
-            Some(what) => self.play(what, None, window, cx),
+            Some(what) if asked => self.play(what, None, window, cx),
+            Some(what) => self.play_alone(what, None, window, cx),
             None => {
                 self.quit_film(window, cx);
                 self.page.play = true;
@@ -1901,6 +2132,15 @@ fn first_subtitle(detail: &WatchDetail, audio: Option<usize>, tracks: &[Subtitle
     found.map(|t| t.track_id.clone())
 }
 
+/// How a film plays when there is no mpv to play it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pretence {
+    Plays,
+    /// No data comes.
+    Dry,
+}
+
 /// A film without mpv, for the machines that have no graphics card: what the user does ends in the orders it returns,
 /// and what the server says is told by hand.
 #[cfg(test)]
@@ -1915,6 +2155,33 @@ impl Screen {
         self.last_input = Instant::now();
         self.changed(cx);
         asked
+    }
+
+    /// What mpv would say by now of a film that plays without it.
+    pub(super) fn play_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.playing.as_ref().filter(|p| p.load.is_some()) else { return };
+        if self.pretends != Some(Pretence::Plays) || p.gone || p.ended {
+            return;
+        }
+        let offset = p.load.as_ref().map_or(0., |l| l.offset);
+        let went = p.placed.elapsed().as_secs_f64() * p.rate;
+        let (loaded, seeking, on, held) = (p.loaded, p.seeking, p.on, p.held.is_some());
+        let at = seeking.unwrap_or(p.place.position + if on { went } else { 0. });
+        if !loaded {
+            self.player_said(PlayerEvent::Loaded, window, cx);
+        }
+        let Some(p) = self.playing.as_mut().filter(|_| !held) else { return };
+        p.shown.get_or_insert(Instant::now());
+        if at >= p.place.duration - 0.05 {
+            (p.place.position, p.seeking) = (p.place.duration, None);
+            return self.player_said(PlayerEvent::Ended(EndReason::Eof), window, cx);
+        }
+        if on || seeking.is_some() {
+            self.player_said(PlayerEvent::Position(at - offset), window, cx);
+        }
+        if seeking.is_some() {
+            self.player_said(PlayerEvent::Restarted, window, cx);
+        }
     }
 
     pub(super) fn answer(&mut self, told: Told, window: &mut Window, cx: &mut Context<Self>) {
@@ -1991,6 +2258,35 @@ mod tests {
         assert_eq!(read("2.eng.sdh.srt", Some("eng")), ("eng".into(), false, true));
         assert_eq!(read("fr.srt", Some("fr")), ("fr".into(), false, false));
         assert_eq!(read("srt", None), (String::new(), false, false));
+    }
+
+    #[test]
+    fn only_what_is_watched_is_worth_keeping() {
+        let what = What { id: "a".into(), file: None, title: "A".into(), episode: None, minutes: 60. };
+        let mut p = Playing::new(what);
+        (p.shared, p.guided, p.place.duration) = (true, true, 3600.);
+        let watch = |p: &mut Playing, from: f64, seconds: u32| {
+            p.advance(from);
+            (1..=seconds * 4).for_each(|k| p.advance(from + f64::from(k) / 4.));
+        };
+        watch(&mut p, 3420., 9);
+        assert_eq!(p.here().worth, Worth::Nothing, "crossed");
+        watch(&mut p, 600., 11);
+        assert_eq!(p.here().worth, Worth::Only(611.), "watched");
+        // Where the others are asked to go is not where the film is, nor is where it is being taken.
+        p.wanted = Some(3420.);
+        assert_eq!((p.position(), p.here().position), (3420., 611.));
+        (p.wanted, p.seeking) = (None, Some(3420.));
+        watch(&mut p, 3420., 30);
+        assert_eq!(p.here().worth, Worth::Only(611.), "it is still loading");
+        p.seeking = None;
+        watch(&mut p, 3421., 5);
+        assert_eq!(p.here().worth, Worth::Only(611.));
+        // Alone again, it is ours as soon as it was watched a little.
+        p.shared = false;
+        assert_eq!(p.here().worth, Worth::Only(611.));
+        watch(&mut p, 3426., 6);
+        assert_eq!(p.here().worth, Worth::Here);
     }
 
     #[test]

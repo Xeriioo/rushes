@@ -16,6 +16,7 @@ mod settings;
 mod subtitles;
 mod system;
 mod titles;
+mod together;
 mod watch;
 
 use std::sync::Arc;
@@ -30,6 +31,7 @@ use crate::problem::Problem;
 use crate::state::App;
 
 pub(crate) use events::watch_requests;
+pub(crate) use together::watch_rooms;
 
 pub(crate) type Shared = State<Arc<App>>;
 pub(crate) type Routes = Router<Arc<App>>;
@@ -55,6 +57,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .merge(downloads::routes())
         .merge(events::routes())
         .merge(settings::routes())
+        .merge(together::routes())
         .fallback(unknown)
         .method_not_allowed_fallback(wrong_method)
         .layer(middleware::from_fn_with_state(Arc::clone(&app), observe));
