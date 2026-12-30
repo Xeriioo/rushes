@@ -1,5 +1,5 @@
-//! Sample content for working on the screens: the titles of the prototype, or thousands of invented ones.
-//! The prototype's artwork comes from a real library and stays out of git, `sample.json` with it.
+//! Sample content for working on the screens: the titles of a folder, or thousands of invented ones.
+//! Keep that folder out of git unless its artwork may be shared.
 
 use std::io;
 use std::path::Path;
@@ -57,7 +57,7 @@ struct SampleEpisode {
     image: String,
 }
 
-/// Reads `img/sample.json` under `root`, the directory of the prototype.
+/// Reads `img/sample.json` under `root`.
 pub fn load(root: &Path) -> io::Result<Library> {
     let sample: Sample = serde_json::from_slice(&std::fs::read(root.join("img/sample.json"))?)?;
     let file = |name: String| Some(Art::File(root.join(name)));

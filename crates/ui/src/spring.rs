@@ -2,7 +2,7 @@
 
 use gpui::{SpringConfig, SpringState};
 
-/// How a spring moves: stiffness and damping ratio, mass 1. The values are the ones of `design/DESIGN.md`.
+/// How a spring moves: stiffness and damping ratio, mass 1. The values are the ones of `docs/design.md`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tune {
     pub stiffness: f32,

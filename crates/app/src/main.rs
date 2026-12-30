@@ -120,7 +120,7 @@ fn fetch(art: &Art) -> Result<Vec<u8>, artwork::Error> {
     }
 }
 
-/// `RUSHES_SAMPLE=<prototype>` shows its content, `RUSHES_COUNT=20000` repeats it.
+/// `RUSHES_SAMPLE=<folder>` shows its content, `RUSHES_COUNT=20000` repeats it.
 fn sample() -> Option<Library> {
     let root = std::env::var_os("RUSHES_SAMPLE").map(PathBuf::from)?;
     let count = std::env::var("RUSHES_COUNT").ok().and_then(|n| n.parse().ok());

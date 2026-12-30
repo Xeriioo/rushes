@@ -1,5 +1,5 @@
 //! `RUSHES_METER=1`: prints how long frames take on the CPU, from the first element built to the last one painted,
-//! and how long the user waits for the few things that have a limit in PLAN.md.
+//! and how long the user waits for the few things that should feel immediate.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;

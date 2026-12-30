@@ -1,5 +1,5 @@
 //! Where everything is. A pure function of the state and of the window: the motion follows, screens never decide.
-//! Numbers are those of the prototype at 1440 × 900 (design/DESIGN.md), anchored to the edge they belong to.
+//! Numbers are those of docs/design.md at 1440 × 900, anchored to the edge they belong to.
 
 use crate::screen::SUBTITLES;
 use crate::state::{Page, Room, State, Strip, View};
@@ -96,7 +96,7 @@ impl Frame {
         (((self.content() + ROW_GAP) / WALL_PITCH) as usize).max(1)
     }
 
-    /// Column count and pitch for cards at least as wide as in the prototype.
+    /// Column count and pitch for cards at least as wide as the reference.
     pub fn cards(self, pitch: f32) -> usize {
         (((self.content() + 16.) / pitch) as usize).max(1)
     }

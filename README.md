@@ -114,7 +114,7 @@ No server at hand? `mock-silo` pretends to be one:
 cargo run -p mock-silo -- --port 4300
 ```
 
-[docs/video.md](docs/video.md) explains how frames reach the window, [docs/silo.md](docs/silo.md) how the server is used, and [design/DESIGN.md](design/DESIGN.md) how the app should look and move.
+[docs/video.md](docs/video.md) explains how frames reach the window, [docs/silo.md](docs/silo.md) how the server is used, and [docs/design.md](docs/design.md) how the app should look and move.
 
 ## License
 

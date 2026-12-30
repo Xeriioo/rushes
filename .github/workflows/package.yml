@@ -7,8 +7,6 @@ on:
         description: Build the Flatpak as well
         type: boolean
         default: false
-  push:
-    branches: [package-arch]
 concurrency:
   group: package-${{ github.ref }}
   cancel-in-progress: true

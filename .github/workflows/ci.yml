@@ -15,7 +15,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # The player and GPUI need the system versions the app targets: Debian 13, as the dev container.
+    # The player and GPUI need the system versions the app targets: Debian 13.
     container: debian:13
     timeout-minutes: 60
     strategy:

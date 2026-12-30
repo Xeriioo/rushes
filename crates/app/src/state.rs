@@ -183,7 +183,7 @@ impl State {
         }
     }
 
-    /// Opens a page of the drawer. Choosing the page that is already at rest opens it, as the prototype does.
+    /// Opens a page of the drawer. Choosing the page that is already at rest opens it.
     pub fn go(&mut self, page: Page) {
         let again = self.view == View::Home && !self.open && self.page == Page::Home;
         self.view = View::Home;
