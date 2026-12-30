@@ -19,7 +19,7 @@ ignore = [
 
 [licenses]
 version = 2
-# Permissive and weak-copyleft licences compatible with AGPL-3.0-or-later.
+# Permissive and weak-copyleft licences: the app is under MIT, so no GPL or AGPL crate.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -33,14 +33,12 @@ allow = [
     "CC0-1.0",
     "0BSD",
     "BSL-1.0",
-    "GPL-3.0-or-later",
-    "AGPL-3.0-or-later",
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 
-# libmpv2 / libmpv2-sys declare the deprecated SPDX id "LGPL-2.1" (LGPL-2.1-only). Its section 3
-# lets a combined work be distributed under any GPL version, so it is compatible with AGPL-3.0+.
+# libmpv2 / libmpv2-sys declare the deprecated SPDX id "LGPL-2.1" (LGPL-2.1-only). They are compiled in:
+# its section 6 asks that anyone can build the app again with a changed copy, which the public source allows.
 exceptions = [
     { crate = "libmpv2", allow = ["LGPL-2.1"] },
     { crate = "libmpv2-sys", allow = ["LGPL-2.1"] },

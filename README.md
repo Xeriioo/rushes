@@ -118,6 +118,6 @@ cargo run -p mock-silo -- --port 4300
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE). Code from others is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+[MIT](LICENSE). Code from others is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 The films in the pictures are the open movies of the Blender Foundation and [Blender Studio](https://studio.blender.org/films/), shared under Creative Commons Attribution: Sintel, Tears of Steel, Sprite Fright, Cosmos Laundromat, Charge, Spring, Wing It!, Big Buck Bunny and Elephants Dream.
