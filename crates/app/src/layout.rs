@@ -2,7 +2,7 @@
 //! Numbers are those of the prototype at 1440 × 900 (design/DESIGN.md), anchored to the edge they belong to.
 
 use crate::screen::SUBTITLES;
-use crate::state::{Page, State, Strip, View};
+use crate::state::{Page, Room, State, Strip, View};
 
 /// The menu of a poster: its width, its lines, the room around them and to the edges of the window.
 pub const MENU_W: f32 = 236.;
@@ -15,6 +15,12 @@ pub const CORNER_W: f32 = 320.;
 pub const CORNER_PAD: f32 = 7.;
 pub const CORNER_BAR: f32 = 48.;
 const CORNER_EDGE: f32 = 20.;
+
+/// The room this window is in, over the pages: how far it is from the top right corner, its two widths, its first line.
+pub const ROOM_EDGE: f32 = 20.;
+pub const ROOM_W: f32 = 340.;
+pub const ROOM_FOLDED: f32 = 236.;
+pub const ROOM_HEAD: f32 = 52.;
 
 pub const LEFT: f32 = 100.;
 pub const RIGHT: f32 = 40.;
@@ -37,7 +43,7 @@ const GROUP_GAP: f32 = 26.;
 const PEEK: f32 = 232.;
 pub const OPEN_TOP: f32 = 148.;
 /// The page of a title, once open: its drawer goes up to there, under its small poster and its name.
-/// Top of the drawer kept for its handle: what scrolls stops under it.
+/// Top of the drawer kept for its handle: what scrolls fades under it.
 pub const GRIP: f32 = 16.;
 pub const TITLE_TOP: f32 = 200.;
 /// Same page: top of the cards, and of what comes under them.
@@ -61,6 +67,11 @@ pub const NAME_H: f32 = 80.;
 /// Width of the names of the collections. A small window leaves room for two posters next to them.
 pub fn names_w(f: Frame) -> f32 {
     (f.content() - 2. * SHELF_PITCH + 16. - 24.).clamp(300., 460.)
+}
+
+/// Size of their letters: a full name fits.
+pub fn names_size(f: Frame) -> f32 {
+    50. * (names_w(f) / 420.).clamp(0.75, 1.)
 }
 
 /// Where the large posters start in the page, and how many stand on a line.
@@ -140,6 +151,9 @@ pub struct Goals {
     pub page: f32,
     /// The line that shows what the settings of the subtitles do.
     pub sample: f32,
+    /// The room, and what is under its first line.
+    pub room: f32,
+    pub room_open: f32,
 }
 
 /// `aspect` is width over height of the film.
@@ -175,14 +189,15 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         Box2 { x: -50., y: -40., w: f.w + 100., h: f.h - 34., r: 0. }
     } else {
         let h = if s.idle || over { f.h } else { f.h - 90. };
-        Box2 { x: 0., y: if s.open { -70. } else { 0. }, w: f.w, h, r: 0. }
+        // The search is over the whole picture, whatever page it is opened from.
+        Box2 { x: 0., y: if s.open && !over { -70. } else { 0. }, w: f.w, h, r: 0. }
     };
     Goals {
         drawer,
         picture,
         info_x: match (title, s.open) {
             (true, true) => LEFT + 180.,
-            (true, false) => LEFT + 222.,
+            (true, false) => LEFT + title_poster_w(f) + 22.,
             _ => LEFT,
         },
         info_y: match (title, s.open) {
@@ -201,7 +216,7 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         } else if s.page.is_wall() {
             76.
         } else {
-            0.
+            GRIP
         },
         black: show(play || end),
         shade: show(!(play || end || s.idle)),
@@ -215,6 +230,8 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         grip: show(!s.scenes),
         page: show(home && s.open),
         sample: show(home && s.open && s.page == Page::Settings && s.section == SUBTITLES),
+        room: show(s.room != Room::None && (home || title) && !s.idle),
+        room_open: show(s.room == Room::Open),
     }
 }
 
@@ -293,11 +310,16 @@ pub fn visible_row(count: usize, sx: f32, f: Frame) -> std::ops::Range<usize> {
     first.min(count)..last.min(count)
 }
 
+/// What the film in the corner hides of the end of the row.
+fn taken(mini: bool) -> f32 {
+    if mini { CORNER_W + CORNER_EDGE } else { 0. }
+}
+
 /// How far the row scrolls.
-pub fn row_max(count: usize, f: Frame) -> f32 {
+pub fn row_max(count: usize, mini: bool, f: Frame) -> f32 {
     // The poster in focus and its neighbours are larger and push the end of the row.
     const PUSHED: f32 = (1.27 - 0.95 + 2. * (1.05 - 0.95)) * POSTER_W;
-    (count as f32 * ROW_PITCH - ROW_GAP + PUSHED - f.content()).max(0.)
+    (count as f32 * ROW_PITCH - ROW_GAP + PUSHED + taken(mini) - f.content()).max(0.)
 }
 
 /// Posters of a whole page, in groups that each start a line.
@@ -569,20 +591,36 @@ impl Dated {
 }
 
 /// The scroll of the row that keeps its poster `k` comfortably in view.
-pub fn row_follow(sx: f32, k: usize, count: usize, f: Frame) -> f32 {
+pub fn row_follow(sx: f32, k: usize, count: usize, mini: bool, f: Frame) -> f32 {
     let at = k as f32 * ROW_PITCH;
-    let edge = f.content() - 250.;
+    let edge = (f.content() - 250. - taken(mini)).max(0.);
     let to = match at - sx {
         d if d < 0. => at - 40.,
         d if d > edge => at - edge,
         _ => sx,
     };
-    to.clamp(0., row_max(count, f))
+    to.clamp(0., row_max(count, mini, f))
+}
+
+/// In a low window the poster stays under the way back.
+fn title_poster_w(f: Frame) -> f32 {
+    ((f.h - 342.) * 2. / 3.).clamp(120., 200.)
+}
+
+/// The room of the overview on the title page, which ends with the content of a small window.
+pub fn overview_w(f: Frame) -> f32 {
+    (f.w - RIGHT - LEFT - title_poster_w(f) - 22.).clamp(200., 560.)
+}
+
+/// How much of the picture is dark behind the texts on its left, as a share of the window.
+pub fn shaded(f: Frame) -> f32 {
+    (605. / f.w).clamp(0.42, 0.76)
 }
 
 /// The poster of the title page. It makes itself small when the page opens.
 pub fn title_poster(open: bool, f: Frame) -> Poster {
-    let (x, y, width) = if open { (LEFT + 64., 28., 96.) } else { (LEFT, f.h - 566., 200.) };
+    let (x, y, width) =
+        if open { (LEFT + 64., 28., 96.) } else { (LEFT, f.h - 266. - 1.5 * title_poster_w(f), title_poster_w(f)) };
     Poster { x, y, scale: width / POSTER_W, opacity: 1., caption: 0. }
 }
 
@@ -678,34 +716,90 @@ pub const ASK_PITCH: (f32, f32) = (169., 290.);
 /// Top of the first line of posters, and what stays above it when the page scrolls.
 pub const ASK_TOP: f32 = 92.;
 pub const ASK_HEAD: f32 = 74.;
-pub const ASIDE_W: f32 = 420.;
+const ASIDE_W: f32 = 420.;
+
+/// Width of the column. A small window leaves room for two posters next to it.
+pub fn aside_w(f: Frame) -> f32 {
+    (f.content() * 0.34).clamp(250., ASIDE_W)
+}
 
 /// Columns of the requests.
 pub fn ask_columns(f: Frame) -> usize {
-    let (gap, side) = (ASK_PITCH.0 - ASK_W, 35. + ASIDE_W);
+    let (gap, side) = (ASK_PITCH.0 - ASK_W, 35. + aside_w(f));
     (((f.content() - side + gap) / ASK_PITCH.0) as usize).max(1)
 }
 
-/// How far the posters of the requests scroll.
-pub fn asks_max(count: usize, f: Frame) -> f32 {
-    let lines = count.div_ceil(ask_columns(f)) as f32;
-    drawer_max(Page::Requests, ASK_TOP + lines * ASK_PITCH.1, f)
+/// Space above the posters of a theme, for its name.
+pub const ASK_NAME: f32 = 46.;
+/// Lines of posters of a theme, until all of it is wanted.
+pub const ASK_LINES: usize = 2;
+
+/// Where the posters of the requests are, from the top of the first one.
+#[derive(Default)]
+pub struct Asks {
+    /// The number of a poster, and its place.
+    pub spots: Vec<(usize, f32, f32)>,
+    /// The top of each theme.
+    pub heads: Vec<f32>,
+    height: f32,
 }
 
-/// The lines of the requests that can be seen at scroll `sy`.
-pub fn asks_visible(count: usize, sy: f32, f: Frame) -> std::ops::Range<usize> {
-    let columns = ask_columns(f);
-    let first = ((sy - ASK_TOP) / ASK_PITCH.1).floor().max(0.) as usize;
-    let last = ((sy + f.h - OPEN_TOP - ASK_TOP) / ASK_PITCH.1).ceil().max(0.) as usize;
-    (first * columns).min(count)..(last * columns).min(count)
-}
+impl Asks {
+    /// `groups` are the posters of each theme. Without themes, one group without a name.
+    pub fn new(groups: &[usize], named: bool, whole: Option<usize>, f: Frame) -> Self {
+        let columns = ask_columns(f);
+        let mut asks = Self::default();
+        let mut start = 0;
+        for (g, &count) in groups.iter().enumerate() {
+            asks.heads.push(asks.height);
+            asks.height += if named { ASK_NAME } else { 0. };
+            let shown = if named && whole != Some(g) { count.min(ASK_LINES * columns) } else { count };
+            for k in 0..shown {
+                let (column, line) = (k % columns, k / columns);
+                asks.spots.push((start + k, column as f32 * ASK_PITCH.0, asks.height + line as f32 * ASK_PITCH.1));
+            }
+            asks.height += shown.div_ceil(columns) as f32 * ASK_PITCH.1;
+            start += count;
+        }
+        asks
+    }
 
-/// The scroll that shows the request number `k`.
-pub fn asks_follow(sy: f32, k: usize, count: usize, f: Frame) -> f32 {
-    let line = (k / ask_columns(f)) as f32 * ASK_PITCH.1;
-    let room = f.h - OPEN_TOP - ASK_TOP - ASK_PITCH.1;
-    let to = if line < sy { line } else { sy.max(line - room) };
-    to.clamp(0., asks_max(count, f))
+    /// How far they scroll.
+    pub fn max(&self, f: Frame) -> f32 {
+        drawer_max(Page::Requests, ASK_TOP + self.height, f)
+    }
+
+    /// Those that can be seen at scroll `sy`.
+    pub fn visible(&self, sy: f32, f: Frame) -> impl Iterator<Item = (usize, f32, f32)> {
+        let top = sy - ASK_TOP - ASK_PITCH.1;
+        self.spots.iter().copied().filter(move |(_, _, y)| *y > top && *y < sy + f.h)
+    }
+
+    /// The poster that an arrow leads to from `k`. None above the first line.
+    pub fn next(&self, k: usize, key: &str) -> Option<usize> {
+        let at = self.spots.iter().position(|s| s.0 == k)?;
+        let (_, x, y) = self.spots[at];
+        let line = |y: f32| {
+            let near = self.spots.iter().filter(move |s| s.2 == y);
+            near.min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map(|s| s.0)
+        };
+        match key {
+            "left" => Some(self.spots[at.saturating_sub(1)].0),
+            "right" => Some(self.spots[(at + 1).min(self.spots.len() - 1)].0),
+            "up" => line(self.spots[..at].iter().rev().find(|s| s.2 < y)?.2),
+            _ => Some(self.spots[at..].iter().find(|s| s.2 > y).and_then(|s| line(s.2)).unwrap_or(k)),
+        }
+    }
+
+    /// The scroll that shows the poster number `k`.
+    pub fn follow(&self, sy: f32, k: usize, f: Frame) -> f32 {
+        let Some((_, _, y)) = self.spots.iter().find(|s| s.0 == k) else { return sy };
+        let room = f.h - OPEN_TOP - ASK_TOP - ASK_PITCH.1;
+        // The name of the theme comes with its first line.
+        let above = (y - ASK_NAME).max(0.);
+        let to = if above < sy { above } else { sy.max(y - room) };
+        to.clamp(0., self.max(f))
+    }
 }
 
 /// The search: where its panel is, its input, one line of it.
@@ -752,6 +846,8 @@ mod tests {
         let title = at(View::Title, false, Page::Home);
         assert_eq!((title.info_x, title.info_y), (322., 420.));
         assert_eq!((title_poster(false, F).x, title_poster(false, F).y), (100., 334.));
+        let low = Frame { w: 900., h: 620. };
+        assert!(title_poster(false, low).y >= 76. && overview_w(low) < 560.);
     }
 
     #[test]

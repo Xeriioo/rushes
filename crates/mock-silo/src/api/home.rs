@@ -99,6 +99,7 @@ fn continue_watching<'a>(app: &'a App, data: &ProfileData) -> Vec<Node<'a>> {
             started.push((at, node));
         }
     }
+    started.retain(|(at, node)| data.dismissed.get(&node.title().id).is_none_or(|dismissed| at > dismissed));
     started.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let mut seen = std::collections::HashSet::new();
     started.into_iter().map(|(_, node)| node).filter(|node| seen.insert(node.title().id.as_str())).collect()

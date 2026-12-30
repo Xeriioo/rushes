@@ -6,11 +6,12 @@ mod catalog;
 mod client;
 pub mod downloads;
 mod error;
-mod events;
-mod marks;
+pub mod events;
+pub mod marks;
 pub mod playback;
 pub mod requests;
 pub mod settings;
+pub mod together;
 pub mod types;
 
 pub use auth::{Poll, Waiting};

@@ -5,6 +5,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, Focusable, IntoElement, MouseButton, SharedString, Task, Window, div, px};
 use library::{Art, Remote};
+use silo::together::Rooms;
 use silo::types::Profile;
 use silo::{Client, Error, Poll, Proof, Url, Waiting};
 use ui::anim::{Entrance, use_spring};
@@ -361,7 +362,13 @@ impl Screen {
     pub(super) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((client, backend)) = self.client().zip(self.backend.as_mut()) else { return };
         backend.stop();
-        let left = backend.run(async move { tokio::time::timeout(SIGN_OUT, client.sign_out()).await.is_ok() });
+        // Their host tells the others before the session is over.
+        let room = self.together.farewell();
+        let left = backend.run(async move {
+            room.await;
+            tokio::time::timeout(SIGN_OUT, client.sign_out()).await.is_ok()
+        });
+        self.leave_room(cx);
         self.change_viewer();
         self.show(Content::default(), cx);
         self.state.close_drawer();
@@ -447,13 +454,15 @@ impl Screen {
             self.state.mini = false;
             self.tell_desktop();
         }
-        self.left = None;
+        (self.left, self.state.room) = (None, crate::state::Room::None);
         self.page.marking.clear();
         self.settings_page.habits.clear();
         (self.calendar, self.history) = Default::default();
     }
 
     pub(super) fn arrive(&mut self, cx: &mut Context<Self>) {
+        self.leave_room(cx);
+        self.together.can = Rooms::default();
         self.change_viewer();
         (self.hello.ended, self.offline) = (None, false);
         self.state.view = View::Home;
@@ -749,7 +758,7 @@ impl Screen {
                         .when(image.is_none(), |d| {
                             d.rounded(px(12.)).bg(t.tile).section().text_color(t.muted).child(letter)
                         })
-                        .when_some(image, |d, image| d.child(art::cover(Some(image), 12., &t))),
+                        .when_some(image, |d, image| d.child(art::bare(image, 12.))),
                 ),
             )
             .child(div().ml(px(16.)).flex_1().medium(17.).text_color(t.fg).truncate().child(profile.name.clone()))

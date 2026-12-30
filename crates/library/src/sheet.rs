@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use silo::types::{FileVersion, ItemDetail, ItemVideoInfo, WatchTrickplay};
 
-use crate::db::{Db, Result, SILO, art, share};
+use crate::db::{Db, Result, SILO, art, begun, share};
 use crate::model::{Art, Remote, Scene, Title};
 
 /// Scenes shown at most, evenly spread over the film.
@@ -121,7 +121,8 @@ const EPISODES: &str = "SELECT e.id, e.season, e.number, e.title, e.still, e.min
                         WHERE e.source = ?1 AND e.series = ?2 ORDER BY e.season, e.number";
 
 fn episode(row: &rusqlite::Row) -> rusqlite::Result<Episode> {
-    let at = share(row.get::<_, Option<f64>>(6)?.unwrap_or(0.), row.get::<_, Option<f64>>(7)?.unwrap_or(0.));
+    let (at, of) = (row.get::<_, Option<f64>>(6)?.unwrap_or(0.), row.get::<_, Option<f64>>(7)?.unwrap_or(0.));
+    let at = if begun(at, of) { share(at, of) } else { 0. };
     Ok(Episode {
         id: row.get(0)?,
         season: row.get(1)?,

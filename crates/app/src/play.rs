@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use library::db::begun;
 use library::{Db, sync};
 use silo::playback::{self, AUTO, Again, Attempt, Machine, Opened, Wanted};
 use silo::types::{
@@ -40,6 +41,10 @@ pub struct Film {
     pub from: Option<f64>,
     /// See [`Wanted::quality`].
     pub quality: String,
+    /// The only file that will do: the one of a room.
+    pub fixed: Option<String>,
+    /// A room says where it goes. Only what was really watched is kept, see [`Worth`].
+    pub shared: bool,
 }
 
 /// Where the film is, in seconds of the film.
@@ -48,6 +53,30 @@ pub struct Place {
     pub position: f64,
     pub duration: f64,
     pub paused: bool,
+    pub worth: Worth,
+}
+
+/// What is kept of a place, here and on the server. Past nine tenths of a film the server marks it as watched for good:
+/// whoever is taken there by somebody else must not be told to have seen it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Worth {
+    #[default]
+    Here,
+    /// The last second that was really watched, somewhere else.
+    Only(f64),
+    /// Nothing was watched: what was known before stays.
+    Nothing,
+}
+
+impl Place {
+    /// The second to keep. The server takes 0 for nothing to say, and leaves what it knows.
+    fn kept(&self) -> f64 {
+        match self.worth {
+            Worth::Here => self.position,
+            Worth::Only(at) => at,
+            Worth::Nothing => 0.,
+        }
+    }
 }
 
 pub enum Order {
@@ -72,6 +101,8 @@ pub enum Order {
 /// What mpv has to load.
 pub struct Load {
     pub url: String,
+    /// Names it for a room. None for a file of this PC.
+    pub session: Option<String>,
     /// The same stream goes on: only what surrounds it is new.
     pub same: bool,
     /// Second of the stream to start from.
@@ -151,10 +182,11 @@ pub async fn run(
     told: flume::Sender<Told>,
 ) {
     let keeper = Keeper { db, id: film.id.clone() };
-    let from = match film.from {
-        Some(from) => from,
-        None => keeper.place().await,
-    };
+    let known = keeper.place().await;
+    let from = film.from.unwrap_or(known);
+    // Started again from its beginning, it keeps its place until it is well under way: that may be a slip, or a look
+    // at the opening. In a room, `Worth` says it already.
+    let old = Some(known).filter(|at| *at > 0. && !film.shared && !begun(from, f64::INFINITY));
     keeper.watching(true).await;
     let (pass, mut written) = mpsc::unbounded_channel();
     let playing = async {
@@ -181,7 +213,7 @@ pub async fn run(
     tokio::select! {
         () = playing => {}
         // The film ends after its last order, not with it.
-        () = async { keeper.write(orders, pass).await; std::future::pending().await } => {}
+        () = async { keeper.write(orders, pass, old).await; std::future::pending().await } => {}
     }
     keeper.watching(false).await;
     // What the server does not know yet: the film was a file, or the last report did not arrive.
@@ -210,8 +242,15 @@ pub async fn preview(
             return Ok(None);
         }
         let file = version.file_id.clone();
-        let wanted =
-            Wanted { id: playback::uuid()?, file, position, audio: None, subtitle: None, quality: AUTO.into() };
+        let wanted = Wanted {
+            id: playback::uuid()?,
+            file,
+            position,
+            audio: None,
+            subtitle: None,
+            quality: AUTO.into(),
+            fixed: false,
+        };
         match Attempt::preview(&client, machine.clone(), &wanted).await {
             // The answer may be lost and the session open: the same question gives the same session, to close it.
             Err(Error::Offline) => Attempt::preview(&client, machine, &wanted).await.map(Some),
@@ -265,10 +304,16 @@ impl Keeper {
         &self,
         mut orders: mpsc::UnboundedReceiver<Order>,
         pass: mpsc::UnboundedSender<(Order, Option<String>)>,
+        old: Option<f64>,
     ) {
-        while let Some(order) = orders.recv().await {
-            let date = match &order {
-                Order::At(place) | Order::Stop(place) => self.keep(*place).await,
+        while let Some(mut order) = orders.recv().await {
+            let date = match &mut order {
+                Order::At(place) | Order::Stop(place) => {
+                    if let Some(old) = old.filter(|_| !begun(place.position, place.duration)) {
+                        place.worth = Worth::Only(old);
+                    }
+                    self.keep(*place).await
+                }
                 _ => None,
             };
             if pass.send((order, date)).is_err() {
@@ -280,12 +325,13 @@ impl Keeper {
     /// Returns the date it is kept under.
     async fn keep(&self, place: Place) -> Option<String> {
         // Nothing was seen yet, or the length is not known: that would erase what is.
-        if place.duration <= 0. || place.position <= 0. {
+        let position = place.kept();
+        if place.duration <= 0. || position <= 0. {
             return None;
         }
         let (db, id, now) = (self.db.clone()?, self.id.clone(), jiff::Timestamp::now().to_string());
         let at = now.clone();
-        let write = move || db.leave_at(&id, place.position, place.duration, &at);
+        let write = move || db.leave_at(&id, position, place.duration, &at);
         match tokio::task::spawn_blocking(write).await {
             Ok(Ok(())) => Some(now),
             Ok(Err(error)) => {
@@ -307,6 +353,7 @@ impl Keeper {
 async fn local(file: &Path, from: f64, orders: &mut Orders, told: &flume::Sender<Told>) {
     _ = told.send(Told::Load(Box::new(Load {
         url: file.to_string_lossy().into_owned(),
+        session: None,
         same: false,
         start: from,
         offset: 0.,
@@ -415,7 +462,8 @@ impl Server {
     async fn play(mut self, from: f64, orders: &mut Orders) {
         let mut attempt: Option<Box<Attempt>> = None;
         let mut pending = Some(Pending::new(Again::Lost, from));
-        let mut last: Option<Place> = None;
+        let shared = self.film.shared;
+        let mut last = shared.then(|| Place { position: from, worth: Worth::Nothing, ..Place::default() });
         // The date of the last place that was written, to say that the server knows it.
         let mut kept: Option<String> = None;
         let mut reports = tokio::time::interval(REPORT);
@@ -438,7 +486,7 @@ impl Server {
                     }
                     Some((Order::At(place), date)) => {
                         report = last.is_some_and(|l| {
-                            l.paused != place.paused || (l.position - place.position).abs() > JUMP
+                            l.paused != place.paused || (l.kept() - place.kept()).abs() > JUMP
                         });
                         last = Some(place);
                         kept = date.or(kept);
@@ -456,7 +504,8 @@ impl Server {
                     }
                     Some((Order::Version(file, position, audio), _)) => {
                         // Closed first: the account may only have the right to a few at a time.
-                        let tracks = match self.leave(attempt.take(), position, Again::Lost).await {
+                        let kept = last.filter(|l| l.worth != Worth::Here).map_or(position, |l| l.kept());
+                        let tracks = match self.leave(attempt.take(), kept, Again::Lost).await {
                             Again::Tracks(tracks) => tracks,
                             _ => SelectedTracksV3::default(),
                         };
@@ -477,7 +526,8 @@ impl Server {
                         Some(running) => match self.ask_again(running, &asked).await {
                             // The session is lost, the film is not: from the same place, with a new one.
                             None => {
-                                asked.why = self.leave(attempt.take(), asked.position, asked.why).await;
+                                let kept = last.filter(|l| l.worth != Worth::Here).map_or(asked.position, |l| l.kept());
+                                asked.why = self.leave(attempt.take(), kept, asked.why).await;
                                 asked.next = Instant::now();
                                 pending = Some(asked);
                                 continue;
@@ -493,7 +543,8 @@ impl Server {
                         },
                     };
                     match turn {
-                        Turn::Done => {}
+                        // The server would keep where the stream starts if this were the last it hears.
+                        Turn::Done => report = shared,
                         Turn::Over => break last,
                         Turn::Now => {
                             asked.next = Instant::now();
@@ -515,7 +566,7 @@ impl Server {
                 _ = reports.tick() => report = true,
             }
             let (Some(running), Some(place), true, None) = (&mut attempt, last, report, &pending) else { continue };
-            match running.report(place.position, place.paused).await {
+            match running.report(place.kept(), place.paused).await {
                 Ok(true) => {
                     if let Some(date) = kept.take() {
                         self.keeper.sent(date).await;
@@ -538,7 +589,7 @@ impl Server {
             }
         };
         if let Some(running) = attempt {
-            match running.stop(stop.map_or(from, |s| s.position)).await {
+            match running.stop(stop.map_or(from, |s| s.kept())).await {
                 Ok(taken) => {
                     if let Some(date) = kept.filter(|_| taken) {
                         self.keeper.sent(date).await;
@@ -569,12 +620,17 @@ impl Server {
 
     async fn start(&mut self, asked: &mut Pending) -> Result<Box<Attempt>, Turn> {
         if self.file.is_empty() {
-            let detail = self.client.watch(&self.film.id).await.map_err(|error| self.failed(error))?;
+            let mut detail = self.client.watch(&self.film.id).await.map_err(|error| self.failed(error))?;
+            if let Some(wanted) = &self.film.fixed
+                && let Some(k) = detail.versions.iter().position(|v| v.file_id == *wanted)
+            {
+                detail.versions.swap(0, k);
+            }
             let Some(version) = detail.versions.first() else {
                 self.tell(Told::Refused(Refusal::Server("source_unavailable".into())));
                 return Err(Turn::Over);
             };
-            self.file = version.file_id.clone();
+            self.file = self.film.fixed.clone().unwrap_or_else(|| version.file_id.clone());
             self.series = detail.series_id.clone();
             self.tell(Told::Detail(Box::new(detail)));
         }
@@ -589,7 +645,9 @@ impl Server {
         let audio = tracks.audio.and_then(|t| t.index);
         let id = asked.id.take().map_or_else(playback::uuid, Ok).map_err(|error| self.failed(error))?;
         let (file, position, quality) = (self.file.clone(), asked.position, self.quality.clone());
-        let wanted = Wanted { id: id.clone(), file, position, audio, subtitle: tracks.subtitle.clone(), quality };
+        let fixed = self.film.fixed.is_some();
+        let wanted =
+            Wanted { id: id.clone(), file, position, audio, subtitle: tracks.subtitle.clone(), quality, fixed };
         match Attempt::start(&self.client, self.machine.clone(), &wanted).await {
             Ok(Opened::Ready(attempt)) => {
                 log::info!("playing through {}", attempt.plan.delivery);
@@ -690,6 +748,7 @@ impl Server {
         let same = attempt.is_original() && before.is_some_and(|b| path(&b) == path(&plan.stream.url));
         self.tell(Told::Load(Box::new(Load {
             url,
+            session: Some(attempt.session().to_owned()),
             same,
             start: line.player_start_seconds,
             offset: line.timeline_offset_seconds,
@@ -820,7 +879,14 @@ mod tests {
             let client = client.acting_as(Some(Proof { id: "pr-camille".into(), token: None }));
             let (orders, receive) = mpsc::unbounded_channel();
             let (tell, told) = flume::unbounded();
-            let film = Film { id: title.into(), file: None, from: Some(20.), quality: quality.into() };
+            let film = Film {
+                id: title.into(),
+                file: None,
+                from: Some(20.),
+                quality: quality.into(),
+                fixed: None,
+                shared: false,
+            };
             let work = tokio::spawn(run(Some(client), None, Arc::default(), film, receive, tell));
             Self { mock, orders, told, work }
         }
@@ -845,7 +911,7 @@ mod tests {
         }
 
         async fn stop(self) {
-            let place = Place { position: 60., duration: 700., paused: false };
+            let place = Place { position: 60., duration: 700., ..Place::default() };
             self.orders.send(Order::Stop(place)).unwrap();
             self.work.await.unwrap();
         }
@@ -922,6 +988,28 @@ mod tests {
         assert_eq!(back.source.media_file_id, first.source.media_file_id);
         assert_eq!((back.audio, what(&back)), (Some(1), (AUTO, None, 70.)));
         run.stop().await;
+    }
+
+    /// Left at 40 min, started again from its beginning.
+    #[tokio::test]
+    async fn started_again_and_left_at_once_it_keeps_its_place() {
+        let db = Db::in_memory().unwrap();
+        db.leave_at("f", 2400., 6000., "a").unwrap();
+        let keeper = Keeper { db: Some(db.clone()), id: "f".into() };
+        let (orders, receive) = mpsc::unbounded_channel();
+        let (pass, mut passed) = mpsc::unbounded_channel();
+        let at = |position| Place { position, duration: 6000., ..Place::default() };
+        for position in [5., 300.] {
+            orders.send(Order::At(at(position))).unwrap();
+        }
+        drop(orders);
+        keeper.write(receive, pass, Some(2400.)).await;
+        let mut told = || match passed.try_recv() {
+            Ok((Order::At(place), _)) => place.kept(),
+            _ => panic!("nothing was passed on"),
+        };
+        assert_eq!((told(), told()), (2400., 300.), "what the server is told");
+        assert_eq!(db.place("f").unwrap(), 300., "well under way, it is a new run");
     }
 
     #[tokio::test]

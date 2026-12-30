@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Hsla, IntoElement, Pixels, RenderImage, Rgba, SharedString, Window, canvas, div, fill, point, px, size,
+    App, Bounds, Hsla, IntoElement, Pixels, RenderImage, Rgba, SharedString, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::theme::{Theme, over};
@@ -62,7 +62,7 @@ impl Tile {
         let paint = canvas(
             |_, _, _| (),
             move |_, (), window, cx| {
-                window.with_exact_paint(|window| self.paint(blank, window));
+                window.with_exact_paint(|window| self.paint(blank, window, cx));
                 let [x, y, ..] = self.place;
                 for caption in self.captions {
                     let origin = point(px(x + caption.at.0), px(y + caption.at.1));
@@ -89,7 +89,7 @@ impl Tile {
                 let (dx, dy) = (w * (grown - 1.) / 2., h * (grown - 1.) / 2.);
                 self.place = [x - dx, y - dy, w + 2. * dx, h + 2. * dy];
                 seen.set(self.place);
-                window.with_exact_paint(|window| self.paint(blank, window));
+                window.with_exact_paint(|window| self.paint(blank, window, cx));
                 for caption in self.captions {
                     let origin = point(px(x + caption.at.0), px(y + caption.at.1));
                     line::paint(caption.text, caption.size, caption.width, caption.color, origin, window, cx);
@@ -99,11 +99,11 @@ impl Tile {
         paint.w(px(w)).h(px(h)).opacity(opacity)
     }
 
-    fn paint(&self, blank: Rgba, window: &mut Window) {
+    fn paint(&self, blank: Rgba, window: &mut Window, cx: &App) {
         let [x, y, w, h] = self.place;
         let bounds = rect(x, y, w, h);
         match &self.image {
-            Some(image) => art::paint_cover(window, bounds, self.radius, self.keep, image),
+            Some(image) => art::paint_cover(bounds, self.radius, self.keep, image, blank, window, cx),
             None => window.paint_quad(fill(bounds, blank).corner_radii(px(self.radius))),
         }
         if self.progress > 0. {

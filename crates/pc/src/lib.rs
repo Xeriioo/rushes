@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 pub use index::{Index, Report};
 pub use tmdb::{Answer, Lookup, Tmdb};
+pub use walk::count_videos;
 pub use watch::{WatchError, Watcher, watch};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

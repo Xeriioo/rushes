@@ -3,12 +3,18 @@
 //!
 //! The MPRIS server stays on one thread: it has its own, and the window talks to it through channels.
 
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use ashpd::desktop::Request;
 use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
 use ashpd::desktop::network_monitor::NetworkMonitor;
+use mpris_server::zbus::wire::Variant;
+use mpris_server::zbus::{self, Connection, Proxy};
 use mpris_server::{Metadata, PlaybackStatus, Player, Time, TrackId};
+
+use futures_lite::{FutureExt, StreamExt};
 
 use crate::i18n::tr;
 
@@ -18,6 +24,54 @@ pub async fn metered() -> bool {
         Ok(network) => network.is_metered().await.unwrap_or(false),
         Err(_) => false,
     }
+}
+
+/// How long a click on a notification is waited for.
+const CLICK: Duration = Duration::from_secs(15 * 60);
+
+/// Shows a notification. True once it is clicked, false when it went away or nobody shows any.
+pub async fn announce(title: &str, body: &str) -> bool {
+    let shown = async {
+        let bus = Connection::session().await?;
+        let name = "org.freedesktop.Notifications";
+        let server = Proxy::new(&bus, name, "/org/freedesktop/Notifications", name).await?;
+        // Before it is shown: a click can be quick.
+        let mut clicks = server.receive_signal("ActionInvoked").await?;
+        let mut ends = server.receive_signal("NotificationClosed").await?;
+        let hints = HashMap::from([("desktop-entry", Variant::from(crate::APP_ID))]);
+        let actions = ["default", tr("Ouvrir", "Open")];
+        // Some servers read markup in the text.
+        let body = body.replace('&', "&amp;").replace('<', "&lt;");
+        let what = (crate::NAME, 0u32, crate::APP_ID, title, body.as_str(), &actions[..], hints, -1i32);
+        let id: u32 = server.call("Notify", &what).await?;
+        let clicked = async {
+            while let Some(click) = clicks.next().await {
+                if click.body().deserialize::<(u32, String)>().is_ok_and(|(of, _)| of == id) {
+                    return true;
+                }
+            }
+            false
+        };
+        let closed = async {
+            while let Some(end) = ends.next().await {
+                if end.body().deserialize::<(u32, u32)>().is_ok_and(|(of, _)| of == id) {
+                    // Some say that it is closed before they say that it was clicked.
+                    async_io::Timer::after(Duration::from_millis(300)).await;
+                    break;
+                }
+            }
+            false
+        };
+        let late = async {
+            async_io::Timer::after(CLICK).await;
+            false
+        };
+        Ok::<_, zbus::Error>(clicked.or(closed).or(late).await)
+    };
+    shown.await.unwrap_or_else(|error| {
+        log::info!("no notification: {error}");
+        false
+    })
 }
 
 /// What the desktop asks for.

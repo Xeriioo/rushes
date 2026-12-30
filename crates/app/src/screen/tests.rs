@@ -12,11 +12,13 @@ use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
 use silo::{Client, Proof, Url};
 
 use super::*;
+use crate::asked::{Leave, Stage};
 use crate::backend::{Account, Session, Who};
 use crate::settings::Show;
 
 mod dated;
 mod player;
+mod together;
 
 const PROFILE: &str = "pr-camille";
 
@@ -252,6 +254,55 @@ fn the_home_page_leads_to_its_titles(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_series_is_marked_by_hand(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    // One that is under way, to see it leave the row.
+    let title = w.get(|s| *s.library.resume.iter().find(|&&k| s.library.titles[k].next.is_some()).unwrap());
+    let id = w.get(|s| s.library.titles[title].silo.clone().unwrap());
+    w.screen.update_in(w.cx, |s, window, cx| s.open_title(title, window, cx));
+    w.until("the episodes are there", |s| !s.unread() && s.episodes().count() > 1);
+    let all = w.get(|s| s.episodes().map(|e| e.id.clone()).collect::<Vec<_>>());
+    let seen = |w: &Walk, id: &str| {
+        w.wait.block_on(w.client.item(id)).unwrap()["user_state"]["played"].as_bool() == Some(true)
+    };
+    let told = |w: &Walk, on: bool| {
+        let started = Instant::now();
+        while all.iter().any(|id| seen(w, id) != on) {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the server never knew {on}: {:?}",
+                all.iter().map(|id| seen(w, id)).collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    if w.get(|s| s.episodes().all(|e| e.seen)) {
+        w.click("season-seen");
+        w.until("nothing is seen", |s| s.episodes().all(|e| !e.seen));
+        told(&w, false);
+    }
+    w.click("season-seen");
+    w.until("the season is seen", |s| s.episodes().all(|e| e.seen));
+    told(&w, true);
+    w.click("season-seen");
+    told(&w, false);
+    // The second one is seen, and the one before it.
+    w.screen.update_in(w.cx, |s, window, cx| {
+        (s.state.hot_card, s.state.tx) = (Some(1), 0.);
+        s.quick_from_keys(window, cx);
+    });
+    w.pass();
+    w.click("quick-2");
+    w.until("they are seen", |s| s.episodes().take(2).all(|e| e.seen) && s.episodes().skip(2).all(|e| !e.seen));
+    w.until("the row follows", |s| s.library.resume.iter().any(|&k| s.library.titles[k].silo.as_ref() == Some(&id)));
+    // Out of the row, and it stays out once the server was asked again.
+    w.screen.update_in(w.cx, |s, _, cx| s.dismiss(s.state.current, cx));
+    let gone = |s: &Screen| s.library.resume.iter().all(|&k| s.library.titles[k].silo.as_ref() != Some(&id));
+    w.until("it left the row", gone);
+    assert!(w.get(gone));
+}
+
+#[gpui::test]
 fn a_poster_has_a_menu(cx: &mut TestAppContext) {
     let mut w = Walk::start(cx);
     w.click("rail-1");
@@ -403,6 +454,54 @@ fn seasons_are_chosen_and_asked_for(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_request_is_followed_and_taken_back(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    let line = |s: &Screen, name: &str| s.home.requests.iter().position(|r| r.name.starts_with(name));
+    let count = |w: &Walk, method: &str| {
+        w.mock
+            .log()
+            .iter()
+            .filter(|l| l.method == method && l.path.contains("/requests/req-") && l.status < 300)
+            .count()
+    };
+    w.click("rail-5");
+    w.until("the suggestions are there", |s| s.asks.count() > 3);
+    // One waits for approval, the other downloads.
+    let (waits, loads) = w.get(|s| {
+        let find = |leave| s.home.requests.iter().find(|r| r.leave == leave).unwrap().name.clone();
+        (find(Leave::Cancel), find(Leave::Hide { sent: true }))
+    });
+    let done = |s: &Screen, name: &str| line(s, name).and_then(|k| s.home.requests[k].done).unwrap_or(0.);
+    let before = w.get(|s| done(s, &loads));
+    let loading = loads.clone();
+    w.until("the download moves without being asked", move |s| done(s, &loading) > before);
+    // Taken off the list, and put back.
+    let k = w.get(|s| line(s, &loads).unwrap());
+    w.click(&format!("waiting-{k}"));
+    w.click("drop-request");
+    w.until("it is off the list", |s| s.home.hidden == 1 && s.asks.opened.is_none());
+    assert_eq!(count(&w, "DELETE") + count(&w, "POST"), 0, "the server is not told");
+    w.click("show-removed");
+    let loading = loads.clone();
+    w.until("it is back", move |s| s.home.hidden == 0 && line(s, &loading).is_some());
+    // Cancelled on the server.
+    let k = w.get(|s| line(s, &waits).unwrap());
+    w.click(&format!("waiting-{k}"));
+    w.click("drop-request");
+    let waiting = waits.clone();
+    w.until("it is cancelled", move |s| line(s, &waiting).is_none());
+    assert_eq!(count(&w, "POST"), 1);
+    // One that failed is asked for again, and the old one goes.
+    assert!(w.mock.settle(loads.split(", ").next().unwrap(), "failed"));
+    w.until("it failed", |s| s.home.requests[0].stage == Stage::Trouble);
+    w.click("waiting-0");
+    w.click("request-again");
+    w.until("it is asked for again", |s| !s.asks.acting && s.home.requests.iter().all(|r| r.stage != Stage::Trouble));
+    assert_eq!(count(&w, "DELETE"), 1);
+    assert!(w.get(|s| line(s, &loads).is_some()));
+}
+
+#[gpui::test]
 fn the_search_goes_everywhere(cx: &mut TestAppContext) {
     let mut w = Walk::start(cx);
     w.keys("ctrl-k");
@@ -427,6 +526,20 @@ fn the_search_goes_everywhere(cx: &mut TestAppContext) {
     w.until("the search is about it", |s| s.asks.count() == 0);
     w.keys("escape escape");
     w.at(View::Home, false, Page::Home);
+    w.keys("h a s a r d enter");
+    w.at(View::Title, false, Page::Home);
+    w.keys("escape");
+    // The name of a director leads to what they made.
+    let maker = w.get(|s| s.library.makers(library::Kind::Film)[0].0.clone());
+    w.keys("ctrl-k");
+    w.cx.simulate_input(&maker);
+    w.pass();
+    let k = w.get(|s| s.find.names().iter().position(|name| *name == maker).unwrap());
+    w.click(&format!("hit-{k}"));
+    w.at(View::Home, true, Page::Films);
+    assert_eq!(w.get(|s| s.state.only.clone().and_then(|only| only.maker)), Some(maker));
+    w.keys("escape escape");
+    w.at(View::Home, false, Page::Home);
     w.keys("c h a n g e r enter");
     assert_eq!(w.get(|s| s.state.view), View::Hello);
 }
@@ -438,6 +551,7 @@ fn every_setting_does_something(cx: &mut TestAppContext) {
     w.click("section-0");
     w.toggles("Reprendre là où je me suis arrêté", |s| s.resume);
     w.toggles("Passer les génériques de début", |s| s.skip_intros);
+    w.toggles("Prévenir des arrivées et des nouveaux épisodes", |s| s.notify);
     w.choices("next", 3, |s| s.next);
     w.choices("quality", 4, |s| s.quality.clone());
     w.toggles("Animer l’image sur l’accueil", |s| s.animate);

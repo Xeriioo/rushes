@@ -205,6 +205,9 @@ impl Screen {
         let missing = image.is_none();
         let hovered = window.use_keyed_state((group, title * 2), cx, |_, _| false);
         let goal = if *hovered.read(cx) { GROWN } else { 1. };
+        if goal > 1. {
+            self.expect(title, window, cx);
+        }
         let grown = use_spring((group, title * 2 + 1), goal, Tune::PANEL, window, cx);
         let seen = window.use_keyed_state((group, title), cx, |_, _| Rc::new(Cell::new([0.; 4])));
         let seen = seen.read(cx).clone();
@@ -282,6 +285,8 @@ fn scene_note(film: &Title) -> String {
     match film.progress {
         p if p > 0. && film.is_series() && film.next.is_none() => tr("Épisode en cours", "Episode in progress").into(),
         p if p > 0. => data::left(film),
+        // Its next episode was not started.
+        _ if film.next.is_some() => data::left(film),
         _ if film.is_series() => data::under(film),
         _ => data::ends(film.minutes),
     }

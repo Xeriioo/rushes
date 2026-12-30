@@ -31,10 +31,57 @@ pub fn took(what: &str, since: Instant) {
     }
 }
 
-/// To be painted last. `filled`: the library is on screen.
-pub fn probe(started: Instant, filled: bool) -> Option<AnyElement> {
+/// Time from one image to the next while something moves, which is what the eye sees.
+#[derive(Default)]
+struct Rhythm {
+    last: Option<Instant>,
+    gaps: Vec<f32>,
+    late: usize,
+    /// Of the last frame, without what the renderer does.
+    work: f32,
+}
+
+static RHYTHM: Mutex<Rhythm> = Mutex::new(Rhythm { last: None, gaps: Vec::new(), late: 0, work: 0. });
+
+/// At the start of a frame. `moves`: another one was asked for by a motion.
+fn beat(started: Instant, moves: bool) {
+    let mut r = RHYTHM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(last) = r.last {
+        let gap = (started - last).as_secs_f32() * 1000.;
+        let mut sorted = r.gaps.clone();
+        sorted.sort_by(f32::total_cmp);
+        let usual = sorted.get(sorted.len() / 2).copied().unwrap_or(gap);
+        if sorted.len() > 8 && gap > usual * 1.6 {
+            r.late += 1;
+            println!(
+                "late: {gap:.1} ms instead of {usual:.1}, at {:.2} s, after {:.1} ms of work",
+                START.get_or_init(Instant::now).elapsed().as_secs_f32(),
+                r.work
+            );
+        }
+        r.gaps.push(gap);
+    }
+    r.last = moves.then_some(started);
+    if r.gaps.len() >= BATCH * 2 || !moves && r.gaps.len() > 30 {
+        r.gaps.sort_by(f32::total_cmp);
+        let at = |p: f32| r.gaps[((r.gaps.len() - 1) as f32 * p) as usize];
+        println!(
+            "rhythm: {} images, p50 {:.1} ms, p95 {:.1}, max {:.1}, {} late",
+            r.gaps.len(),
+            at(0.5),
+            at(0.95),
+            at(1.),
+            r.late
+        );
+        (r.gaps, r.late) = (Vec::new(), 0);
+    }
+}
+
+/// To be painted last. `filled`: the library is on screen. `moves`: a motion asked for the next image.
+pub fn probe(started: Instant, filled: bool, moves: bool) -> Option<AnyElement> {
     static FILLED: OnceLock<()> = OnceLock::new();
     on().then(|| {
+        beat(started, moves);
         if filled && FILLED.set(()).is_ok() {
             took("launch", *START.get_or_init(Instant::now));
         }
@@ -51,6 +98,8 @@ pub fn probe(started: Instant, filled: bool) -> Option<AnyElement> {
 }
 
 fn record(parts: Parts) {
+    RHYTHM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).work =
+        parts.iter().sum::<Duration>().as_secs_f32() * 1000.;
     let mut frames = FRAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     frames.push(parts);
     if frames.len() == BATCH {

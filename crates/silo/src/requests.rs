@@ -1,7 +1,10 @@
+use reqwest::Method;
+use serde_json::json;
+
 use crate::client::Client;
 use crate::error::Result;
 use crate::types::{
-    DiscoverSectionCollection, MediaRequest, MediaRequestCreate, RequestMediaDetail, RequestMediaPage,
+    DiscoverSection, DiscoverSectionCollection, MediaRequest, MediaRequestCreate, RequestMediaDetail, RequestMediaPage,
     RequestMediaResult,
 };
 
@@ -21,16 +24,10 @@ impl Client {
         self.get(&format!("/requests/detail/{kind}/{tmdb}"), &[]).await
     }
 
-    /// What people watch elsewhere, one title once.
-    pub async fn suggestions(&self) -> Result<Vec<RequestMediaResult>> {
+    /// What people watch elsewhere, by theme.
+    pub async fn suggestions(&self) -> Result<Vec<DiscoverSection>> {
         let sections: DiscoverSectionCollection = self.get("/requests/discover", &[]).await?;
-        let mut found: Vec<RequestMediaResult> = Vec::new();
-        for one in sections.items.into_iter().flat_map(|s| s.results) {
-            if !found.iter().any(|f| (f.tmdb_id, &f.media_type) == (one.tmdb_id, &one.media_type)) {
-                found.push(one);
-            }
-        }
-        Ok(found)
+        Ok(sections.items)
     }
 
     /// Films and series of the whole world by name, the first page.
@@ -43,5 +40,15 @@ impl Client {
     /// Asks for a title: it may start a download. Only ever on a click of the user.
     pub async fn request(&self, wanted: &MediaRequestCreate) -> Result<MediaRequest> {
         self.post("/requests", wanted).await
+    }
+
+    /// Takes a request back. The server refuses, with 409, once it was sent to what downloads.
+    pub async fn cancel_request(&self, id: &str) -> Result<()> {
+        self.tell_with(Method::POST, &format!("/requests/{id}/cancel"), &json!({})).await
+    }
+
+    /// Forgets a request that failed. The server refuses, with 409, when a part of it arrived.
+    pub async fn remove_request(&self, id: &str) -> Result<()> {
+        self.tell(Method::DELETE, &format!("/requests/{id}")).await
     }
 }

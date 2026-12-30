@@ -12,6 +12,7 @@ options:
   --out DIR         where captures go (default: target/shots, which git ignores)
   --size WxH        window size in logical pixels (default 1440x900)
   --scale S         output scale (default 1)
+  --rate HZ         images per second of the output (default 60)
   --env K=V         environment of the program, repeatable
   --log             print the program's output at the end
 script, commands separated by ';':
@@ -51,6 +52,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut bin = target.join("debug/rushes");
     let mut out = target.join("shots");
     let (mut size, mut scale, mut log) = ((1440u32, 900u32), 1f32, false);
+    let mut rate = 60u32;
     let mut env = Vec::new();
     let mut script = None;
     let mut rest = args.iter();
@@ -60,6 +62,7 @@ pub fn run(args: &[String]) -> Result<()> {
             "--bin" => bin = value()?.into(),
             "--out" => out = value()?.into(),
             "--scale" => scale = value()?.parse()?,
+            "--rate" => rate = value()?.parse()?,
             "--log" => log = true,
             "--env" => {
                 let pair = value()?;
@@ -81,7 +84,7 @@ pub fn run(args: &[String]) -> Result<()> {
     ensure!(bin.exists(), "{} is not built", bin.display());
     std::fs::create_dir_all(&out)?;
 
-    let mut session = start(&bin, &program, size, scale, &env)?;
+    let mut session = start(&bin, &program, (size, scale, rate), &env)?;
     let result = play(&mut session, &script, size, &out);
     let text = std::fs::read_to_string(session.dir.join("app.log")).unwrap_or_default();
     if log || result.is_err() {
@@ -90,7 +93,12 @@ pub fn run(args: &[String]) -> Result<()> {
     result
 }
 
-fn start(bin: &Path, args: &[String], size: (u32, u32), scale: f32, env: &[(String, String)]) -> Result<Session> {
+fn start(
+    bin: &Path,
+    args: &[String],
+    (size, scale, rate): ((u32, u32), f32, u32),
+    env: &[(String, String)],
+) -> Result<Session> {
     let dir = std::env::temp_dir().join(format!("rushes-shot-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
@@ -98,7 +106,7 @@ fn start(bin: &Path, args: &[String], size: (u32, u32), scale: f32, env: &[(Stri
     std::fs::write(
         dir.join("sway.conf"),
         format!(
-            "output HEADLESS-1 resolution {w}x{h} scale {scale}\nxwayland disable\ndefault_border none\n\
+            "output HEADLESS-1 mode --custom {w}x{h}@{rate}Hz scale {scale}\nxwayland disable\ndefault_border none\n\
              seat seat0 fallback true\nfocus_follows_mouse no\nfor_window [app_id=\".*\"] fullscreen enable\n"
         ),
     )?;

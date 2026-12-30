@@ -122,7 +122,7 @@ pub fn load(root: &Path) -> io::Result<Library> {
         if e.number == 4
             && let Some(title) = library.titles.iter_mut().find(|t| t.id == e.title && t.progress > 0.)
         {
-            title.next = Some(Next { id: format!("{}-4", e.title), season: e.season, number: 4 });
+            title.next = Some(Next { id: format!("{}-4", e.title), season: e.season, number: 4, minutes: 0. });
         }
         let Some(sheet) = library.sheets.get_mut(&e.title) else { continue };
         if sheet.seasons.is_empty() {

@@ -1,6 +1,7 @@
 //! Motion of controls that belongs to no screen: a thumb that slides, a tile that lifts. Screens never use this: their
 //! motion comes from the state, through `layout()`.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use gpui::{App, ElementId, Global, Window};
@@ -13,9 +14,10 @@ use crate::spring::{Spring, Tune};
 struct Pace {
     real: Option<Instant>,
     shown: Option<Instant>,
-    /// The first intervals, in seconds, then the pace they gave.
-    first: [f32; 9],
+    /// The last intervals, in seconds, and how many were ever seen.
+    recent: [f32; 9],
     count: usize,
+    /// The usual interval. It is kept while nothing moves: the first images of a motion are the ones it matters most for.
     pace: f32,
 }
 impl Global for Pace {}
@@ -33,17 +35,25 @@ impl Pace {
         };
         let since = now.saturating_duration_since(real).as_secs_f32();
         if since > PAUSE {
-            (self.shown, self.count) = (Some(now), 0);
+            self.shown = Some(now);
             return now;
         }
-        let next = if let Some(place) = self.first.get_mut(self.count) {
-            *place = since;
-            self.count += 1;
-            if self.count == self.first.len() {
-                let mut sorted = self.first;
-                sorted.sort_by(f32::total_cmp);
-                self.pace = sorted[sorted.len() / 2].max(0.001);
+        // Much less than the usual interval is no missed frame: the film that gave its pace has stopped.
+        if self.pace > 0. && since < self.pace * 0.6 {
+            (self.pace, self.count) = (since.max(0.001), 0);
+        }
+        self.recent[self.count % self.recent.len()] = since;
+        self.count += 1;
+        if self.count.is_multiple_of(self.recent.len()) {
+            let mut sorted = self.recent;
+            sorted.sort_by(f32::total_cmp);
+            let usual = sorted[sorted.len() / 2].max(0.001);
+            // The first time, or on a screen of another frequency.
+            if (usual / self.pace.max(0.0001) - 1.).abs() > 0.25 {
+                self.pace = usual;
             }
+        }
+        let next = if self.pace == 0. {
             now
         } else {
             // More than one when frames were missed.
@@ -62,10 +72,26 @@ impl Pace {
     }
 }
 
+thread_local! {
+    /// The same time, for what is asked without the app at hand. Only the UI thread has one.
+    static FRAME: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Whether no frame was drawn for a while.
+pub fn at_rest(cx: &App) -> bool {
+    cx.try_global::<Pace>().and_then(|pace| pace.real).is_none_or(|real| real.elapsed().as_secs_f32() > PAUSE)
+}
+
 /// To be called once, at the start of each frame.
 pub fn start_frame(cx: &mut App) {
     let now = Instant::now();
-    cx.default_global::<Pace>().frame(now);
+    let shown = cx.default_global::<Pace>().frame(now);
+    FRAME.set(Some(shown));
+}
+
+/// How long ago `start` was, for the frame being built.
+pub fn since(start: Instant) -> Duration {
+    FRAME.get().unwrap_or_else(Instant::now).saturating_duration_since(start)
 }
 
 /// The time that motion follows.
@@ -113,8 +139,8 @@ impl Entrance {
 
     /// Progress of the `index`-th line, from 0 to 1, eased.
     pub fn at(&self, index: usize, stagger_ms: u64, length_ms: u64) -> f32 {
-        let since = self.start.elapsed().saturating_sub(Duration::from_millis(stagger_ms * index as u64));
-        ease_out(since.as_secs_f32() / (length_ms as f32 / 1000.))
+        let gone = since(self.start).saturating_sub(Duration::from_millis(stagger_ms * index as u64));
+        ease_out(gone.as_secs_f32() / (length_ms as f32 / 1000.))
     }
 
     pub fn done(&self, after_ms: u64) -> bool {
@@ -160,6 +186,27 @@ mod tests {
         // A missed frame is not a slower motion.
         let next = pace.frame(at(201. * 8.33 + 2.));
         assert!(next - shown[199] > Duration::from_millis(13));
+    }
+
+    #[test]
+    fn a_motion_after_a_film_goes_at_the_pace_of_the_screen() {
+        let start = Instant::now();
+        for (before, screen) in (95..105).flat_map(|n| [(n, 8.33_f32), (n, 16.67)]) {
+            let mut pace = Pace::default();
+            let mut ms = 0.;
+            let mut frame = |wait: f32| {
+                ms += wait;
+                pace.frame(start + Duration::from_secs_f32(ms / 1000.))
+            };
+            (0..before).for_each(|_| _ = frame(41.7));
+            let mut last = frame(2000.);
+            for i in 0..60 {
+                let next = frame(screen);
+                let step = (next - last).as_secs_f32() * 1000.;
+                assert!((step - screen).abs() < screen * 0.3, "{before} images, then frame {i} moves by {step} ms");
+                last = next;
+            }
+        }
     }
 
     #[test]

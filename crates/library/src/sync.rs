@@ -27,6 +27,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Names of the notes.
 pub const REQUESTS: &str = "requests";
+pub const HIDDEN: &str = "requests:hidden";
 pub const CALENDAR: &str = "calendar";
 pub const COLLECTIONS: &str = "collections";
 const ROUND: &str = "round";
@@ -63,10 +64,22 @@ pub async fn catalog(client: &Client, db: &Db, shown: impl Fn()) -> Result<()> {
     Ok(())
 }
 
-/// The titles added since the last listing: the first page is enough most of the time.
+/// The titles added since the last listing: the first page is enough most of the time. When it holds them all, it also
+/// tells what is gone.
 pub async fn latest(client: &Client, db: &Db) -> Result<()> {
-    for name in ["movie", "series"] {
-        db.put_cards(&client.catalog(name, None).await?.items, 0)?;
+    for (name, kind) in [("movie", Kind::Film), ("series", Kind::Series)] {
+        let page = client.catalog(name, None).await?;
+        if page.next().is_some() {
+            db.put_cards(&page.items, 0)?;
+            continue;
+        }
+        let round = db.note::<i64>(ROUND)?.unwrap_or(0) + 1;
+        db.set_note(ROUND, &round)?;
+        db.put_cards(&page.items, round)?;
+        let gone = db.sweep(kind, round)?;
+        if gone > 0 {
+            log::info!("{gone} titles are no longer on the server");
+        }
     }
     Ok(())
 }
@@ -112,13 +125,33 @@ pub async fn lists(client: &Client, db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// The requests of the profile.
-pub async fn requests(client: &Client, db: &Db) -> Result<()> {
+/// One reading of the requests at a time: an older answer must not come after a newer one.
+static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Held while the list of what is hidden changes.
+static HIDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hiding() -> std::sync::MutexGuard<'static, ()> {
+    HIDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the account asked for. Returns whether something changed.
+pub async fn requests(client: &Client, db: &Db) -> Result<bool> {
+    let _turn = READING.lock().await;
     let mut requests: Vec<MediaRequest> = client.my_requests().await?;
-    let known: Vec<MediaRequest> = db.note(REQUESTS)?.unwrap_or_default();
-    // A request made from another app may have come without its poster.
+    // The server lists those of every profile. Only the others keep a name, see `MediaRequest`.
+    let own = client.profile().map(|p| p.id.as_str());
+    for request in &mut requests {
+        request.requested_by_profile_id.take_if(|by| own == Some(by.as_str()));
+    }
+    let known: Option<Vec<MediaRequest>> = db.note(REQUESTS)?;
+    let before = known.as_deref().unwrap_or_default();
     for request in requests.iter_mut().filter(|r| r.poster_url.is_none()) {
-        request.poster_url = match known.iter().find(|k| k.id == request.id && k.poster_url.is_some()) {
+        request.poster_url = request.poster_path.as_deref().and_then(silo::requests::poster);
+        if request.poster_url.is_some() {
+            continue;
+        }
+        // A request made from another app may have come without its poster. That is looked for once.
+        request.poster_url = match before.iter().find(|k| k.id == request.id) {
             Some(known) => known.poster_url.clone(),
             None => {
                 let detail = client.request_detail(&request.media_type, &request.tmdb_id.to_string()).await;
@@ -126,8 +159,38 @@ pub async fn requests(client: &Client, db: &Db) -> Result<()> {
             }
         };
     }
-    db.set_note(REQUESTS, &requests)?;
-    Ok(())
+    let changed = known.as_ref() != Some(&requests);
+    if changed {
+        db.set_note(REQUESTS, &requests)?;
+        // Those the server forgot are not there to be hidden.
+        let _guard = hiding();
+        let mut away: Hidden = db.note(HIDDEN)?.unwrap_or_default();
+        let count = away.len();
+        away.retain(|id, _| requests.iter().any(|r| r.id == *id));
+        if away.len() != count {
+            db.set_note(HIDDEN, &away)?;
+        }
+    }
+    Ok(changed)
+}
+
+/// Requests that the user took off the list, and the state they were in: one that fails later comes back.
+pub type Hidden = std::collections::BTreeMap<String, String>;
+
+/// Takes a request off the list. On the server it stays as it is.
+pub fn hide_request(db: &Db, id: &str) -> db::Result<()> {
+    let known: Vec<MediaRequest> = db.note(REQUESTS)?.unwrap_or_default();
+    let Some(request) = known.iter().find(|r| r.id == id) else { return Ok(()) };
+    let _guard = hiding();
+    let mut away: Hidden = db.note(HIDDEN)?.unwrap_or_default();
+    away.insert(id.to_owned(), request.state.clone());
+    db.set_note(HIDDEN, &away)
+}
+
+/// Puts back on the list what was taken off it.
+pub fn show_hidden(db: &Db) -> db::Result<()> {
+    let _guard = hiding();
+    db.set_note(HIDDEN, &Hidden::default())
 }
 
 /// What comes out soon.

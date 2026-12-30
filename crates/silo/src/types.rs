@@ -229,6 +229,22 @@ pub struct ItemVideoInfo {
     pub is_official: bool,
 }
 
+/// Titles, seasons or episodes, by whether they were watched. 100 at most.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PatchWatchedInputBody {
+    pub watched: Vec<String>,
+    pub unwatched: Vec<String>,
+}
+
+/// Which card leaves the row of what to go on with.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct HomeDismissal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
+}
+
 /// What the profile thinks of a title, from 1 to 10.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct RatingSet {
@@ -315,14 +331,32 @@ pub struct Episode {
     pub user_data: Option<WatchRollup>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestDownload {
     pub percent: Option<u32>,
+    /// queued, downloading, paused, stalled, importing, import_blocked. Another one is a download.
     pub phase: String,
     pub estimated_completion_at: Option<String>,
+    pub bytes_total: Option<u64>,
+    pub bytes_left: Option<u64>,
+    /// When the server last heard of it. Older than ten minutes, the figures say nothing.
+    pub updated_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// The episodes of a season that was asked for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestSeasonProgress {
+    pub episodes_aired: u32,
+    pub episodes_available: u32,
+}
+
+/// Where a request was sent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestTarget {
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaRequest {
     pub id: String,
     pub title: String,
@@ -332,9 +366,28 @@ pub struct MediaRequest {
     pub seasons: Vec<u32>,
     /// pending, approved, processing, partially_available, available, declined, cancelled or failed.
     pub state: String,
+    /// pending, approved, queued, downloading or completed: how far it went, whatever became of it.
+    #[serde(default)]
+    pub status: String,
     pub poster_url: Option<String>,
+    pub poster_path: Option<String>,
+    pub year: Option<u32>,
     pub library_content_id: Option<String>,
+    /// Who asked. In the database, None for the profile itself: the server lists what the whole account asked for.
+    pub requested_by_profile_id: Option<String>,
     pub download: Option<RequestDownload>,
+    #[serde(default)]
+    pub targets: Vec<RequestTarget>,
+    #[serde(default)]
+    pub season_progress: Vec<RequestSeasonProgress>,
+    /// Why it was declined, when a reason was given.
+    pub outcome_reason: Option<String>,
+    /// Why it failed. Only administrators are told.
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    pub approved_at: Option<String>,
+    pub completed_at: Option<String>,
     pub updated_at: String,
 }
 
@@ -423,6 +476,9 @@ pub struct RequestMediaPage {
 
 #[derive(Debug, Deserialize)]
 pub struct DiscoverSection {
+    /// `trending_movies` and five others that every server knows, or the identifier of one that an administrator made.
+    pub key: String,
+    pub title: String,
     pub results: Vec<RequestMediaResult>,
 }
 
@@ -513,6 +569,149 @@ pub struct MediaRequestCreate {
 pub struct EventsSocketTicket {
     pub ticket: String,
     pub protocol: String,
+}
+
+// ---- watching together -------------------------------------------------------------------
+
+/// Absent from a server that does not know rooms, false when the session may not.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WatchTogetherCapabilities {
+    pub allowed: bool,
+    pub state: String,
+    pub socket_protocol: String,
+    /// False for a session that may join a room and not open one.
+    pub staged_selection: bool,
+}
+
+#[derive(Deserialize)]
+pub struct WatchTogetherRoomReadOutputBody {
+    pub room: WatchTogetherRoomSnapshot,
+    pub room_access_token: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomPhase {
+    /// A title may be chosen, nothing plays.
+    #[default]
+    Lobby,
+    Playing,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomPlayback {
+    #[default]
+    Idle,
+    /// For everyone to be ready.
+    Waiting,
+    Paused,
+    Playing,
+}
+
+/// Opens a door: never in a log, even by mistake.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("…")
+    }
+}
+
+/// The room as one member sees it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct WatchTogetherRoomSnapshot {
+    pub room_id: String,
+    pub code: String,
+    /// Only for who may invite.
+    pub invite_path: Option<Secret>,
+    pub phase: RoomPhase,
+    pub playback_state: RoomPlayback,
+    /// Grows with every change.
+    pub generation: i64,
+    /// Grows with every title: what plays has to start again.
+    pub selection_revision: i64,
+    pub selected_content_id: Option<String>,
+    #[serde(deserialize_with = "text_or_number")]
+    pub selected_file_id: Option<String>,
+    /// Where this party had left the title that is chosen.
+    pub resume_position_seconds: Option<f64>,
+    pub anchor_position_seconds: f64,
+    pub anchor_updated_at: String,
+    pub host_connected: bool,
+    pub guest_control_policy: String,
+    pub guests_can_seek: bool,
+    pub self_can_control_transport: bool,
+    pub self_can_seek: bool,
+    pub self_can_manage_room: bool,
+    pub self_ignore_wait: bool,
+    pub members: Vec<WatchTogetherRoomMember>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct WatchTogetherRoomMember {
+    pub profile_id: String,
+    pub display_name: String,
+    pub is_host: bool,
+    pub is_self: bool,
+    pub connected: bool,
+    pub is_ready: bool,
+    pub is_buffering: bool,
+    pub is_syncing: bool,
+}
+
+/// Identifiers are text in an answer, and numbers on the socket.
+fn text_or_number<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Text(String),
+        Number(i64),
+    }
+    Ok(Option::<Id>::deserialize(from)?.map(|id| match id {
+        Id::Text(text) => text,
+        Id::Number(number) => number.to_string(),
+    }))
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherCreateInputBody<'a> {
+    pub room_id: &'a str,
+    pub selection_mode: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherJoinInputBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_token: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherStageInputBody<'a> {
+    pub content_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherPolicyInputBody<'a> {
+    pub guest_control_policy: &'a str,
+    pub guests_can_seek: bool,
+}
+
+#[derive(Serialize)]
+pub struct WatchTogetherSourceFallbackInputBody<'a> {
+    pub selection_revision: i64,
+    pub failed_file_id: &'a str,
+    pub reason: &'a str,
 }
 
 // ---- playback ----------------------------------------------------------------------------
@@ -680,7 +879,11 @@ pub struct PlaybackMutation {
 #[derive(Clone, Debug, Deserialize)]
 pub struct WatchDetail {
     pub content_id: String,
+    pub title: Option<String>,
     pub series_id: Option<String>,
+    pub series_title: Option<String>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
     pub versions: Vec<WatchFileVersion>,
     /// BCP 47, empty for none.
     pub effective_subtitle_language: Option<String>,

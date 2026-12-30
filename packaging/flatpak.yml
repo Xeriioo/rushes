@@ -19,7 +19,10 @@ finish-args:
   - --device=input
   # The folders of films. Read only: the app never changes a file of the user.
   - --filesystem=host:ro
+  # The images kept from a film.
+  - --filesystem=xdg-pictures:create
   - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
 
 cleanup:
   - /include
@@ -99,9 +102,11 @@ modules:
         - --share=network
       env:
         CARGO_HOME: /run/build/rushes/cargo
+        # Each job links or compiles in several GB: the runner of GitHub dies with more.
+        CARGO_BUILD_JOBS: "2"
         LIBCLANG_PATH: /usr/lib/sdk/llvm22/lib
         # Takes the place of the flags of .cargo/config.toml, which ask for mold.
-        RUSTFLAGS: -Cforce-frame-pointers=no
+        RUSTFLAGS: -Cforce-frame-pointers=no -Lnative=/app/lib
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
     build-commands:
       - cargo build --release --locked -p rushes

@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, Focusable, MouseButton, MouseMoveEvent, Task, Window, div, px};
-use library::Art;
+use library::model::Only;
 use library::text::fold;
+use library::{Art, Kind};
+use silo::together::Invite;
 use ui::anim::{Entrance, use_spring};
 use ui::spring::Tune;
 use ui::theme::{Type, theme};
@@ -13,7 +15,8 @@ use ui::{TextField, art, icon};
 
 use super::Screen;
 use super::parts::RAIL;
-use crate::i18n::tr;
+use crate::data;
+use crate::i18n::{count, tr};
 use crate::layout::{FIND_INPUT, FIND_ROW, FIND_TOP, FIND_W};
 use crate::meter;
 use crate::state::{Page, View};
@@ -22,7 +25,8 @@ use crate::state::{Page, View};
 const FOLLOW: Duration = Duration::from_millis(120);
 const TITLES: usize = 4;
 const PEOPLE: usize = 3;
-const LINES: usize = 7;
+const NAMES: usize = 2;
+const LINES: usize = 8;
 const PAD: f32 = 10.;
 
 #[derive(Clone, PartialEq)]
@@ -30,10 +34,18 @@ enum What {
     Title(usize),
     Person(String),
     Page(usize),
+    /// What a director made, or the titles of a genre.
+    Wall(Page, Only),
+    Random,
     /// One that is not in the rail.
     Dated(Page),
     Theme,
     Profile,
+    /// Asks for the code of a room, or goes in it with the one that was typed.
+    Join,
+    Enter,
+    /// The room this window is in.
+    Company,
     /// Nothing here has this name: it can be asked for.
     Request,
 }
@@ -52,6 +64,8 @@ pub(super) struct Find {
     pub field: Entity<TextField>,
     hits: Vec<Hit>,
     at: usize,
+    /// The field is for the code of a room.
+    joining: bool,
     /// Where the user was, and the title in the picture then.
     before: Option<(View, Option<String>)>,
     people: Vec<Somebody>,
@@ -61,16 +75,29 @@ pub(super) struct Find {
 }
 
 impl Find {
+    #[cfg(test)]
+    pub fn names(&self) -> Vec<String> {
+        self.hits.iter().map(|hit| hit.name.clone()).collect()
+    }
+
     pub fn new(cx: &mut Context<Screen>) -> Self {
         Self {
-            field: cx.new(|cx| TextField::new(tr("Film, série, personne", "Movie, series, person"), cx)),
+            field: cx.new(|cx| TextField::new(Self::asks(false), cx)),
             hits: Vec::new(),
             at: 0,
+            joining: false,
             before: None,
             people: Vec::new(),
             reading: Task::ready(()),
             following: Task::ready(()),
             entered: Entrance::now(),
+        }
+    }
+
+    fn asks(joining: bool) -> &'static str {
+        match joining {
+            true => tr("Code ou lien de la séance", "Code or link of the session"),
+            false => tr("Film, série, personne", "Movie, series, person"),
         }
     }
 }
@@ -87,11 +114,20 @@ impl Screen {
         (self.state.rail_open, self.state.hot, self.state.hot_card) = (false, None, None);
         (self.hover, self.hovered) = (None, None);
         self.find.entered = Entrance::now();
-        self.find.field.update(cx, |field, cx| field.set_text(typed.to_owned(), cx));
+        self.ask_find(false, typed, cx);
         window.focus(&self.find.field.focus_handle(cx), cx);
         // Even when the text did not change.
         self.find_typed(cx);
         self.changed(cx);
+    }
+
+    /// What the field is for.
+    fn ask_find(&mut self, joining: bool, typed: &str, cx: &mut Context<Self>) {
+        self.find.joining = joining;
+        self.find.field.update(cx, |field, cx| {
+            field.set_placeholder(Find::asks(joining));
+            field.set_text(typed.to_owned(), cx);
+        });
     }
 
     /// Back to where the search was opened from. What follows shows it.
@@ -123,7 +159,7 @@ impl Screen {
         self.list_hits(&query);
         self.follow_hit(cx);
         self.find.reading = Task::ready(());
-        if query.is_empty() {
+        if query.is_empty() || self.find.joining {
             return;
         }
         let Some(backend) = &self.backend else {
@@ -168,6 +204,22 @@ impl Screen {
 
     fn list_hits(&mut self, query: &str) {
         let since = std::time::Instant::now();
+        let invite = Invite::read(query).filter(|_| self.together.can.join && self.together.party.is_none());
+        let enter = Hit {
+            what: What::Enter,
+            name: tr("Rejoindre la séance", "Join the session").to_owned(),
+            note: match &invite {
+                Some(Invite::Code(code)) => code.clone(),
+                _ => tr("Lien", "Link").to_owned(),
+            },
+            art: None,
+            icon: "people",
+        };
+        // A link is nothing else. A code can be a word.
+        if self.find.joining || matches!(invite, Some(Invite::Token(_))) {
+            (self.find.at, self.find.hits) = (0, invite.map(|_| enter).into_iter().collect());
+            return;
+        }
         let q = fold(query);
         let titles = &self.library.titles;
         let found: Vec<usize> = if q.is_empty() {
@@ -200,6 +252,7 @@ impl Screen {
             art: photo.clone(),
             icon: "heart",
         });
+        let names = self.named(&q);
         let plain =
             |what, name: &str, note: &str, icon| Hit { what, name: name.into(), note: note.into(), art: None, icon };
         let mut actions: Vec<Hit> = RAIL
@@ -212,13 +265,20 @@ impl Screen {
         actions.push(plain(What::Dated(Page::Calendar), tr("Calendrier", "Calendar"), page, "calendar"));
         actions.push(plain(What::Dated(Page::History), tr("Historique", "History"), page, "history"));
         let action = tr("Action", "Action");
+        actions.push(plain(What::Random, tr("Un film au hasard", "A random movie"), action, "shuffle"));
         actions.push(plain(What::Theme, tr("Clair ou sombre", "Light or dark"), action, "gear"));
         if self.client().is_some() {
             actions.push(plain(What::Profile, tr("Changer de profil", "Switch profile"), action, "home"));
         }
+        if self.together.party.is_some() {
+            actions.push(plain(What::Company, tr("Séance en cours", "Current session"), action, "people"));
+        } else if self.together.can.join {
+            actions.push(plain(What::Join, tr("Rejoindre une séance", "Join a session"), action, "people"));
+        }
         actions.retain(|a| fold(&a.name).contains(&q));
-        let mut hits: Vec<Hit> = titles.chain(people).chain(actions).take(LINES).collect();
+        let mut hits: Vec<Hit> = titles.chain(names).chain(people).chain(actions).take(LINES).collect();
         if hits.is_empty() {
+            hits.extend(invite.map(|_| enter));
             let name = format!("{} « {query} »", tr("Demander", "Request"));
             hits.push(plain(What::Request, &name, tr("Pas dans ta bibliothèque", "Not in your library"), "inbox"));
         }
@@ -227,6 +287,62 @@ impl Screen {
         self.find.at = chosen.and_then(|c| hits.iter().position(|h| h.what == c)).unwrap_or(0);
         self.find.hits = hits;
         meter::took("search", since);
+    }
+
+    /// The directors and the genres whose name has a word that starts with `q`.
+    fn named(&self, q: &str) -> Vec<Hit> {
+        if q.chars().count() < 2 {
+            return Vec::new();
+        }
+        let inside = format!(" {q}");
+        let starts = |name: &str| {
+            let name = fold(name);
+            name.starts_with(q) || name.contains(&inside)
+        };
+        let films = [
+            (Page::Films, Kind::Film, ("film", "movie"), ("films", "movies")),
+            (Page::Series, Kind::Series, ("série", "series"), ("séries", "series")),
+        ];
+        let (mut makers, mut genres) = (Vec::new(), Vec::new());
+        for (page, kind, one, many) in films {
+            let hit = |only, name: &str, titles: &[usize], icon| Hit {
+                what: What::Wall(page, only),
+                name: name.to_owned(),
+                note: count(titles.len(), one, many),
+                art: None,
+                icon,
+            };
+            for (name, titles) in self.library.makers(kind).iter().filter(|(name, _)| starts(name)) {
+                makers.push(hit(Only { maker: Some(name.clone()), ..Only::default() }, name, titles, "film"));
+            }
+            for (name, titles) in self.library.genres(kind).iter().filter(|(name, _)| starts(data::genre(name))) {
+                let only = Only { genre: Some(name.clone()), ..Only::default() };
+                genres.push(hit(only, data::genre(name), titles, "grid"));
+            }
+        }
+        makers.truncate(NAMES);
+        genres.truncate(NAMES);
+        makers.into_iter().chain(genres).collect()
+    }
+
+    /// The page of a film nobody has seen here yet, never the one that is open.
+    pub(super) fn open_random(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let all = |new: bool| -> Vec<usize> {
+            let titles = self.library.titles.iter().enumerate();
+            let wanted = titles.filter(|(i, t)| {
+                let started = t.seen || t.progress > 0.;
+                t.kind == kind && *i != self.state.current && self.playable(t) && !(new && started)
+            });
+            wanted.map(|(i, _)| i).collect()
+        };
+        let mut found = all(true);
+        if found.is_empty() {
+            found = all(false);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        if let Some(&title) = found.get(now.subsec_micros() as usize % found.len().max(1)) {
+            self.open_title(title, window, cx);
+        }
     }
 
     fn follow_hit(&mut self, cx: &mut Context<Self>) {
@@ -271,7 +387,17 @@ impl Screen {
         let Some(hit) = self.find.hits.get(k) else { return };
         let what = hit.what.clone();
         let query = self.find.field.read(cx).text().trim().to_owned();
-        self.leave_find(window, cx);
+        match what {
+            What::Join => {
+                self.ask_find(true, "", cx);
+                return self.find_typed(cx);
+            }
+            // The field stays until the room answers: a wrong letter is quickly changed.
+            What::Enter => {
+                return Invite::read(&query).into_iter().for_each(|invite| self.join_room(invite, window, cx));
+            }
+            _ => self.leave_find(window, cx),
+        }
         match what {
             What::Title(title) => self.open_title(title, window, cx),
             What::Person(id) => {
@@ -280,11 +406,18 @@ impl Screen {
                     self.open_person(id, name, photo, cx);
                 }
             }
+            What::Wall(page, only) => {
+                self.go(page, window, cx);
+                self.open_wall(only, window, cx);
+            }
+            What::Random => self.open_random(Kind::Film, window, cx),
             What::Page(i) => self.go(Page::from_tab(i), window, cx),
             What::Dated(page) => self.open_dated(page, window, cx),
             What::Theme => self.set(|s| s.light = !s.light, window, cx),
             What::Profile => self.change_profile(window, cx),
+            What::Company => self.unfold_company(cx),
             What::Request => self.search_requests(&query, window, cx),
+            What::Join | What::Enter => {}
         }
     }
 
@@ -338,7 +471,8 @@ impl Screen {
                 .on_click(cx.listener(move |this, _, window, cx| this.run_hit(k, window, cx)));
             lines.push(line);
         }
-        let mark = div().absolute().left_0().right_0().top(px(mark)).h(px(FIND_ROW)).rounded(px(13.)).bg(t.tile);
+        let mark = (!lines.is_empty())
+            .then(|| div().absolute().left_0().right_0().top(px(mark)).h(px(FIND_ROW)).rounded(px(13.)).bg(t.tile));
         let panel = div()
             .id("find")
             .absolute()
@@ -365,7 +499,7 @@ impl Screen {
                     .text_color(t.fg)
                     .child(div().w_full().child(find.field.clone())),
             )
-            .child(div().relative().mx(px(PAD)).child(mark).children(lines));
+            .child(div().relative().mx(px(PAD)).children(mark).children(lines));
         Some(panel.into_any_element())
     }
 }

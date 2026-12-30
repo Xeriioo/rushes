@@ -112,6 +112,10 @@ fn start_offset_seek_and_state() {
     collect(&rx, |e| matches!(e, PlayerEvent::Restarted));
     assert!(player.position().is_some_and(|p| (p - 0.5).abs() < 0.2));
 
+    let image = dir.join("image.png");
+    player.camera().keep(&image).expect("image");
+    assert!(std::fs::read(&image).expect("file").starts_with(b"\x89PNG"));
+
     player.set_volume(42.0).expect("volume");
     player.set_speed(2.0).expect("speed");
     let events = collect(&rx, |e| matches!(e, PlayerEvent::Speed(s) if (*s - 2.0).abs() < 1e-9));

@@ -29,6 +29,7 @@ fn load(quality: &str, active: Option<&str>) -> Box<Load> {
     };
     Box::new(Load {
         url: "http://127.0.0.1:1/film".into(),
+        session: Some("session-1".into()),
         same: false,
         start: 0.,
         offset: 0.,
@@ -97,7 +98,10 @@ impl<'a> Film<'a> {
             match lines.into_iter().nth(p.row.unwrap()).unwrap() {
                 Line::Head(name) | Line::Fact(name, _) | Line::Do(name, _) => name.into(),
                 Line::Go(panel, _) => format!("{panel:?}"),
-                Line::Pick { name, .. } => name,
+                Line::Pick { name, .. } | Line::Name(name) | Line::Who(name, _) => name,
+                Line::Give(name, ..) | Line::Code(name, ..) => name.into(),
+                Line::Main(name, _) => name,
+                Line::Gap => String::new(),
                 Line::Knob(knob) => format!("{knob:?}"),
                 Line::Turn(turn, _) => format!("{turn:?}"),
             }
@@ -240,6 +244,27 @@ fn a_film_goes_on_in_the_corner(cx: &mut TestAppContext) {
     f.w.at(View::Title, false, Page::Films);
     f.w.keys("escape");
     f.w.at(View::Home, true, Page::Films);
+}
+
+#[gpui::test]
+fn the_next_episode_comes_in_the_corner(cx: &mut TestAppContext) {
+    let mut f = Film::start(cx);
+    let what = |id: &str| What { id: id.into(), file: None, title: "Phare".into(), episode: None, minutes: 50. };
+    f.w.keys("r escape");
+    f.w.click("rail-2");
+    let key = f.see(|p| p.key.clone());
+    f.act(|s, _, _| {
+        s.pretends = Some(super::film::Pretence::Plays);
+        s.playing.as_mut().unwrap().after = ["station-halley:1:2", "station-halley:1:3"].map(what).into();
+    });
+    f.act(|s, window, cx| s.film_over(window, cx));
+    f.w.at(View::Home, true, Page::Films);
+    assert_eq!(f.see(|p| (p.what.id.clone(), p.key.clone(), p.after.len())), ("station-halley:1:2".into(), key, 1));
+    assert!(f.w.get(|s| s.state.mini));
+    // Not when they do not follow each other, and not after the last one.
+    f.act(|s, _, _| s.settings.next = None);
+    f.act(|s, window, cx| s.film_over(window, cx));
+    assert!(f.w.get(|s| s.playing.is_none() && !s.state.mini));
 }
 
 #[gpui::test]

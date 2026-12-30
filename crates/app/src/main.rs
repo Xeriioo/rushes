@@ -1,5 +1,6 @@
 //! Rushes: films and series, from Silo and from this PC.
 
+mod asked;
 mod backend;
 mod data;
 mod desktop;
@@ -13,11 +14,13 @@ mod meter;
 mod motion;
 mod pad;
 mod picture;
+mod pictures;
 mod play;
 mod screen;
 mod settings;
 mod state;
 mod timeline;
+mod together;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,12 +66,34 @@ fn main() {
             // In pixels of the platform: 720 by 540 when the interface is at its largest.
             window_min_size: Some(size(px(828.), px(621.))),
             titlebar: Some(gpui::TitlebarOptions { title: Some(NAME.into()), ..Default::default() }),
+            // GPUI falls to 30 images per second on a laptop that saves its battery, and to 60 when it is warm. The app
+            // draws nothing while nothing moves: what is saved there is not worth a motion that stutters.
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let library = sample.unwrap_or_default();
         let window = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 cx.spawn_in(window, async move |screen, cx| pad::run(screen, cx).await).detach();
+                cx.spawn_in(window, async move |_, cx| {
+                    // Once the first page has come in, one font at a time, between two motions when there are any. A film
+                    // behind the page never rests: they are not waited for long.
+                    cx.background_executor().timer(std::time::Duration::from_millis(1200)).await;
+                    for k in 0.. {
+                        for _ in 0..8 {
+                            cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+                            if cx.update(|_, cx| ui::anim::at_rest(cx)).unwrap_or(true) {
+                                break;
+                            }
+                        }
+                        if !cx.update(|window, _| ui::line::warm(k, window)).unwrap_or(false) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
                 let mut screen = screen::Screen::new(library, backend, settings, window, cx);
                 screen.open_paths(&files, window, cx);
                 screen

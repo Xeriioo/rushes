@@ -23,6 +23,8 @@ pub(super) fn routes() -> Routes {
         .route("/mock/playback", post(playback))
         .route("/mock/events/close", post(close_events))
         .route("/mock/library/changed", post(library_changed))
+        .route("/mock/room", post(super::together::pull))
+        .route("/mock/request", post(settle))
         .route("/mock/log", get(log))
         .route("/mock/state", get(state))
 }
@@ -93,6 +95,16 @@ async fn close_events(State(app): Shared, params: Params) -> Result<StatusCode, 
 async fn library_changed(State(app): Shared, params: Params) -> Result<StatusCode, Problem> {
     let id = params.get("content_id").unwrap_or_default();
     if app.item_changed(id) { Ok(NO_CONTENT) } else { Err(Problem::not_found("No such title.")) }
+}
+
+async fn settle(State(app): Shared, params: Params) -> Result<StatusCode, Problem> {
+    let outcome = match params.get("outcome") {
+        Some("failed") => "failed",
+        Some("declined") => "declined",
+        _ => return Err(Problem::validation("query.outcome", "invalid", "outcome is failed or declined.")),
+    };
+    let found = app.settle(params.get("title").unwrap_or_default(), outcome);
+    if found { Ok(NO_CONTENT) } else { Err(Problem::not_found("No such request.")) }
 }
 
 async fn log(State(app): Shared) -> Json<Value> {

@@ -235,7 +235,7 @@ impl Screen {
             SOUND => HEARING.len() + 1 + if self.outputs_fit() { 1 } else { self.settings_page.outputs.len() + 2 },
             4 => 2,
             5 => 3,
-            _ => EVERYWHERE.len() + FILM_KEYS.len(),
+            _ => EVERYWHERE.len() + self.film_keys().len(),
         };
         let nav = 30. + SETTINGS_TAB * SECTIONS.len() as f32;
         nav.max(24. + SETTINGS_ROW * lines as f32) + 24.
@@ -245,10 +245,14 @@ impl Screen {
         let t = theme(cx);
         let here = self.state.section;
         let at = use_spring("settings-at", here as f32 * SETTINGS_TAB, Tune::NAV, window, cx);
+        // The sections stay while their lines scroll, unless the window is too low for all of them.
+        let (frame, scroll) = (self.motion.frame, self.motion.scroll());
+        let room = frame.h - frame.drawer_top(crate::state::Page::Settings);
+        let over = (54. + SETTINGS_TAB * SECTIONS.len() as f32 - room).max(0.);
         let nav = div()
             .absolute()
             .left_0()
-            .top(px(30.))
+            .top(px(30. + (scroll - over).max(0.)))
             .w(px(200.))
             .child(div().absolute().top(px(at)).w_full().h(px(SETTINGS_TAB)).rounded(px(11.)).bg(t.tile))
             .children(SECTIONS.iter().enumerate().map(|(i, &(fr, en))| {
@@ -299,7 +303,7 @@ impl Screen {
         div()
             .absolute()
             .left(px(LEFT))
-            .top(px(-self.motion.scroll()))
+            .top(px(-scroll))
             .opacity(opacity)
             .child(nav)
             .child(
@@ -331,6 +335,14 @@ impl Screen {
                         s.skip_intros,
                         |s, on| {
                             s.skip_intros = on > 0;
+                        },
+                        cx,
+                    ),
+                    self.toggle(
+                        tr("Prévenir des arrivées et des nouveaux épisodes", "Notify of arrivals and new episodes"),
+                        s.notify,
+                        |s, on| {
+                            s.notify = on > 0;
                         },
                         cx,
                     ),
@@ -384,7 +396,7 @@ impl Screen {
                     ),
                 ]
             }
-            _ => shortcuts(cx),
+            _ => self.shortcuts(cx),
         }
     }
 
@@ -540,11 +552,12 @@ const EVERYWHERE: [Shortcut; 3] = [
 ];
 
 /// The keys of the player.
-pub(super) const FILM_KEYS: [Shortcut; 17] = [
+const FILM_KEYS: [Shortcut; 19] = [
     (("Lecture, pause", "Play, pause"), &[("Espace", "Space")]),
     (("Reculer, avancer de 10 s", "Back, forward 10 s"), &[("←", "←"), ("→", "→")]),
     (("Image par image", "Frame by frame"), &[(",", ","), (".", ".")]),
     (("Chapitre précédent, suivant", "Previous, next chapter"), &[("Page ↑", "Page Up"), ("Page ↓", "Page Down")]),
+    (("Garder l’image", "Save the image"), &[("X", "X")]),
     (("Épisode précédent, suivant", "Previous, next episode"), &[("P", "P"), ("N", "N")]),
     (("Scènes ou épisodes", "Scenes or episodes"), &[("↓", "↓")]),
     (("Moins fort, plus fort", "Quieter, louder"), &[("-", "-"), ("+", "+")]),
@@ -558,6 +571,7 @@ pub(super) const FILM_KEYS: [Shortcut; 17] = [
     (("Plein écran", "Full screen"), &[("F", "F")]),
     (("Réduire dans un coin", "Shrink to a corner"), &[("R", "R")]),
     (("Raccourcis", "Shortcuts"), &[("?", "?")]),
+    (("Regarder ensemble", "Watch together"), &[("T", "T")]),
 ];
 
 /// A key as it is written on the keyboard.
@@ -575,13 +589,21 @@ pub(super) fn key_cap((fr, en): &Words, film: bool, cx: &gpui::App) -> gpui::Div
         .child(tr(fr, en))
 }
 
-fn shortcuts(cx: &Context<Screen>) -> Vec<Line> {
-    let line = |((fr, en), keys): &Shortcut| {
-        let caps = keys.iter().map(|key| key_cap(key, false, cx));
-        let control = Some(div().flex().gap(px(6.)).children(caps).into_any_element());
-        Line { name: tr(fr, en).into(), note: None, control }
-    };
-    EVERYWHERE.iter().chain(&FILM_KEYS).map(line).collect()
+impl Screen {
+    /// The last key is for a server that has rooms.
+    pub(super) fn film_keys(&self) -> &'static [Shortcut] {
+        let (last, rooms) = (FILM_KEYS.len() - 1, self.together.can.join);
+        if rooms { &FILM_KEYS } else { &FILM_KEYS[..last] }
+    }
+
+    fn shortcuts(&self, cx: &Context<Self>) -> Vec<Line> {
+        let line = |((fr, en), keys): &Shortcut| {
+            let caps = keys.iter().map(|key| key_cap(key, false, cx));
+            let control = Some(div().flex().gap(px(6.)).children(caps).into_any_element());
+            Line { name: tr(fr, en).into(), note: None, control }
+        };
+        EVERYWHERE.iter().chain(self.film_keys()).map(line).collect()
+    }
 }
 
 /// The outputs of the sound server in use: mpv lists the same ones again for each way to reach them.

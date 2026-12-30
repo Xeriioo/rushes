@@ -25,6 +25,7 @@ mod shelves;
 #[cfg(test)]
 mod tests;
 mod title;
+mod together;
 mod walk;
 
 use std::collections::HashMap;
@@ -37,13 +38,15 @@ use gpui::{
 };
 use library::model::Sort;
 use library::{Art, Library};
+use silo::events::Notice;
 use ui::anim::Entrance;
 use ui::input::Changed;
 use ui::{TextField, theme};
 
 use crate::backend::{Backend, Content, News, Told};
+use crate::data;
 use crate::data::Home;
-use crate::desktop::Desktop;
+use crate::desktop::{self, Desktop};
 use crate::engine;
 use crate::files::Ask;
 use crate::i18n::tr;
@@ -96,6 +99,8 @@ pub struct Screen {
     filter: Entity<TextField>,
     asks: requests::Page,
     find: find::Find,
+    /// The room this window is in, with those who watch the same film.
+    together: together::Company,
     local: local::Page,
     /// The server lets films be kept on this PC.
     keeps: bool,
@@ -125,6 +130,9 @@ pub struct Screen {
     left: Option<(String, f64)>,
     /// Changes with whoever watches: an answer that was meant for somebody else is dropped.
     viewer: u32,
+    /// Films play without mpv: see [`Screen::play_on`].
+    #[cfg(test)]
+    pretends: Option<film::Pretence>,
     /// The menu of a poster.
     quick: Option<quick::Quick>,
     hover: Option<Task<()>>,
@@ -136,6 +144,10 @@ pub struct Screen {
     title_in: Entrance,
     page_in: Entrance,
     last_page: Option<Page>,
+    /// On the row of the home page.
+    resting: bool,
+    /// Whether the picture behind is the one of the home page, and since when.
+    ours: (bool, Instant),
     /// The page last open: what the drawer still shows while it closes.
     shown: Page,
     last_input: Instant,
@@ -174,7 +186,7 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let home = Home::new(&library, &[], &[], &[]);
+        let home = Home::new(&library, &[], &Default::default(), &[]);
         let (backend, news) = backend.unzip();
         let news = cx.spawn_in(window, async move |this, cx| {
             let Some(news) = news else { return };
@@ -263,6 +275,7 @@ impl Screen {
             filter,
             asks,
             find,
+            together: together::Company::default(),
             local,
             keeps: false,
             lines: HashMap::new(),
@@ -282,6 +295,8 @@ impl Screen {
             next: None,
             left: None,
             viewer: 0,
+            #[cfg(test)]
+            pretends: None,
             quick: None,
             hover: None,
             hovered: None,
@@ -289,6 +304,8 @@ impl Screen {
             title_in: Entrance::now(),
             page_in: Entrance::now(),
             last_page: None,
+            resting: true,
+            ours: (true, Instant::now()),
             shown: Page::Home,
             last_input: Instant::now(),
             last_wheel: Instant::now(),
@@ -309,6 +326,7 @@ impl Screen {
 
     /// The app closes: the server is told where the film was left.
     fn end_film(&mut self) {
+        self.together.party = None;
         self.playing = None;
         self.preview.take_engine();
         self.preview.ahead = None;
@@ -330,6 +348,7 @@ impl Screen {
             News::Online(on) => {
                 if on {
                     ui::art::retry(cx);
+                    self.read_rooms(cx);
                 }
                 let back = std::mem::replace(&mut self.offline, !on) && on;
                 if back && self.state.open && self.state.page == Page::Requests {
@@ -341,6 +360,11 @@ impl Screen {
             News::SignedOut => self.session_ended(Step::Browser, window, cx),
             News::Locked => self.session_ended(Step::Pin, window, cx),
             News::Habits(asked, habits) => self.hear_habits(asked, &habits, cx),
+            News::Requests(asked) => {
+                self.home.hear_requests(&self.library, &asked);
+                self.follow_opened(cx);
+                self.changed(cx);
+            }
             News::Kept(kept) => {
                 self.library.kept = kept;
                 cx.notify();
@@ -351,6 +375,7 @@ impl Screen {
                 cx.notify();
             }
             News::Opened(file) => self.play_file(&file, window, cx),
+            News::Told(notice) => self.announce(notice, window, cx),
             News::Unopened => {
                 self.preview.ahead = None;
                 if let Some(step) = self.hello.ended.filter(|_| self.playing.is_none()) {
@@ -396,6 +421,7 @@ impl Screen {
         }
         self.motion.renumber(to);
         self.picture.renumber(to);
+        self.follow_opened(cx);
         self.find_again(cx);
         self.refresh_weeks();
         self.refresh_history(cx);
@@ -408,15 +434,44 @@ impl Screen {
             self.title_in = Entrance::now();
         } else {
             let (k, count) = (self.state.focus, self.state.row.len());
-            self.state.sx = layout::row_follow(self.state.sx, k, count, self.motion.frame);
+            self.state.sx = layout::row_follow(self.state.sx, k, count, self.state.mini, self.motion.frame);
         }
         self.changed(cx);
+    }
+
+    /// The desktop says what came. A click leads to it.
+    fn announce(&self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
+        let id = notice.series_id.clone();
+        let known = id.as_ref().and_then(|id| self.library.on_silo(id)).map(|k| self.library.titles[k].title.clone());
+        let Some((title, body)) = data::notice(&notice, known).filter(|_| self.settings.notify) else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let clicked = cx.background_executor().spawn(async move { desktop::announce(&title, &body).await }).await;
+            let Some(id) = id.filter(|_| clicked) else { return };
+            _ = this.update_in(cx, |this, window, cx| {
+                window.activate_window();
+                // A film that plays is not left for the page of another.
+                if matches!(this.state.view, View::Home | View::Title)
+                    && let Some(title) = this.library.on_silo(&id)
+                {
+                    this.open_title(title, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The state changed: everything it decides follows.
     fn changed(&mut self, cx: &mut Context<Self>) {
         let frame = self.motion.frame;
+        let resting = self.state.view == View::Home && !self.state.open;
+        if resting && !std::mem::replace(&mut self.resting, resting) {
+            // The poster that stands out may be further in the row than when it was left.
+            let count = self.state.row.len();
+            self.state.sx = layout::row_follow(self.state.sx, self.state.focus, count, self.state.mini, frame);
+        }
+        self.resting = resting;
         self.state.recent_top = home::sections(&self.home, frame).recent_top;
+        self.propose_folders(cx);
         self.refresh_person();
         self.refresh_shelf();
         self.state.refresh(&self.library, &self.home.recent);
@@ -425,12 +480,20 @@ impl Screen {
         self.arrange_days();
         self.motion.aim(&self.state, frame, self.aspect());
         let page = self.state.open.then_some(self.state.page);
+        if let Some(backend) = &self.backend {
+            backend.watch_requests(self.state.view == View::Home && page == Some(Page::Requests));
+        }
         if page != self.last_page {
             self.last_page = page;
             self.page_in = Entrance::now();
             self.shown = page.unwrap_or(self.shown);
         }
-        let current = self.state.current;
+        self.page.unfolded = self.state.view == View::Title && (self.page.unfolded || self.state.open);
+        let current = self.behind();
+        let ours = current == self.state.current;
+        if ours != self.ours.0 {
+            self.ours = (ours, Instant::now());
+        }
         match self.library.titles.get(current) {
             Some(title) => self.picture.show(current, title.backdrop.clone(), self.side),
             None => self.picture.show(usize::MAX, Some(Art::Welcome), 0.),
@@ -440,6 +503,21 @@ impl Screen {
         cx.notify();
     }
 
+    /// The title whose picture is behind everything. A page has one of its own above its drawer: the one of the home page
+    /// may have nothing to do with it, or be black at the top.
+    fn behind(&self) -> usize {
+        let current = self.state.current;
+        if self.state.view != View::Home || !self.state.open || self.playing.is_some() {
+            return current;
+        }
+        let drawn = |k: &&usize| self.library.titles.get(**k).is_some_and(|t| t.backdrop.is_some());
+        match self.state.page {
+            Page::Films | Page::Series => self.front_picture().iter().find(drawn).copied().unwrap_or(current),
+            Page::Collections => self.state.shelf.iter().find(drawn).copied().unwrap_or(current),
+            _ => current,
+        }
+    }
+
     fn focus_row(&mut self, k: usize, cx: &mut Context<Self>) {
         let k = k.min(self.state.row.len().saturating_sub(1));
         if k == self.state.focus {
@@ -447,13 +525,17 @@ impl Screen {
         }
         self.side = if k > self.state.focus { 1. } else { -1. };
         self.state.focus(k);
-        self.state.sx = layout::row_follow(self.state.sx, k, self.state.row.len(), self.motion.frame);
+        self.state.sx = layout::row_follow(self.state.sx, k, self.state.row.len(), self.state.mini, self.motion.frame);
         self.title_in = Entrance::now();
         self.changed(cx);
     }
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.state.current;
         self.state.go(page);
+        if self.state.current != before {
+            (self.side, self.title_in) = (0., Entrance::now());
+        }
         self.lines.clear();
         self.state.rail_open = false;
         self.clear_filter(window, cx);
@@ -569,7 +651,7 @@ impl Screen {
             Page::Films | Page::Series => self.browse_max(),
             Page::Person => layout::shelf_max(Page::Person, self.state.starring.len(), f),
             Page::Collections => layout::shelf_max(Page::Collections, self.state.shelf.len(), f),
-            Page::Requests => layout::asks_max(self.asks.count(), f),
+            Page::Requests => self.asks.arranged(f).max(f),
             Page::Home => (home::sections(&self.home, f).height - (f.h - 160.)).max(0.),
             Page::Settings => layout::drawer_max(Page::Settings, self.settings_height(), f),
             Page::ThisPc => layout::drawer_max(Page::ThisPc, self.local_height(), f),
@@ -585,7 +667,7 @@ impl Screen {
             Page::Collections if x < layout::LEFT + layout::names_w(self.motion.frame) => {
                 layout::names_max(self.home.collections.len(), f)
             }
-            Page::Requests if x > f.w - layout::RIGHT - layout::ASIDE_W - 16. => {
+            Page::Requests if x > f.w - layout::RIGHT - layout::aside_w(f) - 16. => {
                 self.asks.aside_max(f.h - f.drawer_top(Page::Requests))
             }
             _ => return None,
@@ -640,6 +722,7 @@ impl Screen {
         }
         window.focus(&self.focus, cx);
         self.hover = None;
+        self.fold_company(cx);
         if self.press_line(event.position, cx) {
             return;
         }
@@ -704,7 +787,7 @@ impl Screen {
         (drag.last, drag.at) = (moved, Instant::now());
         match axis {
             Axis::Row => {
-                s.sx = resist(drag.scroll.0 - dx, layout::row_max(s.row.len(), f));
+                s.sx = resist(drag.scroll.0 - dx, layout::row_max(s.row.len(), s.mini, f));
                 self.motion.sx.jump(s.sx);
             }
             Axis::Cards => {
@@ -756,7 +839,7 @@ impl Screen {
         let s = &mut self.state;
         match axis {
             Axis::Row => {
-                s.sx = (s.sx - velocity * 0.24).clamp(0., layout::row_max(s.row.len(), f));
+                s.sx = (s.sx - velocity * 0.24).clamp(0., layout::row_max(s.row.len(), s.mini, f));
                 self.motion.sx.kick(-velocity);
             }
             Axis::Cards => {
@@ -895,7 +978,7 @@ impl Screen {
             "escape" if scenes => self.show_scenes(false, cx),
             "escape" if self.playing.as_ref().is_some_and(|p| p.keys) => self.toggle_keys(cx),
             "escape" if !end && self.leave_panel(cx) => {}
-            "escape" => self.quit_film(window, cx),
+            "escape" => self.leave_film(window, cx),
             "enter" if end => self.play_next(window, cx),
             _ if end => return false,
             "enter" if scenes => match self.state.hot_card {
@@ -918,11 +1001,13 @@ impl Screen {
             "m" => self.mute_said(cx),
             "<" | "[" | ">" | "]" => self.speed_said(matches!(key, ">" | "]"), cx),
             "g" | "h" => self.delay_said(key == "h", cx),
+            "x" => self.keep_image(cx),
             "c" => self.toggle_menu(Panel::Tracks, cx),
             "s" => self.toggle_menu(Panel::Root, cx),
             "q" => self.toggle_menu(Panel::Quality, cx),
             "i" => self.toggle_menu(Panel::Facts, cx),
             "?" => self.toggle_keys(cx),
+            "t" => self.show_company(window, cx),
             _ => return false,
         }
         true
@@ -1011,7 +1096,7 @@ impl Screen {
             (self.state.hot, self.state.at) = (None, None);
             self.changed(cx);
         } else if dx.abs() > dy.abs() {
-            let max = layout::row_max(self.state.row.len(), self.motion.frame);
+            let max = layout::row_max(self.state.row.len(), self.state.mini, self.motion.frame);
             self.state.sx = (self.state.sx + dx).clamp(0., max);
             self.changed(cx);
         } else if dy > 4. && rested > WHEEL_PAUSE {
@@ -1048,7 +1133,7 @@ impl Screen {
             return;
         }
         let stroke = &event.keystroke;
-        if self.quick_key(&stroke.key, window, cx) {
+        if self.quick_key(&stroke.key, window, cx) || self.company_key(event, window, cx) {
             return cx.stop_propagation();
         }
         if stroke.modifiers.control && stroke.key == "k" {
@@ -1139,7 +1224,7 @@ impl Screen {
                 }
             }
             _ if typing => return,
-            (View::Home, "menu") => self.quick_from_keys(window, cx),
+            (View::Home | View::Title, "menu") => self.quick_from_keys(window, cx),
             (View::Home, "right") if !open => self.focus_row(self.state.focus + 1, cx),
             (View::Home, "left") if !open => self.focus_row(self.state.focus.saturating_sub(1), cx),
             (View::Home, "right" | "left" | "down" | "up" | "enter") if open && self.state.walled() => {
@@ -1266,8 +1351,9 @@ impl Render for Screen {
                 self.page.play = false;
             }
         }
-        let moving = self.motion.step(&self.state, now, reduced) | self.picture.step(reduced);
+        let moving = self.motion.step(&self.state, now, reduced) | self.picture.step(reduced, window, cx);
         let moving = moving | self.step_film(reduced, cx) | self.preview.fading();
+        let moving = moving | (!reduced && ui::anim::since(self.ours.1) < film::FADE);
         let shown = [self.asks.entered, self.find.entered, self.settings_page.entered];
         let still = self.title_in.done(600)
             && self.page_in.done(1300)
@@ -1282,10 +1368,16 @@ impl Render for Screen {
         let t = theme(cx);
         let black = self.motion.black.alpha();
         let film = self.playing.as_ref().filter(|_| !self.state.mini).and_then(|p| p.picture());
-        let film = film.or_else(|| self.preview.picture());
+        // The film of the home page goes with its picture.
+        let (ours, turned) = self.ours;
+        let part =
+            if reduced { 1. } else { (ui::anim::since(turned).as_secs_f32() / film::FADE.as_secs_f32()).min(1.) };
+        let part = if ours { part } else { 1. - part };
+        let run = || self.preview.picture().map(|(picture, opacity)| (picture, opacity * part));
+        let film = film.or_else(|| run().filter(|(_, opacity)| *opacity > 0.));
         // Under a film that comes in, the last picture stays whole. Over a still, it goes.
         let last = self.leaving.as_ref().map(|(picture, since)| {
-            let gone = (since.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.);
+            let gone = (ui::anim::since(*since).as_secs_f32() / film::FADE.as_secs_f32()).min(1.);
             (picture.clone(), if film.is_some() { 1. } else { 1. - gone })
         });
         let films: Vec<_> = last.into_iter().chain(film).collect();
@@ -1312,7 +1404,8 @@ impl Render for Screen {
             }))
             .children((black > 0.01).then(|| div().absolute().inset_0().bg(gpui::black()).opacity(black)))
             .child(self.picture.render(self.motion.picture(), films, reduced, window, cx))
-            .child(picture::shade(self.motion.shade.alpha()))
+            .child(picture::shade(self.motion.shade.alpha(), layout::shaded(self.motion.frame)))
+            .children(self.motion.head_shade().map(|dark| div().absolute().inset_0().bg(gpui::black()).opacity(dark)))
             .child(self.title_block(window, cx))
             .children(self.open_actions(cx))
             .child(self.drawer(window, cx))
@@ -1325,11 +1418,13 @@ impl Render for Screen {
             .child(self.rail(cx))
             .children(self.back(cx))
             .children(self.corner(cx))
+            .children(self.company_panel(window, cx))
             .children(self.quick_menu(window, cx))
             .children(self.find_panel(window, cx))
             .children(self.notice(window, cx))
             .children(self.hello_panel(window, cx))
-            .children(meter::probe(started, !self.library.titles.is_empty()));
+            .children(meter::probe(started, !self.library.titles.is_empty(), moving || entering));
+        self.expect_titles(window, cx);
         ui::art::end_frame(window, cx);
         ui::line::start_frame(cx);
         root

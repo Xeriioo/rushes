@@ -70,7 +70,7 @@ mod tests {
     async fn titles_to_ask_for_are_found() {
         let (_mock, client) = ready().await;
         let offered = client.suggestions().await.unwrap();
-        let absent = offered.iter().find(|r| r.library_content_id.is_none()).unwrap();
+        let absent = offered.iter().flat_map(|s| &s.results).find(|r| r.library_content_id.is_none()).unwrap();
         let found = client.search_requests(&absent.title).await.unwrap();
         assert!(found.iter().any(|r| r.tmdb_id == absent.tmdb_id));
     }

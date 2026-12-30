@@ -26,6 +26,19 @@ pub struct Player {
     _events: EventThread,
 }
 
+/// Keeps images of a player, for as long as it lives.
+pub struct Camera(std::sync::Weak<Mpv>);
+
+impl Camera {
+    /// Writes the image on screen, without subtitles. The kind of file follows its name.
+    pub fn keep(&self, file: &std::path::Path) -> Result<()> {
+        let gone = || PlayerError::InvalidArgument("the player is closed".into());
+        let path = file.to_str().ok_or_else(|| PlayerError::InvalidArgument("the path is not text".into()))?;
+        let core = self.0.upgrade().ok_or_else(gone)?;
+        Ok(core.command("screenshot-to-file", &[path, "video"])?)
+    }
+}
+
 impl Player {
     /// Create a player for `backend` and the receiving end of its event stream.
     ///
@@ -151,6 +164,11 @@ impl Player {
         }
         let speed: f64 = options::sanitize("speed", &speed.to_string())?.parse().unwrap_or(1.0);
         Ok(self.core.set_property("speed", speed)?)
+    }
+
+    /// What keeps the image on screen, from another thread: it takes as long as a file of that size.
+    pub fn camera(&self) -> Camera {
+        Camera(Arc::downgrade(&self.core))
     }
 
     /// One image further or back. The film pauses.

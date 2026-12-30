@@ -13,7 +13,7 @@ use super::Screen;
 use super::film::{FLASH, JUMP, Playing, chapter_name, heading};
 use super::knobs::tip;
 use super::player_menu::Panel;
-use super::settings::{FILM_KEYS, key_cap};
+use super::settings::key_cap;
 use crate::i18n::tr;
 use crate::knob::Knob;
 use crate::layout::{self, FRAME_W, PLAYER_BOTTOM, PLAYER_SIDE, PLAYER_SKIP, PLAYER_TOP};
@@ -37,7 +37,8 @@ impl Screen {
         let p = self.playing.as_ref()?;
         let f = self.motion.frame;
         let shown = p.controls.alpha();
-        let notice = self.waiting_text(p);
+        // At the same place as the panel of the room, which leaves when the film comes: one, then the other.
+        let notice = self.waiting_text(p).filter(|_| !self.company_shows());
         let flash = self.flash_panel(p, cx);
         if shown < 0.01 && notice.is_none() && flash.is_none() {
             return None;
@@ -69,7 +70,7 @@ impl Screen {
                 "left",
                 (tr("Retour", "Back"), tr("Échap", "Esc")),
                 false,
-                |s, w, cx| s.quit_film(w, cx),
+                |s, w, cx| s.leave_film(w, cx),
                 cx,
             ))
             .child(div().medium(16.).max_w(px(f.w * 0.6)).truncate().child(heading(&p.what)));
@@ -90,11 +91,15 @@ impl Screen {
         Some(div().absolute().inset_0().children(notice).child(all).children(flash).into_any_element())
     }
 
-    fn waiting_text(&self, p: &Playing) -> Option<&'static str> {
-        (p.waiting && self.state.view == View::Play).then(|| match p.local() || !self.offline {
+    fn waiting_text(&self, p: &Playing) -> Option<String> {
+        if self.state.view != View::Play {
+            return None;
+        }
+        let text = match p.local() || !self.offline {
             true => tr("Chargement", "Loading"),
             false => tr("Silo ne répond pas", "Silo does not answer"),
-        })
+        };
+        self.company_text(p).or_else(|| p.waiting.then(|| text.to_owned()))
     }
 
     fn control(
@@ -328,7 +333,8 @@ impl Screen {
             return None;
         }
         let f = self.motion.frame;
-        let half = FILM_KEYS.len().div_ceil(2);
+        let all = self.film_keys();
+        let half = all.len().div_ceil(2);
         let column = |keys: &[super::settings::Shortcut]| {
             div().flex_1().min_w_0().children(keys.iter().map(|((fr, en), keys)| {
                 div()
@@ -342,7 +348,7 @@ impl Screen {
                     .child(div().flex().flex_none().gap(px(5.)).children(keys.iter().map(|k| key_cap(k, true, cx))))
             }))
         };
-        let (first, second) = FILM_KEYS.split_at(half);
+        let (first, second) = all.split_at(half);
         let (width, height) = (KEYS_W.min(f.w - 48.), KEYS_ROW * half as f32 + 86.);
         let panel = div()
             .debug_selector(|| "player-keys".into())
@@ -425,7 +431,7 @@ impl Screen {
                     .w(px(w))
                     .h(px(h))
                     .opacity(frame.opacity)
-                    .child(art::cover(Some(image), 12. * frame.scale, &ui::Theme::dark())),
+                    .child(art::instant(image, 12. * frame.scale)),
             );
         }
         let chapter = p.chapter_at(seconds).filter(|_| p.chapters.len() > 1);
@@ -516,7 +522,7 @@ impl Screen {
                 .w(px(w.max(1.)))
                 .h(px(h.max(1.)))
                 .opacity(flight.opacity())
-                .child(art::cover(Some(image), r.max(0.), &ui::Theme::dark())),
+                .child(art::instant(image, r)),
         )
     }
 }

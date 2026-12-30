@@ -71,6 +71,8 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     pending_uploads: FxHashMap<(AtlasTextureId, u32), PendingUpload>,
     next_texture_generation: u64,
+    /// How many times everything was thrown away.
+    clears: u64,
     dropped_textures: bool,
     dropped_texture_count: u64,
     #[cfg(not(target_family = "wasm"))]
@@ -98,6 +100,7 @@ impl WgpuAtlas {
             storage: WgpuAtlasStorage::default(),
             pending_uploads: FxHashMap::default(),
             next_texture_generation: 0,
+            clears: 0,
             dropped_textures: false,
             dropped_texture_count: 0,
             #[cfg(not(target_family = "wasm"))]
@@ -249,6 +252,7 @@ impl WgpuAtlas {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.clears += 1;
         });
     }
 
@@ -261,6 +265,7 @@ impl WgpuAtlas {
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.clears += 1;
             textures.dropped_textures = false;
             #[cfg(not(target_family = "wasm"))]
             {
@@ -278,6 +283,67 @@ impl PlatformAtlas for WgpuAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
         self.state.lock().get_or_insert_with(key, build)
+    }
+
+    fn prepare(&self, key: AtlasKey, size: Size<DevicePixels>, bytes: &[u8]) -> Result<()> {
+        let kind = key.texture_kind();
+        let is_image = matches!(key, AtlasKey::Image(_));
+        let dedicated = is_dedicated_size(size);
+        let (device, queue, format, max, clears, place) = {
+            let mut lock = self.state.lock();
+            if lock.contains(&key) {
+                return Ok(());
+            }
+            let textures = &mut lock.backend;
+            // A small image goes in a texture that others share: its place is taken now, and has no name until it is
+            // filled.
+            let place = if dedicated {
+                None
+            } else {
+                let tile = textures.allocate(size, kind, is_image).context("failed to allocate")?;
+                let texture = textures.storage.get(tile.texture_id).context("no texture")?;
+                Some((tile, texture.texture.clone()))
+            };
+            (
+                Arc::clone(&textures.device),
+                Arc::clone(&textures.queue),
+                textures.color_texture_format,
+                textures.max_texture_size as i32,
+                textures.clears,
+                place,
+            )
+        };
+        let (own, texture, origin) = match &place {
+            Some((tile, texture)) => (None, texture.clone(), tile.bounds.origin),
+            None => {
+                anyhow::ensure!(
+                    (1..=max).contains(&size.width.0) && (1..=max).contains(&size.height.0),
+                    "failed to allocate"
+                );
+                let texture = create_texture(&device, size, format);
+                (Some(texture.clone()), texture, Point::default())
+            }
+        };
+        write_in_slices(&queue, &texture, origin, size, format, bytes);
+
+        let mut lock = self.state.lock();
+        if lock.backend.clears != clears {
+            // The place that was taken is gone with the rest.
+            return Ok(());
+        }
+        let tile = match (place, own) {
+            (Some((tile, _)), _) => tile,
+            (None, Some(texture)) => lock
+                .backend
+                .adopt_texture(texture, size, kind, true, is_image)
+                .allocate(size)
+                .context("failed to allocate")?,
+            (None, None) => return Ok(()),
+        };
+        if let Some(unused) = lock.insert_ready(key, tile) {
+            lock.backend.remove(unused);
+        }
+        Ok(())
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -440,6 +506,19 @@ impl WgpuAtlasTextures {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
         };
+        let texture = create_texture(&self.device, size, format);
+        self.adopt_texture(texture, size, kind, dedicated, is_image)
+    }
+
+    fn adopt_texture(
+        &mut self,
+        texture: wgpu::Texture,
+        size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+        dedicated: bool,
+        is_image: bool,
+    ) -> &mut WgpuAtlasTexture {
+        let format = texture.format();
         let bytes_per_pixel = match format {
             wgpu::TextureFormat::R8Unorm => 1usize,
             _ => 4usize,
@@ -447,22 +526,6 @@ impl WgpuAtlasTextures {
         let byte_size = (size.width.0 as usize)
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel);
-
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("atlas"),
-            size: wgpu::Extent3d {
-                width: size.width.0 as u32,
-                height: size.height.0 as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -552,6 +615,68 @@ impl WgpuAtlasTextures {
                 },
             );
         }
+    }
+}
+
+fn create_texture(
+    device: &wgpu::Device,
+    size: Size<DevicePixels>,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("atlas"),
+        size: wgpu::Extent3d {
+            width: size.width.0 as u32,
+            height: size.height.0 as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+/// Copies an image a few rows at a time. The queue is locked during each copy, and the thread that draws needs it too:
+/// a slice takes it for a fraction of a millisecond, a whole picture for ten.
+fn write_in_slices(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    origin: Point<DevicePixels>,
+    size: Size<DevicePixels>,
+    format: wgpu::TextureFormat,
+    bytes: &[u8],
+) {
+    const SLICE: usize = 512 * 1024;
+    let row = size.width.0 as usize * 4;
+    let rows = (SLICE / row).max(1);
+    for (i, slice) in bytes.chunks(rows * row).enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: origin.x.0 as u32,
+                    y: origin.y.0 as u32 + (i * rows) as u32,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &swizzle_upload_data(slice, format),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row as u32),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: size.width.0 as u32,
+                height: (slice.len() / row) as u32,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 }
 

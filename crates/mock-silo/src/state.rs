@@ -13,6 +13,7 @@ use crate::art::Art;
 use crate::auth::Account;
 use crate::data::{Catalog, Node};
 use crate::media::Media;
+use crate::room::{Chosen, Room, letters};
 use crate::{Error, Options};
 
 /// What `POST /playback/start` answers.
@@ -34,6 +35,20 @@ pub enum PlaybackMode {
     Busy,
 }
 
+/// What the server says of watching together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoomsMode {
+    #[default]
+    Full,
+    /// This session may join a room and not open one.
+    JoinOnly,
+    Off,
+}
+
+/// The profile of the member who is made up.
+pub const DOUBLE: &str = "pr-noe";
+const DOUBLE_NAME: &str = "Noé";
+
 /// One received request.
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
@@ -50,6 +65,9 @@ pub(crate) struct Switches {
     pub slow: Option<Duration>,
     pub failures: Vec<Failure>,
     pub playback: PlaybackMode,
+    pub rooms: RoomsMode,
+    /// How far ahead the clock of the rooms is, in seconds.
+    pub ahead: f64,
 }
 
 pub(crate) struct Failure {
@@ -112,6 +130,8 @@ pub(crate) struct ProfileData {
     pub history: Vec<Play>,
     pub watchlist: BTreeMap<String, Timestamp>,
     pub favorites: BTreeMap<String, Timestamp>,
+    /// Films and series taken out of what to go on with, until they are played again.
+    pub dismissed: BTreeMap<String, Timestamp>,
     /// From 1 to 10.
     pub ratings: BTreeMap<String, (u8, Timestamp)>,
     pub settings: BTreeMap<String, Value>,
@@ -242,15 +262,18 @@ pub(crate) enum Signal {
     Close(u16),
 }
 
-/// A pass for one events socket.
+/// A pass for one socket.
 pub(crate) struct Ticket {
     pub account: Account,
     pub profile: Option<String>,
+    /// The only room it opens, when it is not for the events.
+    pub room: Option<String>,
     pub expires: Timestamp,
 }
 
 #[derive(Default)]
 pub(crate) struct Store {
+    pub rooms: HashMap<String, Room>,
     pub tickets: HashMap<String, Ticket>,
     /// The request changes already announced: request id and notification type.
     pub announced: HashSet<(String, &'static str)>,
@@ -339,6 +362,13 @@ impl App {
         self.publish("user_state", "user_state.changed", Some(profile), data);
     }
 
+    /// Ends the request of a title badly.
+    pub fn settle(&self, title: &str, outcome: &'static str) -> bool {
+        let mut store = self.store();
+        let found = store.requests.iter_mut().find(|r| r.title == title);
+        found.map(|r| r.outcome = outcome).is_some()
+    }
+
     /// Tells every socket that a title of the library changed.
     pub fn item_changed(&self, content_id: &str) -> bool {
         let Some(node) = self.catalog.find(content_id) else {
@@ -394,6 +424,71 @@ impl App {
         Some(status)
     }
 
+    /// Now, for the rooms: seconds since 1970 on the clock of the server.
+    pub fn room_time(&self) -> f64 {
+        Timestamp::now().as_microsecond() as f64 / 1e6 + self.switches().ahead
+    }
+
+    /// What somebody else does in the only room, or what happens to it. Returns the room afterwards.
+    pub fn act_in_room(&self, act: &str, at: Option<f64>) -> Option<Value> {
+        let now = self.room_time();
+        let mut store = self.store();
+        let id = store.rooms.keys().next()?.clone();
+        let room = store.rooms.get_mut(&id)?;
+        let _ = match act {
+            "state" => Ok(()),
+            "join" => {
+                room.invent(DOUBLE, DOUBLE_NAME, now);
+                Ok(())
+            }
+            "leave" => {
+                room.dismiss(DOUBLE, now);
+                Ok(())
+            }
+            "play" | "pause" | "seek" => room.transport(DOUBLE, act, at, false, now),
+            "stall" => room.stall(DOUBLE, true, now),
+            "recover" => room.stall(DOUBLE, false, now),
+            "start" => room.start(false, now),
+            "guests" => {
+                room.let_guests(true, true, now);
+                Ok(())
+            }
+            "stop" => {
+                room.stop(None, false, now);
+                Ok(())
+            }
+            "cut" => {
+                room.cut(None);
+                Ok(())
+            }
+            "renew" => {
+                room.cut(Some(4003));
+                Ok(())
+            }
+            "close" => {
+                room.close("ended");
+                store.rooms.remove(&id);
+                return Some(json!({}));
+            }
+            _ => return None,
+        };
+        Some(room.report(now))
+    }
+
+    /// Opens a room held by the member who is made up. Returns its code.
+    pub fn foreign_room(&self, content_id: &str) -> Option<String> {
+        let now = self.room_time();
+        let node = self.catalog.find(content_id).filter(|node| node.file_id().is_some())?;
+        let (content, file, duration) = (node.id(), node.file_id(), self.duration_of(node));
+        let id = format!("foreign-{}", self.store().next_serial());
+        let (code, token) = (letters(&id, 8), letters(&format!("{id}+"), 24));
+        let mut room = Room::new(id.clone(), code.clone(), token, DOUBLE.into(), DOUBLE_NAME.into(), now);
+        room.invent(DOUBLE, DOUBLE_NAME, now);
+        room.stage(Chosen { content, file, duration, resume: 0. }, now).ok()?;
+        self.store().rooms.insert(id, room);
+        Some(code)
+    }
+
     pub fn approve_pending(&self) -> bool {
         let now = Timestamp::now();
         let mut any = false;
@@ -416,6 +511,7 @@ impl App {
     }
 
     pub fn snapshot(&self) -> Value {
+        let now = self.room_time();
         let store = self.store();
         let profiles: serde_json::Map<String, Value> = store
             .profiles
@@ -425,6 +521,7 @@ impl App {
                     id.clone(),
                     json!({
                         "progress": p.progress,
+                        "history": p.history.iter().map(|play| &play.item).collect::<Vec<_>>(),
                         "watchlist": p.watchlist.keys().collect::<Vec<_>>(),
                         "favorites": p.favorites.keys().collect::<Vec<_>>(),
                         "settings": p.settings,
@@ -459,10 +556,12 @@ impl App {
                 })
             })
             .collect();
+        let rooms: Vec<Value> = store.rooms.values().map(|room| room.report(now)).collect();
         json!({
             "profiles": profiles,
             "requests": requests,
             "playback_sessions": sessions,
+            "rooms": rooms,
         })
     }
 }

@@ -29,6 +29,41 @@ const HANDFUL: usize = 12;
 /// Between two questions to the server.
 const GENTLE: Duration = Duration::from_millis(250);
 
+/// Where people keep their films: the folders of the desktop for videos and downloads, and the disks that are plugged
+/// in. Only those with something to watch, and how many videos each has.
+pub fn likely_folders() -> Vec<(PathBuf, usize)> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new() };
+    let config = std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+    let named = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
+    let mut folders = user_folders(&named, &home);
+    if folders.is_empty() {
+        folders.extend(["Videos", "Vidéos", "Downloads", "Téléchargements"].map(|name| home.join(name)));
+    }
+    folders.extend(["Films", "Movies", "Séries"].map(|name| home.join(name)));
+    if let Some(user) = home.file_name() {
+        for disks in ["/run/media", "/media"] {
+            let disks = std::fs::read_dir(Path::new(disks).join(user));
+            folders.extend(disks.into_iter().flatten().flatten().map(|disk| disk.path()));
+        }
+    }
+    let counted = folders.into_iter().map(|folder| (pc::count_videos(&folder, 999), folder));
+    counted.filter(|(videos, _)| *videos > 0).map(|(videos, folder)| (folder, videos)).take(5).collect()
+}
+
+/// The folders of `user-dirs.dirs` that may hold videos.
+fn user_folders(named: &str, home: &Path) -> Vec<PathBuf> {
+    let wanted = ["XDG_VIDEOS_DIR=", "XDG_DOWNLOAD_DIR="];
+    let found = wanted.iter().filter_map(|name| {
+        let value = named.lines().find_map(|line| line.trim().strip_prefix(name))?.trim_matches('"');
+        let folder = value
+            .strip_prefix("$HOME")
+            .map_or_else(|| PathBuf::from(value), |rest| home.join(rest.trim_start_matches('/')));
+        // A folder that was removed is said to be the home itself.
+        (folder != home && folder.is_absolute()).then_some(folder)
+    });
+    found.collect()
+}
+
 pub enum Ask {
     /// The library that is open now. None between two.
     Library(Option<(Db, Teller)>),
@@ -480,5 +515,18 @@ impl Prober {
         }
         _ = player.stop();
         minutes.map(|minutes| Probe { minutes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_says_where_videos_are() {
+        let home = Path::new("/home/a");
+        let named = "# comment\nXDG_VIDEOS_DIR=\"$HOME/Vidéos\"\nXDG_DOWNLOAD_DIR=\"$HOME/\"\n";
+        assert_eq!(user_folders(named, home), [PathBuf::from("/home/a/Vidéos")]);
+        assert_eq!(user_folders("XDG_VIDEOS_DIR=\"/films\"", home), [PathBuf::from("/films")]);
     }
 }

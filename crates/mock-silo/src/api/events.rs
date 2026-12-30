@@ -45,7 +45,7 @@ async fn ticket(State(app): Shared, account: Account, viewer: MaybeViewer) -> Js
     let ticket = format!("wst_{serial}_{:016x}", crate::art::hash(&format!("{serial}:{}", now.as_microsecond())));
     store.tickets.retain(|_, t| t.expires > now);
     let expires = now.checked_add(SignedDuration::from_secs(TICKET_LIFE)).unwrap_or(now);
-    store.tickets.insert(ticket.clone(), Ticket { account, profile: viewer.profile, expires });
+    store.tickets.insert(ticket.clone(), Ticket { account, profile: viewer.profile, room: None, expires });
     Json(json!({
         "ticket": ticket,
         "expires_in": TICKET_LIFE,
@@ -76,7 +76,7 @@ async fn socket(
     };
     let ticket = offered_ticket
         .and_then(|t| app.store().tickets.remove(t))
-        .filter(|t| t.expires > Timestamp::now())
+        .filter(|t| t.expires > Timestamp::now() && t.room.is_none())
         .ok_or_else(Problem::invalid_token)?;
     let declared: Option<Vec<String>> = params
         .get("channels")

@@ -42,6 +42,8 @@ pub struct Settings {
     /// Films start where they were left.
     pub resume: bool,
     pub skip_intros: bool,
+    /// The desktop says when something the profile waited for is there.
+    pub notify: bool,
     /// Seconds before the next episode. None waits for the user.
     pub next: Option<u32>,
     /// The film runs behind the picture.
@@ -86,6 +88,7 @@ impl Default for Settings {
         Self {
             resume: true,
             skip_intros: false,
+            notify: true,
             next: Some(10),
             animate: true,
             fill: false,

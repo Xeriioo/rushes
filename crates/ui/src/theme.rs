@@ -1,6 +1,9 @@
 //! Colours and type.
 
-use gpui::{App, FontWeight, Global, Rgba, SharedString, Styled, px, rgb, rgba};
+use gpui::{
+    App, FontWeight, Global, IntoElement, Rgba, SharedString, Styled, div, linear_color_stop, linear_gradient, px, rgb,
+    rgba,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
@@ -120,6 +123,16 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 
 pub fn alpha(color: Rgba, a: f32) -> Rgba {
     Rgba { a: color.a * a.clamp(0., 1.), ..color }
+}
+
+/// What passes under a heading fades there instead of being cut. `gone` is how far the page is scrolled.
+pub fn veil(gone: f32, cx: &App) -> impl IntoElement + use<> {
+    let t = theme(cx);
+    div().absolute().top_0().left_0().right_0().h(px(18.)).opacity((gone / 18.).clamp(0., 1.)).bg(linear_gradient(
+        180.,
+        linear_color_stop(t.bg, 0.),
+        linear_color_stop(alpha(t.bg, 0.), 1.),
+    ))
 }
 
 pub const SANS: &str = "Geist";

@@ -54,6 +54,7 @@ impl Poster {
         self.y.goal = goal.y;
         self.scale.goal = goal.scale;
         self.opacity.goal = goal.opacity;
+        self.opacity.tune = Tune::FADE;
         self.caption.goal = goal.caption;
         self.leaving = false;
     }
@@ -103,6 +104,8 @@ pub struct Motion {
     pub grip: Spring,
     pub page: Spring,
     pub sample: Spring,
+    pub room: Spring,
+    pub room_open: Spring,
     pub sx: Spring,
     pub sy: Spring,
     pub aside: Spring,
@@ -165,6 +168,8 @@ impl Motion {
             grip: fade(g.grip),
             page: fade(g.page),
             sample: fade(g.sample),
+            room: fade(g.room),
+            room_open: Spring::unit(g.room_open, Tune::PANEL),
             sx: Spring::px(state.sx, Tune::SCROLL),
             sy: Spring::px(state.sy, Tune::SCROLL),
             aside: Spring::px(state.aside, Tune::SCROLL),
@@ -238,7 +243,13 @@ impl Motion {
             self.cards.push(Card { y, scale: Spring::unit(1., Tune::PANEL) });
         }
         for (k, card) in self.cards.iter_mut().enumerate() {
-            card.y.goal = layout::card_top(drawer, k.saturating_sub(first), f);
+            // Under the window however far the page was scrolled: that is taken out when they are drawn.
+            let scrolled = if shown { 0. } else { s.ly };
+            card.y.goal = layout::card_top(drawer, k.saturating_sub(first), f) + scrolled;
+            if drawer == Some(layout::TITLE_TOP) {
+                // They came in one after the other. From now on they are part of the page, and what is under them too.
+                card.y.tune = Tune::DRAWER;
+            }
             card.scale.goal = if shown && s.hot_card == Some(k) { 1.04 } else { 1. };
         }
     }
@@ -297,6 +308,8 @@ impl Motion {
             (&mut self.grip, g.grip),
             (&mut self.page, g.page),
             (&mut self.sample, g.sample),
+            (&mut self.room, g.room),
+            (&mut self.room_open, g.room_open),
         ] {
             spring.goal = goal;
         }
@@ -312,7 +325,10 @@ impl Motion {
         let home = s.view == View::Home && !s.idle;
         let seen = Seen { open: s.open, home, version: s.list_version };
         let before = std::mem::replace(&mut self.seen, seen);
-        self.sx.goal = if s.open { 0. } else { s.sx };
+        // Away from the home page the row stays where it is: posters are written with its scroll.
+        if home {
+            self.sx.goal = if s.open { 0. } else { s.sx };
+        }
         self.sy.goal = if s.open && home { s.sy } else { 0. };
         for poster in self.posters.values_mut() {
             poster.leaving = true;
@@ -348,7 +364,9 @@ impl Motion {
                 self.place(s.row[k], goal, birth, k, f);
             }
         } else if s.view == View::Title {
-            self.place(s.current, layout::title_poster(s.open, f), Birth::Rise, 0, f);
+            let goal = layout::title_poster(s.open, f);
+            let x = goal.x + self.on_pixels(self.sx.goal);
+            self.place(s.current, layout::Poster { x, ..goal }, Birth::Rise, 0, f);
         }
         let away = matches!(s.view, View::Play | View::End);
         for (_, poster) in self.posters.iter_mut().filter(|(_, p)| p.leaving) {
@@ -356,6 +374,7 @@ impl Motion {
             if home && s.open {
                 poster.scale.goal = 0.8;
                 poster.opacity.goal = 0.;
+                poster.opacity.tune = Tune::LEAVE;
             } else {
                 // They sink with the drawer.
                 poster.y.goal = f.h + 78. + self.sy.goal;
@@ -363,6 +382,12 @@ impl Motion {
                 poster.opacity.goal = if away { 0. } else { 1. };
             }
         }
+    }
+
+    /// How dark the picture is behind the small heading of an open page, where text runs over all of it.
+    pub fn head_shade(&self) -> Option<f32> {
+        let dark = 0.45 * (1. - self.around.alpha());
+        (dark > 0.005).then_some(dark)
     }
 
     /// The nearest place on whole pixels of the screen.
@@ -454,6 +479,8 @@ impl Motion {
             &mut self.grip,
             &mut self.page,
             &mut self.sample,
+            &mut self.room,
+            &mut self.room_open,
             &mut self.lift,
         ]) {
             moving |= spring.step(dt, reduced);
@@ -582,7 +609,7 @@ const WALL_MARGIN: f32 = 600.;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Page;
+    use crate::state::{Page, Strip};
 
     const F: Frame = Frame { w: 1440., h: 900. };
     const DT: f32 = 1. / 60.;
@@ -777,6 +804,39 @@ mod tests {
     }
 
     #[test]
+    fn cards_leave_with_a_page_that_was_scrolled() {
+        let mut s = state(100);
+        s.open_title(3);
+        (s.open, s.ly) = (true, 600.);
+        s.strip = Strip { count: 6, ..s.strip };
+        let mut m = Motion::new(&s, F, 2.4);
+        settle(&mut m, &s);
+        s.open_person("p".into());
+        m.aim(&s, F, 2.4);
+        settle(&mut m, &s);
+        let tops: Vec<f32> = (0..6).map(|k| m.card_y(k).unwrap()).collect();
+        assert!(tops.iter().all(|y| *y > F.h - 1.), "they stay in the window: {tops:?}");
+    }
+
+    #[test]
+    fn cards_go_with_the_page_that_unfolds() {
+        let mut s = state(100);
+        s.open_title(3);
+        s.strip = Strip { count: 6, ..s.strip };
+        let mut m = Motion::new(&s, F, 2.4);
+        settle(&mut m, &s);
+        for open in [true, false] {
+            s.open = open;
+            m.aim(&s, F, 2.4);
+            for _ in 0..40 {
+                m.advance(&s, DT, false);
+                let from = |k: usize| m.card_y(k).unwrap() - m.drawer_top();
+                assert!((0..6).all(|k| (from(k) - layout::CARDS_TOP).abs() < 1.5), "{:?}", [0, 5].map(from));
+            }
+        }
+    }
+
+    #[test]
     fn the_poster_travels_to_the_title_page() {
         let mut s = state(100);
         let mut m = Motion::new(&s, F, 2.4);
@@ -789,5 +849,24 @@ mod tests {
         let b = boxes(&m);
         assert!((b[&3].x - 100.).abs() < 0.1 && (b[&3].y - 334.).abs() < 0.1 && (b[&3].w - 200.).abs() < 0.3);
         assert_eq!(b.len(), 1, "the others are gone");
+        // From a row that was scrolled, and back from a film, during which the row may change.
+        for before in [View::Home, View::Play] {
+            let mut s = state(100);
+            (s.focus, s.sx) = (12, 1080.);
+            let mut m = Motion::new(&s, F, 2.4);
+            settle(&mut m, &s);
+            let from = boxes(&m)[&12];
+            s.open_title(12);
+            m.aim(&s, F, 2.4);
+            assert_eq!(boxes(&m)[&12], from);
+            settle(&mut m, &s);
+            if before == View::Play {
+                s.view = View::Play;
+                settle(&mut m, &s);
+                (s.view, s.sx) = (View::Title, 40.);
+                settle(&mut m, &s);
+            }
+            assert!((boxes(&m)[&12].x - 100.).abs() < 0.1, "{before:?}");
+        }
     }
 }

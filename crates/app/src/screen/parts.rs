@@ -26,6 +26,30 @@ pub(super) const RAIL: [(&str, &str, &str); 8] = [
 ];
 
 impl Screen {
+    /// Reads ahead the picture and the logo of the titles that are likely to come next.
+    pub(super) fn expect_titles(&self, window: &Window, cx: &gpui::App) {
+        let (view, focus) = (self.state.view, self.state.focus);
+        if view != View::Home {
+            return;
+        }
+        let beside = [focus.checked_add(1), focus.checked_sub(1)].into_iter().flatten();
+        let beside = beside.filter(|_| !self.state.open).filter_map(|k| self.state.row.get(k).copied());
+        for title in self.state.hot.into_iter().chain(beside) {
+            self.expect(title, window, cx);
+        }
+    }
+
+    pub(super) fn expect(&self, title: usize, window: &Window, cx: &gpui::App) {
+        let Some(film) = self.library.titles.get(title) else { return };
+        let view = window.viewport_size();
+        if let Some(art) = &film.logo {
+            art::ahead(art, 420., 1., window, cx);
+        }
+        if let Some(art) = &film.backdrop {
+            art::ahead(art, view.width.into(), view.height.into(), window, cx);
+        }
+    }
+
     pub(super) fn title_block(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let m = &self.motion;
         let opacity = m.info.alpha();
@@ -39,10 +63,14 @@ impl Screen {
             let aspect = size.width.0 as f32 / size.height.0.max(1) as f32;
             // Same weight for a long line and for a square mark.
             let width = (LOGO_AREA * aspect).sqrt().max(300.).min(LOGO_HEIGHT * aspect).min(400.);
-            div().w(px(width)).h(px(width / aspect)).child(art::cover(Some(image), 0., &theme(cx)))
+            div().w(px(width)).h(px(width / aspect)).child(art::bare(image, 0.))
         });
+        // Its name in letters is for a title without a logo, or whose logo is long to come.
+        let coming = !self.title_in.done(LOGO_PATIENCE)
+            && film.logo.as_ref().is_some_and(|a| art::comes(a, 420., 1., window, cx));
         let title = match logo {
             Some(logo) => logo,
+            None if coming => div(),
             // Over the open page there is room for one line.
             None => {
                 let lines = if self.state.view == View::Title && self.state.open { 1 } else { 3 };
@@ -51,11 +79,16 @@ impl Screen {
         };
         let at_home = !matches!(self.state.view, View::Title | View::Play | View::End);
         let meta = match at_home {
-            true if film.progress > 0. => data::left(film),
+            true if film.progress > 0. || film.next.is_some() => data::left(film),
             true => data::facts(film),
             false => data::page_facts(film),
         };
         let play = match film.progress {
+            p if p <= 0.
+                && let Some(next) = &film.next =>
+            {
+                format!("{} {}", tr("Regarder l’épisode", "Watch episode"), next.number)
+            }
             p if p <= 0. || !self.settings.resume => tr("Regarder", "Watch").to_owned(),
             _ if film.is_series() => match &film.next {
                 Some(next) => format!("{} {}", tr("Reprendre l’épisode", "Resume episode"), next.number),
@@ -89,6 +122,15 @@ impl Screen {
                         .on_click(cx.listener(move |this, _, window, cx| this.open_title(current, window, cx))),
                 )
             })
+            .when(!at_home && self.settings.resume && film.progress > 0., |d| {
+                d.child(
+                    Button::new("again", Look::Dark)
+                        .icon("prev")
+                        .name(tr("Depuis le début", "From the start"))
+                        .disabled(!self.playable(film))
+                        .on_click(cx.listener(|this, _, window, cx| this.watch_again(window, cx))),
+                )
+            })
             .when(!at_home, |d| {
                 let mark = |id: &'static str, icon, name: &str, on, mark| {
                     Button::new(id, Look::Dark)
@@ -101,6 +143,7 @@ impl Screen {
                 d.child(mark("later", "book", tr("À voir", "Watchlist"), film.wanted, Mark::Wanted))
                     .child(mark("seen", "check", tr("Vu", "Watched"), film.seen, Mark::Seen))
                     .child(mark("liked", "heart", tr("Favori", "Favourite"), film.liked, Mark::Liked))
+                    .children(self.company_button(film, cx))
                     .children(trailer.map(|address| {
                         Button::new("trailer", Look::Dark)
                             .label(tr("Bande-annonce", "Trailer"))
@@ -108,6 +151,7 @@ impl Screen {
                     }))
                     .children(self.keep_button(film, cx))
             });
+        let wide = layout::overview_w(m.frame);
         div()
             .absolute()
             .left(px(m.info_x.get()))
@@ -136,11 +180,11 @@ impl Screen {
                         div()
                             .absolute()
                             .top(px(32. + 32. * m.overview.alpha()))
-                            .w(px(560.))
+                            .w(px(wide))
                             .opacity(m.overview.alpha())
                             .body(15.5)
                             .line_height(px(23.25))
-                            .child(Paragraph::new(film.overview.clone(), 560.).lines(3)),
+                            .child(Paragraph::new(film.overview.clone(), wide).lines(3)),
                     )
                     .children(ratings.map(|ratings| {
                         div().absolute().top(px(31.)).opacity(second * (2. * around - 1.).max(0.)).child(ratings)
@@ -220,6 +264,14 @@ impl Screen {
             Page::History if page > 0.02 => Some(self.history_page(page, window, cx)),
             _ => None,
         };
+        // Pages without a heading of their own scroll up to the handle.
+        let bare = matches!(self.shown, Page::Home | Page::Settings | Page::Collections | Page::Person);
+        let edge = (bare && self.state.open && m.scroll() > 0.).then(|| {
+            // Beside the round corners of the drawer.
+            let band = div().absolute().left(px(24.)).right(px(24.)).top_0().h(px(layout::GRIP)).bg(t.bg);
+            let veil = div().absolute().left(px(2.)).right(px(2.)).top(px(layout::GRIP)).h(px(layout::GRIP));
+            div().absolute().inset_0().child(band).child(veil.child(ui::veil(m.scroll(), cx)))
+        });
         let low = self.title_low(cx);
         let below = self.low_page(window, cx);
         let nothing = (self.library.titles.is_empty() && self.state.view == View::Home && self.shown != Page::ThisPc)
@@ -232,7 +284,8 @@ impl Screen {
                 div().absolute().left(px(LEFT)).top(px(98.)).body(16.).text_color(t.muted).child(text)
             });
         let head = m.wall_head.alpha();
-        let head = (head > 0.02).then(|| self.browse_head(head, cx));
+        // It leaves with its page: over the next one it would name something else.
+        let head = (head > 0.02 && self.shown.is_wall()).then(|| self.browse_head(head, cx));
         let hovered = window.use_keyed_state("grip-hover", cx, |_, _| false);
         let wide = use_spring("grip-width", if *hovered.read(cx) { 60. } else { 40. }, Tune::PANEL, window, cx);
         let grip = m.grip.alpha();
@@ -247,6 +300,7 @@ impl Screen {
             .bg(t.bg)
             .overflow_hidden()
             .children(content)
+            .children(edge)
             .children(nothing)
             .children(head)
             .child(
@@ -322,6 +376,8 @@ impl Screen {
             .overflow_hidden()
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // The pointer is still here after a click on a page: the wheel is for that page.
+            .on_scroll(cx.listener(Self::wheel))
             .on_hover(cx.listener(|this, on, _, cx| {
                 this.state.rail_open = *on;
                 this.changed(cx);
@@ -424,7 +480,7 @@ impl Screen {
         let t = theme(cx);
         div()
             .absolute()
-            .right(px(24.))
+            .right(px(24. + self.company_width()))
             .top(px(20.))
             .h(px(52.))
             .pl(px(18.))
@@ -459,5 +515,7 @@ impl Screen {
 
 /// Surface of a logo on the picture, in square pixels.
 const LOGO_AREA: f32 = 14_100.;
+/// How long the place of a logo stays empty, in milliseconds.
+const LOGO_PATIENCE: u64 = 600;
 /// Tallest logo, for the ones that are nearly square.
 const LOGO_HEIGHT: f32 = 112.;

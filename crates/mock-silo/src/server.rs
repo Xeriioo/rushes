@@ -62,6 +62,7 @@ async fn accept(app: Arc<App>, listener: std::net::TcpListener, mut stopped: one
     };
     let router = api::router(Arc::clone(&app));
     tokio::spawn(api::watch_requests(Arc::clone(&app)));
+    tokio::spawn(api::watch_rooms(Arc::clone(&app)));
     loop {
         tokio::select! {
             _ = &mut stopped => return,
