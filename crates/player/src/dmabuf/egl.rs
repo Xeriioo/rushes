@@ -38,6 +38,8 @@ const EGL_CONTEXT_MAJOR_VERSION: EGLint = 0x3098;
 const EGL_CONTEXT_MINOR_VERSION: EGLint = 0x30FB;
 const EGL_CONTEXT_OPENGL_PROFILE_MASK: EGLint = 0x30FD;
 const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: EGLint = 0x0001;
+const EGL_CONTEXT_PRIORITY_LEVEL_IMG: EGLint = 0x3100;
+const EGL_CONTEXT_PRIORITY_LOW_IMG: EGLint = 0x3103;
 const EGL_PLATFORM_GBM_KHR: EGLenum = 0x31D7;
 const EGL_LINUX_DMA_BUF_EXT: EGLenum = 0x3270;
 const EGL_WIDTH: EGLint = 0x3057;
@@ -120,6 +122,8 @@ pub(super) fn has(extensions: &str, name: &str) -> bool {
 pub(super) struct Display {
     raw: EGLDisplay,
     no_config: bool,
+    /// `EGL_IMG_context_priority`.
+    priorities: bool,
     create_image: CreateImageKhr,
     destroy_image: DestroyImageKhr,
     fence: Option<FenceApi>,
@@ -174,10 +178,12 @@ impl Display {
         if unsafe { eglInitialize(raw, ptr::null_mut(), ptr::null_mut()) } != EGL_TRUE {
             return Err(render_err(format!("EGL display cannot be initialised ({})", error())));
         }
-        let mut display = Display { raw, no_config: false, create_image, destroy_image, fence: None, _gbm: gbm };
+        let mut display =
+            Display { raw, no_config: false, priorities: false, create_image, destroy_image, fence: None, _gbm: gbm };
         // SAFETY: `raw` is initialised.
         let extensions = unsafe { string(raw, EGL_EXTENSIONS) };
         display.no_config = has(&extensions, "EGL_KHR_no_config_context");
+        display.priorities = has(&extensions, "EGL_IMG_context_priority");
         if has(&extensions, "EGL_KHR_fence_sync") && has(&extensions, "EGL_ANDROID_native_fence_sync") {
             // SAFETY: the functions are resolved by name and match the extensions' signatures.
             display.fence = unsafe {
@@ -341,8 +347,14 @@ impl Context {
                 return Err(render_err(format!("no EGL config for API {api:#x} ({})", error())));
             }
         }
+        // A film has 40 ms for each picture, the interface 8: the graphics card serves the interface first.
+        let priority: &[EGLint] = match display.priorities {
+            true => &[EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_LOW_IMG],
+            false => &[],
+        };
+        let attributes = [priority, attributes].concat();
         // SAFETY: initialised display; null config only with EGL_KHR_no_config_context; nothing
-        // shared; terminated attribute list.
+        // shared; `attributes` ends with EGL_NONE.
         let raw = unsafe { eglCreateContext(display.raw, config, ptr::null_mut(), attributes.as_ptr()) };
         if raw.is_null() {
             return Err(render_err(format!("no EGL context ({})", error())));
