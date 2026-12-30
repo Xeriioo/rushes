@@ -25,21 +25,23 @@ Rushes is a native app for Wayland, written in Rust with [GPUI](https://github.c
 
 ## Install
 
-There are no ready-made packages yet: both are built from a checkout.
+Rushes is in beta. Expect rough edges, and please [report them](https://github.com/Xeriioo/rushes/issues).
+
+Packages for x86_64 are on the [releases page](https://github.com/Xeriioo/rushes/releases).
 
 On Arch:
 
 ```sh
-cd packaging/arch && makepkg -si
+sudo pacman -U rushes-*-x86_64.pkg.tar.zst
 ```
 
-With Flatpak:
+Elsewhere, with Flatpak and the Flathub remote:
 
 ```sh
-flatpak-builder --user --install --install-deps-from=flathub build packaging/flatpak.yml
+flatpak install --user rushes.flatpak
 ```
 
-The Flatpak builds, but nobody has used it yet.
+The Flatpak is new and has hardly been used: say so if it does not start.
 
 You need a Wayland session, a Vulkan driver and Mesa. Rushes is used on AMD and Intel graphics. NVIDIA has not been tried.
 
@@ -100,12 +102,22 @@ Everything can be reached with the keyboard, the mouse or a game controller. The
 
 The interface is in English and French, light or dark.
 
+## Reporting a problem
+
+[Open an issue](https://github.com/Xeriioo/rushes/issues) with what you did, what happened, your graphics card, your distribution and your compositor. Start `rushes` in a terminal to see its messages. Leave out the address of your server and any link to a film.
+
 ## Development
 
 On Debian, `scripts/setup.sh` installs the system packages and the toolchain. Then:
 
 ```sh
 cargo run --release -p rushes
+```
+
+To build the packages: `makepkg -si` in `packaging/arch`, or
+
+```sh
+flatpak-builder --user --install --install-deps-from=flathub build packaging/flatpak.yml
 ```
 
 No server at hand? `mock-silo` pretends to be one:

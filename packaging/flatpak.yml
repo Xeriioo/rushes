@@ -120,5 +120,4 @@ modules:
         path: ..
         skip:
           - target
-          - design
           - .git
