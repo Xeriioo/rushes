@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use library::db::begun;
 use library::{Db, sync};
 use silo::playback::{self, AUTO, Again, Attempt, Machine, Opened, Wanted};
 use silo::types::{
@@ -181,10 +182,11 @@ pub async fn run(
     told: flume::Sender<Told>,
 ) {
     let keeper = Keeper { db, id: film.id.clone() };
-    let from = match film.from {
-        Some(from) => from,
-        None => keeper.place().await,
-    };
+    let known = keeper.place().await;
+    let from = film.from.unwrap_or(known);
+    // Started again from its beginning, it keeps its place until it is well under way: that may be a slip, or a look
+    // at the opening. In a room, `Worth` says it already.
+    let old = Some(known).filter(|at| *at > 0. && !film.shared && !begun(from, f64::INFINITY));
     keeper.watching(true).await;
     let (pass, mut written) = mpsc::unbounded_channel();
     let playing = async {
@@ -211,7 +213,7 @@ pub async fn run(
     tokio::select! {
         () = playing => {}
         // The film ends after its last order, not with it.
-        () = async { keeper.write(orders, pass).await; std::future::pending().await } => {}
+        () = async { keeper.write(orders, pass, old).await; std::future::pending().await } => {}
     }
     keeper.watching(false).await;
     // What the server does not know yet: the film was a file, or the last report did not arrive.
@@ -302,10 +304,16 @@ impl Keeper {
         &self,
         mut orders: mpsc::UnboundedReceiver<Order>,
         pass: mpsc::UnboundedSender<(Order, Option<String>)>,
+        old: Option<f64>,
     ) {
-        while let Some(order) = orders.recv().await {
-            let date = match &order {
-                Order::At(place) | Order::Stop(place) => self.keep(*place).await,
+        while let Some(mut order) = orders.recv().await {
+            let date = match &mut order {
+                Order::At(place) | Order::Stop(place) => {
+                    if let Some(old) = old.filter(|_| !begun(place.position, place.duration)) {
+                        place.worth = Worth::Only(old);
+                    }
+                    self.keep(*place).await
+                }
                 _ => None,
             };
             if pass.send((order, date)).is_err() {
@@ -496,7 +504,7 @@ impl Server {
                     }
                     Some((Order::Version(file, position, audio), _)) => {
                         // Closed first: the account may only have the right to a few at a time.
-                        let kept = last.filter(|_| shared).map_or(position, |l| l.kept());
+                        let kept = last.filter(|l| l.worth != Worth::Here).map_or(position, |l| l.kept());
                         let tracks = match self.leave(attempt.take(), kept, Again::Lost).await {
                             Again::Tracks(tracks) => tracks,
                             _ => SelectedTracksV3::default(),
@@ -518,7 +526,7 @@ impl Server {
                         Some(running) => match self.ask_again(running, &asked).await {
                             // The session is lost, the film is not: from the same place, with a new one.
                             None => {
-                                let kept = last.filter(|_| shared).map_or(asked.position, |l| l.kept());
+                                let kept = last.filter(|l| l.worth != Worth::Here).map_or(asked.position, |l| l.kept());
                                 asked.why = self.leave(attempt.take(), kept, asked.why).await;
                                 asked.next = Instant::now();
                                 pending = Some(asked);
@@ -980,6 +988,28 @@ mod tests {
         assert_eq!(back.source.media_file_id, first.source.media_file_id);
         assert_eq!((back.audio, what(&back)), (Some(1), (AUTO, None, 70.)));
         run.stop().await;
+    }
+
+    /// Left at 40 min, started again from its beginning.
+    #[tokio::test]
+    async fn started_again_and_left_at_once_it_keeps_its_place() {
+        let db = Db::in_memory().unwrap();
+        db.leave_at("f", 2400., 6000., "a").unwrap();
+        let keeper = Keeper { db: Some(db.clone()), id: "f".into() };
+        let (orders, receive) = mpsc::unbounded_channel();
+        let (pass, mut passed) = mpsc::unbounded_channel();
+        let at = |position| Place { position, duration: 6000., ..Place::default() };
+        for position in [5., 300.] {
+            orders.send(Order::At(at(position))).unwrap();
+        }
+        drop(orders);
+        keeper.write(receive, pass, Some(2400.)).await;
+        let mut told = || match passed.try_recv() {
+            Ok((Order::At(place), _)) => place.kept(),
+            _ => panic!("nothing was passed on"),
+        };
+        assert_eq!((told(), told()), (2400., 300.), "what the server is told");
+        assert_eq!(db.place("f").unwrap(), 300., "well under way, it is a new run");
     }
 
     #[tokio::test]

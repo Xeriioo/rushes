@@ -113,7 +113,8 @@ fn read(library: &Library, r: &MediaRequest, now: Timestamp, zone: &TimeZone) ->
     let seasons = seasons(&r.seasons);
     let kind = if r.media_type == "series" { tr("Série", "Series") } else { tr("Film", "Movie") };
     let year = r.year.map(|y| y.to_string());
-    let facts: Vec<String> = [Some(kind.to_owned()), year, seasons.clone()].into_iter().flatten().collect();
+    let by = r.requested_by_profile_id.as_ref().map(|_| tr("par un autre profil", "by another profile").to_owned());
+    let facts: Vec<String> = [Some(kind.to_owned()), year, seasons.clone(), by].into_iter().flatten().collect();
     let name = [Some(r.title.clone()), seasons].into_iter().flatten().collect::<Vec<_>>().join(", ");
 
     let download = r.download.as_ref();
@@ -142,15 +143,20 @@ fn read(library: &Library, r: &MediaRequest, now: Timestamp, zone: &TimeZone) ->
     let done = fresh.and_then(|d| d.percent).map(|p| (p as f32 / 100.).clamp(0., 1.));
     let unsent = r.targets.iter().all(|t| t.status == "failed");
     let lost = r.state == "processing" && stage == Stage::Trouble && r.status == "completed";
+    let other = r.requested_by_profile_id.is_some();
     let leave = match r.state.as_str() {
         _ if lost => Leave::Hide { sent: false },
+        // The server would let this profile take back what another one asked for. That is not for a click here.
+        _ if other => Leave::Hide { sent: false },
         "pending" => Leave::Cancel,
         "approved" if unsent => Leave::Cancel,
+        // Some of it was there before, and nothing was sent.
+        "partially_available" if unsent && r.status == "approved" => Leave::Cancel,
         "failed" if r.targets.iter().all(|t| t.status != "completed") => Leave::Forget,
         "available" | "declined" | "failed" => Leave::Hide { sent: false },
         _ => Leave::Hide { sent: true },
     };
-    let again = (r.state == "failed" || lost).then(|| MediaRequestCreate {
+    let again = (!other && (r.state == "failed" || lost)).then(|| MediaRequestCreate {
         media_type: r.media_type.clone(),
         tmdb_id: r.tmdb_id,
         title: r.title.clone(),
@@ -342,6 +348,15 @@ mod tests {
             let read = one(&r);
             assert_eq!((read.status.as_str(), read.leave), (status, leave), "{}", r.state);
             assert_eq!(read.again.is_some(), r.state == "failed");
+        }
+        let mut part = asked("partially_available");
+        part.status = "approved".into();
+        assert_eq!(one(&part).leave, Leave::Cancel, "nothing was sent");
+        for state in ["pending", "approved", "failed"] {
+            let mut other = asked(state);
+            other.requested_by_profile_id = Some("pr-alex".into());
+            let read = one(&other);
+            assert_eq!((read.leave, read.again.is_some()), (Leave::Hide { sent: false }, false), "{state}");
         }
         let steps = one(&asked("pending")).steps;
         assert_eq!((steps[0].note.as_str(), steps[1].mark), ("Samedi, 20 h 04", Mark::Now));

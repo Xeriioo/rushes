@@ -113,9 +113,24 @@ pub async fn lists(client: &Client, db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// What the profile asked for. Returns whether something changed.
+/// One reading of the requests at a time: an older answer must not come after a newer one.
+static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Held while the list of what is hidden changes.
+static HIDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hiding() -> std::sync::MutexGuard<'static, ()> {
+    HIDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the account asked for. Returns whether something changed.
 pub async fn requests(client: &Client, db: &Db) -> Result<bool> {
+    let _turn = READING.lock().await;
     let mut requests: Vec<MediaRequest> = client.my_requests().await?;
+    // The server lists those of every profile. Only the others keep a name, see `MediaRequest`.
+    let own = client.profile().map(|p| p.id.as_str());
+    for request in &mut requests {
+        request.requested_by_profile_id.take_if(|by| own == Some(by.as_str()));
+    }
     let known: Option<Vec<MediaRequest>> = db.note(REQUESTS)?;
     let before = known.as_deref().unwrap_or_default();
     for request in requests.iter_mut().filter(|r| r.poster_url.is_none()) {
@@ -136,6 +151,7 @@ pub async fn requests(client: &Client, db: &Db) -> Result<bool> {
     if changed {
         db.set_note(REQUESTS, &requests)?;
         // Those the server forgot are not there to be hidden.
+        let _guard = hiding();
         let mut away: Hidden = db.note(HIDDEN)?.unwrap_or_default();
         let count = away.len();
         away.retain(|id, _| requests.iter().any(|r| r.id == *id));
@@ -153,9 +169,16 @@ pub type Hidden = std::collections::BTreeMap<String, String>;
 pub fn hide_request(db: &Db, id: &str) -> db::Result<()> {
     let known: Vec<MediaRequest> = db.note(REQUESTS)?.unwrap_or_default();
     let Some(request) = known.iter().find(|r| r.id == id) else { return Ok(()) };
+    let _guard = hiding();
     let mut away: Hidden = db.note(HIDDEN)?.unwrap_or_default();
     away.insert(id.to_owned(), request.state.clone());
     db.set_note(HIDDEN, &away)
+}
+
+/// Puts back on the list what was taken off it.
+pub fn show_hidden(db: &Db) -> db::Result<()> {
+    let _guard = hiding();
+    db.set_note(HIDDEN, &Hidden::default())
 }
 
 /// What comes out soon.

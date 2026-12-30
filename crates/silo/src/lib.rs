@@ -7,7 +7,7 @@ mod client;
 pub mod downloads;
 mod error;
 pub mod events;
-mod marks;
+pub mod marks;
 pub mod playback;
 pub mod requests;
 pub mod settings;

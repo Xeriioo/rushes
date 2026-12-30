@@ -318,7 +318,7 @@ impl Db {
                 // An episode has no copy: that it was seen is only written here.
                 if on {
                     tx.execute(
-                        "INSERT INTO progress SELECT id, 0, minutes * 60.0, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1
+                        "INSERT INTO progress SELECT id, 0, minutes * 60.0, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), source = 'silo'
                          FROM episode WHERE id = ?1 LIMIT 1",
                         [id],
                     )?;
@@ -328,14 +328,29 @@ impl Db {
         })
     }
 
-    /// The user marked episodes. What to go on with moves to the first one after them that was not seen.
+    /// The episodes that the server has, among these: it refuses them all for one that it does not know.
+    pub fn on_server(&self, ids: &[String]) -> Result<Vec<String>> {
+        let sql = self.sql();
+        let mut find = sql.prepare_cached("SELECT EXISTS (SELECT 1 FROM episode WHERE id = ?1 AND source = ?2)")?;
+        let mut known = Vec::new();
+        for id in ids {
+            if find.query_row([id, SILO], |row| row.get(0))? {
+                known.push(id.clone());
+            }
+        }
+        Ok(known)
+    }
+
+    /// The user marked episodes. What only this PC has stays unsent, or the next list of the server would erase it.
+    /// What to go on with moves to the first one after them that was not seen.
     pub fn mark_episodes(&self, ids: &[String], on: bool, now: &str) -> Result<()> {
         self.write(|tx| {
             for id in ids {
                 tx.prepare_cached("DELETE FROM progress WHERE id = ?1")?.execute([id])?;
                 if on {
                     tx.prepare_cached(
-                        "INSERT INTO progress SELECT id, 0, minutes * 60.0, 1, ?2, 1 FROM episode WHERE id = ?1 LIMIT 1",
+                        "INSERT INTO progress SELECT id, 0, minutes * 60.0, 1, ?2, source = 'silo'
+                         FROM episode WHERE id = ?1 LIMIT 1",
                     )?
                     .execute([id, now])?;
                 }

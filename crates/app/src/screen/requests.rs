@@ -385,7 +385,15 @@ impl Screen {
     fn drop_request(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(leave) = self.home.requests.iter().find(|r| r.id == id).map(|r| r.leave) else { return };
         let id = id.to_owned();
-        self.act_on_request(cx, async move |client, db| {
+        let refused = |error: &silo::Error| match error {
+            // Whatever became of it, the list was read again.
+            silo::Error::Refused { status: 409, .. } => {
+                tr("Trop tard : la demande a déjà avancé.", "Too late: the request has moved on.")
+            }
+            silo::Error::Offline => tr("Silo ne répond pas.", "Silo does not answer."),
+            _ => tr("Silo a refusé. Réessaie.", "Silo refused. Try again."),
+        };
+        self.act_on_request(cx, refused, async move |client, db| {
             match leave {
                 Leave::Cancel => {
                     let done = client.cancel_request(&id).await;
@@ -411,7 +419,7 @@ impl Screen {
         let Some((id, wanted)) = self.opened_request().and_then(|r| Some((r.id.clone(), r.again.clone()?))) else {
             return;
         };
-        self.act_on_request(cx, async move |client, db| {
+        self.act_on_request(cx, refusal, async move |client, db| {
             send(&client, &db, &wanted).await?;
             // The new one takes its place.
             if let Err(error) = client.remove_request(&id).await {
@@ -423,8 +431,12 @@ impl Screen {
         });
     }
 
-    fn act_on_request<F>(&mut self, cx: &mut Context<Self>, act: impl FnOnce(Client, Db) -> F)
-    where
+    fn act_on_request<F>(
+        &mut self,
+        cx: &mut Context<Self>,
+        refused: fn(&silo::Error) -> &'static str,
+        act: impl FnOnce(Client, Db) -> F,
+    ) where
         F: Future<Output = silo::Result<()>> + Send + 'static,
     {
         let Some(backend) = self.backend.as_ref().filter(|_| !self.asks.acting) else { return };
@@ -441,14 +453,7 @@ impl Screen {
                 }
                 if let Some(Err(error)) = done {
                     log::warn!("a request cannot be changed: {error}");
-                    let text = match error {
-                        silo::Error::Refused { status: 409, .. } => {
-                            tr("Trop tard : elle est partie en téléchargement.", "Too late: it is already downloading.")
-                        }
-                        silo::Error::Offline => tr("Silo ne répond pas.", "Silo does not answer."),
-                        _ => tr("Silo a refusé. Réessaie.", "Silo refused. Try again."),
-                    };
-                    this.complain(text, cx);
+                    this.complain(refused(&error), cx);
                 }
                 cx.notify();
             });
@@ -457,8 +462,8 @@ impl Screen {
     }
 
     fn show_hidden_requests(&mut self, cx: &mut Context<Self>) {
-        self.act_on_request(cx, async move |_, db| {
-            if let Err(error) = db.set_note(sync::HIDDEN, &sync::Hidden::default()) {
+        self.act_on_request(cx, refusal, async move |_, db| {
+            if let Err(error) = sync::show_hidden(&db) {
                 log::error!("{error}");
             }
             Ok(())

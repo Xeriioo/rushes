@@ -448,7 +448,9 @@ impl Screen {
     }
 
     /// Marks episodes of the open page. Same: at once, and back if the server says no.
-    pub(super) fn mark_episodes(&mut self, ids: Vec<String>, on: bool, cx: &mut Context<Self>) {
+    pub(super) fn mark_episodes(&mut self, mut ids: Vec<String>, on: bool, cx: &mut Context<Self>) {
+        // One seen already and told again would count as one more play, and lose where it is being watched again.
+        ids.retain(|id| self.page.sheet.episodes.iter().any(|e| e.id == *id && e.seen != on));
         // The one on screen stays, wherever the series goes on.
         self.state.season = self.season().map(|s| s.number);
         let before: Vec<Episode> = self.page.sheet.episodes.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
@@ -462,12 +464,19 @@ impl Screen {
         let turns = self.page.rated.clone();
         let sent = backend.run(async move {
             let _turn = turns.lock().await;
-            if let Some(client) = client {
-                client.set_all_watched(&ids, on).await?;
-            }
-            let now = jiff::Timestamp::now().to_string();
-            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || db.mark_episodes(&ids, on, &now)).await {
-                log::error!("{error}");
+            // By as many as the server takes at once: what it saved before a refusal is written here too.
+            for part in ids.chunks(silo::marks::TOGETHER).map(<[String]>::to_vec) {
+                if let Some(client) = &client {
+                    let known = db.on_server(&part).unwrap_or_else(|error| {
+                        log::error!("{error}");
+                        part.clone()
+                    });
+                    client.set_all_watched(&known, on).await?;
+                }
+                let (db, now) = (db.clone(), jiff::Timestamp::now().to_string());
+                if let Ok(Err(error)) = tokio::task::spawn_blocking(move || db.mark_episodes(&part, on, &now)).await {
+                    log::error!("{error}");
+                }
             }
             Ok::<_, silo::Error>(())
         });
@@ -478,10 +487,9 @@ impl Screen {
                 if this.viewer != viewer {
                     return;
                 }
-                let Err(error) = sent else {
-                    // Which episode comes next is read again.
-                    return this.backend.iter().for_each(|b| b.show_again());
-                };
+                // Which episode comes next is read again.
+                this.backend.iter().for_each(|b| b.show_again());
+                let Err(error) = sent else { return };
                 log::warn!("episodes were not marked: {error}");
                 for was in before {
                     if let Some(episode) = this.page.sheet.episodes.iter_mut().find(|e| e.id == was.id) {

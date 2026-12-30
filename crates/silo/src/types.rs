@@ -373,6 +373,8 @@ pub struct MediaRequest {
     pub poster_path: Option<String>,
     pub year: Option<u32>,
     pub library_content_id: Option<String>,
+    /// Who asked. In the database, None for the profile itself: the server lists what the whole account asked for.
+    pub requested_by_profile_id: Option<String>,
     pub download: Option<RequestDownload>,
     #[serde(default)]
     pub targets: Vec<RequestTarget>,

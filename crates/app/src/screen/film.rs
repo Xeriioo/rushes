@@ -169,6 +169,8 @@ pub(super) struct Playing {
     pub shared: bool,
     /// Others chose where it is: only what is really watched is kept.
     guided: bool,
+    /// It was started from its beginning, wherever it had been left.
+    again: bool,
     /// Seconds played since the last jump, and the last one worth keeping.
     played: f64,
     watched: Option<f64>,
@@ -310,6 +312,7 @@ impl Playing {
             wanted: None,
             shared: false,
             guided: false,
+            again: false,
             played: 0.,
             watched: None,
             fixed: None,
@@ -762,6 +765,7 @@ impl Screen {
             (playing.fixed, playing.on, playing.speed) = (file, on, 100);
         }
         playing.place.position = from.unwrap_or(0.);
+        playing.again = from == Some(0.) && !playing.shared;
         self.playing = Some(playing);
         if !corner {
             self.aspect = None;
@@ -1843,7 +1847,9 @@ impl Screen {
             Place { worth: Worth::Only(at), .. } => Some(at),
             _ => None,
         };
-        if let Some(at) = kept.filter(|_| p.shown.is_some()) {
+        // Started again and left at once, it is still where it was before.
+        let slip = |at: &f64| p.again && !library::db::begun(*at, p.place.duration);
+        if let Some(at) = kept.filter(|at| p.shown.is_some() && !slip(at)) {
             let share = at / p.place.duration.max(1.);
             let over = share >= OVER;
             // Only looked at, it starts again from its beginning.

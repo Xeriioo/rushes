@@ -4,6 +4,9 @@ use crate::client::Client;
 use crate::error::Result;
 use crate::types::{CatalogItem, HomeDismissal, PatchWatchedInputBody, RatingSet};
 
+/// How many episodes the server marks in one go.
+pub const TOGETHER: usize = 100;
+
 impl Client {
     pub async fn set_watchlist(&self, id: &str, on: bool) -> Result<()> {
         self.tell(if on { Method::PUT } else { Method::DELETE }, &format!("/watchlist/{id}")).await
@@ -26,9 +29,9 @@ impl Client {
         self.tell(if on { Method::POST } else { Method::DELETE }, &format!("/watched/{id}")).await
     }
 
-    /// Same for several episodes, which the server takes together or not at all, by 100.
+    /// Same for several episodes, which the server takes together or not at all.
     pub async fn set_all_watched(&self, ids: &[String], on: bool) -> Result<()> {
-        for part in ids.chunks(100) {
+        for part in ids.chunks(TOGETHER) {
             let (watched, unwatched) = if on { (part.to_vec(), Vec::new()) } else { (Vec::new(), part.to_vec()) };
             self.tell_with(Method::PATCH, "/watched", &PatchWatchedInputBody { watched, unwatched }).await?;
         }

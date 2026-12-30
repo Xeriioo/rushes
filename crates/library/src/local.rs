@@ -301,6 +301,29 @@ mod tests {
     }
 
     #[test]
+    fn what_only_the_pc_has_keeps_its_marks() {
+        let db = Db::in_memory().unwrap();
+        db.put_cards(&[card("s1", "series", "Vagues", 2020)], 1).unwrap();
+        let episodes: Vec<silo::types::Episode> = serde_json::from_value(serde_json::json!([
+            {"content_id": "e1", "season_number": 1, "episode_number": 1, "title": "Un", "runtime": 40}
+        ]))
+        .unwrap();
+        db.put_seasons("s1", &[], &episodes).unwrap();
+        db.put_local(&[part("/v/Vagues/1x02.mkv", "Vagues", 1, 2)]).unwrap();
+        let sheet = |db: &Db| {
+            let library = db.read().unwrap();
+            db.sheet(&library.titles[library.on_silo("s1").unwrap()]).unwrap().episodes
+        };
+        let ids: Vec<String> = sheet(&db).into_iter().map(|e| e.id).collect();
+        assert_eq!((ids.len(), db.on_server(&ids).unwrap()), (2, vec!["e1".to_owned()]));
+        db.mark_episodes(&ids, true, "2026-12-30T12:00:00Z").unwrap();
+        assert!(db.unsent().unwrap().is_empty(), "the server was told of its own, and does not know the other");
+        db.put_progress(&[]).unwrap();
+        let seen: Vec<bool> = sheet(&db).iter().map(|e| e.seen).collect();
+        assert_eq!(seen, [false, true], "the server forgot its own, the file stays seen");
+    }
+
+    #[test]
     fn a_file_joins_the_title_of_the_server() {
         let db = Db::in_memory().unwrap();
         db.put_cards(&[card("m1", "movie", "Le Fil", 2009), card("s1", "series", "Vagues", 2020)], 1).unwrap();
