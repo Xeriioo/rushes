@@ -679,6 +679,13 @@ impl Screen {
         }
     }
 
+    /// Same, from the first second.
+    pub(super) fn watch_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(what) = self.what(self.state.current) {
+            self.play(what, Some(0.), window, cx);
+        }
+    }
+
     /// Plays it here, for the room when `shared` says so.
     pub(super) fn play_here(
         &mut self,
@@ -701,9 +708,8 @@ impl Screen {
             let title = self.library.titles.get(self.state.current).filter(|_| self.backend.is_none())?;
             Some(f64::from(title.progress * title.minutes) * 60.)
         };
-        let shown = || self.preview.going_on(self.library.titles.get(self.state.current)?, &what.id);
         let from = match self.settings.resume {
-            true => from.or_else(shown).or(known).or_else(sample),
+            true => from.or(known).or_else(sample),
             false => from.or(Some(0.)),
         };
         // The same mpv goes from one film to the next.
@@ -1788,11 +1794,13 @@ impl Screen {
         if let Some(at) = kept.filter(|_| p.shown.is_some()) {
             let share = at / p.place.duration.max(1.);
             let over = share >= OVER;
-            self.left = Some((p.what.id.clone(), if over { 0. } else { at }));
+            // Only looked at, it starts again from its beginning.
+            let none = over || !library::db::begun(at, p.place.duration);
+            self.left = Some((p.what.id.clone(), if none { 0. } else { at }));
             // The button says so at once: the database is read again a little later.
             let film = self.library.find(&p.key).and_then(|k| self.library.titles.get_mut(k));
             if let Some(film) = film.filter(|t| !t.is_series()) {
-                film.progress = if over { 0. } else { share as f32 };
+                film.progress = if none { 0. } else { share as f32 };
                 film.seen |= over;
             }
         }

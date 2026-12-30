@@ -89,6 +89,15 @@ impl Screen {
                         .on_click(cx.listener(move |this, _, window, cx| this.open_title(current, window, cx))),
                 )
             })
+            .when(!at_home && self.settings.resume && film.progress > 0., |d| {
+                d.child(
+                    Button::new("again", Look::Dark)
+                        .icon("prev")
+                        .name(tr("Depuis le début", "From the start"))
+                        .disabled(!self.playable(film))
+                        .on_click(cx.listener(|this, _, window, cx| this.watch_again(window, cx))),
+                )
+            })
             .when(!at_home, |d| {
                 let mark = |id: &'static str, icon, name: &str, on, mark| {
                     Button::new(id, Look::Dark)

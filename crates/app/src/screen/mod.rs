@@ -1175,7 +1175,7 @@ impl Screen {
                 }
             }
             _ if typing => return,
-            (View::Home, "menu") => self.quick_from_keys(window, cx),
+            (View::Home | View::Title, "menu") => self.quick_from_keys(window, cx),
             (View::Home, "right") if !open => self.focus_row(self.state.focus + 1, cx),
             (View::Home, "left") if !open => self.focus_row(self.state.focus.saturating_sub(1), cx),
             (View::Home, "right" | "left" | "down" | "up" | "enter") if open && self.state.walled() => {

@@ -18,6 +18,13 @@ const STEPS: [&str; 4] =
 pub(crate) const SILO: &str = "silo";
 /// Past this share a title is finished: only the credits are left.
 pub(crate) const FINISHED: f64 = 0.95;
+/// A film left before this second was only looked at: it starts from its beginning.
+const BEGUN: f64 = 60.;
+
+/// Whether this place is worth coming back to. What is short is well under way before a minute.
+pub fn begun(position: f64, duration: f64) -> bool {
+    position >= BEGUN || share(position, duration) >= 0.1
+}
 
 /// What the user says of a title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -308,9 +315,64 @@ impl Db {
                 let copies = format!("(SELECT id FROM copy WHERE {SAME})");
                 tx.execute(&format!("DELETE FROM progress WHERE id = ?1 OR id IN {copies}"), [id])?;
                 tx.execute(&format!("DELETE FROM resume WHERE title = ?1 OR title IN {copies}"), [id])?;
+                // An episode has no copy: that it was seen is only written here.
+                if on {
+                    tx.execute(
+                        "INSERT INTO progress SELECT id, 0, minutes * 60.0, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1
+                         FROM episode WHERE id = ?1 LIMIT 1",
+                        [id],
+                    )?;
+                }
             }
             Ok(())
         })
+    }
+
+    /// The user marked episodes. What to go on with moves to the first one after them that was not seen.
+    pub fn mark_episodes(&self, ids: &[String], on: bool, now: &str) -> Result<()> {
+        self.write(|tx| {
+            for id in ids {
+                tx.prepare_cached("DELETE FROM progress WHERE id = ?1")?.execute([id])?;
+                if on {
+                    tx.prepare_cached(
+                        "INSERT INTO progress SELECT id, 0, minutes * 60.0, 1, ?2, 1 FROM episode WHERE id = ?1 LIMIT 1",
+                    )?
+                    .execute([id, now])?;
+                }
+            }
+            if !on {
+                return Ok(());
+            }
+            for id in ids {
+                let find = "SELECT e.series, e.season, e.number FROM resume r JOIN episode e ON e.id = r.episode
+                            WHERE r.episode = ?1";
+                let read = |row: &Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+                let current: Option<(String, u32, u32)> = tx.prepare_cached(find)?.query_row([id], read).optional()?;
+                let Some((series, season, number)) = current else { continue };
+                let moved = tx.execute(
+                    "UPDATE resume SET (episode, season, number, position, duration) =
+                       (SELECT e.id, e.season, e.number, 0, e.minutes * 60.0 FROM episode e
+                        LEFT JOIN progress p ON p.id = e.id
+                        WHERE e.series = ?2 AND e.season > 0 AND (e.season, e.number) > (?3, ?4) AND NOT coalesce(p.done, 0)
+                        ORDER BY e.season, e.number LIMIT 1)
+                     WHERE episode = ?1 AND EXISTS
+                       (SELECT 1 FROM episode e LEFT JOIN progress p ON p.id = e.id
+                        WHERE e.series = ?2 AND e.season > 0 AND (e.season, e.number) > (?3, ?4) AND NOT coalesce(p.done, 0))",
+                    params![id, series, season, number],
+                )?;
+                if moved == 0 {
+                    tx.execute("DELETE FROM resume WHERE episode = ?1", [id])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Takes a title out of what to go on with. Where it was left stays.
+    pub fn dismiss(&self, id: &str) -> Result<()> {
+        let copies = format!("(SELECT id FROM copy WHERE {SAME})");
+        self.sql().execute(&format!("DELETE FROM resume WHERE title = ?1 OR title IN {copies}"), [id])?;
+        Ok(())
     }
 
     /// What the user thinks of a title, from 1 to 10. 0 takes it back.
@@ -422,7 +484,7 @@ impl Db {
     pub fn place(&self, id: &str) -> Result<f64> {
         let find = "SELECT position, duration FROM progress WHERE id = ?1 AND position > 0";
         let found = self.sql().query_row(find, [id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-        Ok(found.filter(|&(at, of)| share(at, of) < FINISHED).map_or(0., |(at, _): (f64, f64)| at))
+        Ok(found.filter(|&(at, of)| begun(at, of) && share(at, of) < FINISHED).map_or(0., |(at, _): (f64, f64)| at))
     }
 
     /// A film that plays tells the server by itself, until it ends. Told by the rest of the app as well, each second
@@ -523,9 +585,14 @@ impl Db {
             by_copy.insert(id, place);
         }
         let mut library = Library::new(titles);
-        let mut resume = sql.prepare("SELECT title FROM resume ORDER BY place")?;
-        for id in resume.query_map([], |row| row.get::<_, String>(0))? {
-            if let Some(&place) = by_copy.get(&id?)
+        let mut resume = sql.prepare("SELECT title, episode IS NULL, position, duration FROM resume ORDER BY place")?;
+        let mut rows = resume.query([])?;
+        while let Some(row) = rows.next()? {
+            // A film that was only looked at is not to be resumed.
+            if row.get(1)? && !begun(row.get(2)?, row.get(3)?) {
+                continue;
+            }
+            if let Some(&place) = by_copy.get(&row.get::<_, String>(0)?)
                 && !library.resume.contains(&place)
             {
                 library.resume.push(place);
@@ -583,8 +650,9 @@ fn lefts(sql: &Connection) -> Result<HashMap<String, (f32, Option<Next>)>> {
     let mut films = sql.prepare("SELECT id, position, duration FROM progress WHERE position > 0")?;
     let mut rows = films.query([])?;
     while let Some(row) = rows.next()? {
-        let share = share(row.get(1)?, row.get(2)?);
-        if share < FINISHED {
+        let (at, of) = (row.get(1)?, row.get(2)?);
+        let share = share(at, of);
+        if begun(at, of) && share < FINISHED {
             left.insert(row.get(0)?, (share as f32, None));
         }
     }
@@ -595,7 +663,8 @@ fn lefts(sql: &Connection) -> Result<HashMap<String, (f32, Option<Next>)>> {
             (Some(id), Some(season), Some(number)) => Some(Next { id, season, number }),
             _ => None,
         };
-        left.insert(row.get(0)?, (share(row.get(4)?, row.get(5)?) as f32, next));
+        let (at, of) = (row.get(4)?, row.get(5)?);
+        left.insert(row.get(0)?, (if begun(at, of) { share(at, of) as f32 } else { 0. }, next));
     }
     Ok(left)
 }
@@ -794,7 +863,17 @@ mod tests {
         assert_eq!(db.unsent().unwrap().len(), 1);
         db.sent("s1e2", "b").unwrap();
         assert!(db.unsent().unwrap().is_empty());
+        db.leave_at("s2e1", 30., 3000., "c").unwrap();
+        assert_eq!((next(&db), db.place("s2e1").unwrap()), ((Some("s2e1".into()), 0., 1), 0.), "only looked at");
         db.leave_at("s2e1", 3000., 3000., "c").unwrap();
         assert_eq!(next(&db), (None, 0., 0));
+        // By hand: what was marked is not what comes next.
+        db.mark_episodes(&["s1e1".into(), "s1e2".into(), "s2e1".into()], false, "d").unwrap();
+        db.leave_at("s1e1", 1500., 3000., "e").unwrap();
+        db.mark_episodes(&["s1e2".into()], true, "f").unwrap();
+        db.mark_episodes(&["s1e1".into()], true, "f").unwrap();
+        assert_eq!(next(&db), (Some("s2e1".into()), 0., 1));
+        db.dismiss("s").unwrap();
+        assert_eq!(next(&db).2, 0);
     }
 }

@@ -130,6 +130,8 @@ pub(crate) struct ProfileData {
     pub history: Vec<Play>,
     pub watchlist: BTreeMap<String, Timestamp>,
     pub favorites: BTreeMap<String, Timestamp>,
+    /// Films and series taken out of what to go on with, until they are played again.
+    pub dismissed: BTreeMap<String, Timestamp>,
     /// From 1 to 10.
     pub ratings: BTreeMap<String, (u8, Timestamp)>,
     pub settings: BTreeMap<String, Value>,

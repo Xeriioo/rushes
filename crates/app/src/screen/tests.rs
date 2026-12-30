@@ -253,6 +253,55 @@ fn the_home_page_leads_to_its_titles(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_series_is_marked_by_hand(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    // One that is under way, to see it leave the row.
+    let title = w.get(|s| *s.library.resume.iter().find(|&&k| s.library.titles[k].next.is_some()).unwrap());
+    let id = w.get(|s| s.library.titles[title].silo.clone().unwrap());
+    w.screen.update_in(w.cx, |s, window, cx| s.open_title(title, window, cx));
+    w.until("the episodes are there", |s| !s.unread() && s.episodes().count() > 1);
+    let all = w.get(|s| s.episodes().map(|e| e.id.clone()).collect::<Vec<_>>());
+    let seen = |w: &Walk, id: &str| {
+        w.wait.block_on(w.client.item(id)).unwrap()["user_state"]["played"].as_bool() == Some(true)
+    };
+    let told = |w: &Walk, on: bool| {
+        let started = Instant::now();
+        while all.iter().any(|id| seen(w, id) != on) {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the server never knew {on}: {:?}",
+                all.iter().map(|id| seen(w, id)).collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    if w.get(|s| s.episodes().all(|e| e.seen)) {
+        w.click("season-seen");
+        w.until("nothing is seen", |s| s.episodes().all(|e| !e.seen));
+        told(&w, false);
+    }
+    w.click("season-seen");
+    w.until("the season is seen", |s| s.episodes().all(|e| e.seen));
+    told(&w, true);
+    w.click("season-seen");
+    told(&w, false);
+    // The second one is seen, and the one before it.
+    w.screen.update_in(w.cx, |s, window, cx| {
+        (s.state.hot_card, s.state.tx) = (Some(1), 0.);
+        s.quick_from_keys(window, cx);
+    });
+    w.pass();
+    w.click("quick-2");
+    w.until("they are seen", |s| s.episodes().take(2).all(|e| e.seen) && s.episodes().skip(2).all(|e| !e.seen));
+    w.until("the row follows", |s| s.library.resume.iter().any(|&k| s.library.titles[k].silo.as_ref() == Some(&id)));
+    // Out of the row, and it stays out once the server was asked again.
+    w.screen.update_in(w.cx, |s, _, cx| s.dismiss(s.state.current, cx));
+    let gone = |s: &Screen| s.library.resume.iter().all(|&k| s.library.titles[k].silo.as_ref() != Some(&id));
+    w.until("it left the row", gone);
+    assert!(w.get(gone));
+}
+
+#[gpui::test]
 fn a_poster_has_a_menu(cx: &mut TestAppContext) {
     let mut w = Walk::start(cx);
     w.click("rail-1");

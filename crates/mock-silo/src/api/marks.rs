@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -64,6 +64,7 @@ pub(super) fn routes() -> Routes {
     };
     let routes = list(Routes::new(), "/watchlist", List::Watchlist);
     list(routes, "/favorites", List::Favorites)
+        .route("/home/dismissals/{surface}/{id}", put(dismiss))
         .route("/watched", patch(watched_batch))
         .route("/watched/{id}", post(watched).delete(unwatched))
         .route("/ratings/{id}", get(rating).put(rate).delete(unrate))
@@ -92,6 +93,32 @@ async fn rate(
         return Err(Problem::validation("body.rating", "out_of_range", "A rating runs from 1 to 10."));
     }
     app.store().profile(&viewer.profile).ratings.insert(id, (input.rating, Timestamp::now()));
+    Ok(NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dismissal {
+    progress_updated_at: Option<Timestamp>,
+    series_id: Option<String>,
+}
+
+async fn dismiss(
+    State(app): Shared,
+    viewer: Viewer,
+    Path((surface, id)): Path<(String, String)>,
+    Payload(input): Payload<Dismissal>,
+) -> Result<StatusCode, Problem> {
+    let title = find(&app, &viewer, &id)?.title().id.clone();
+    let named = match surface.as_str() {
+        "continue_watching" => input.progress_updated_at.is_some(),
+        "next_up" => input.series_id.is_some(),
+        _ => false,
+    };
+    if !named {
+        return Err(Problem::validation("body", "required", "Say which card."));
+    }
+    app.store().profile(&viewer.profile).dismissed.insert(title, Timestamp::now());
     Ok(NO_CONTENT)
 }
 

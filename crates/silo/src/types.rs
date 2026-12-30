@@ -229,6 +229,22 @@ pub struct ItemVideoInfo {
     pub is_official: bool,
 }
 
+/// Titles, seasons or episodes, by whether they were watched. 100 at most.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PatchWatchedInputBody {
+    pub watched: Vec<String>,
+    pub unwatched: Vec<String>,
+}
+
+/// Which card leaves the row of what to go on with.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct HomeDismissal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
+}
+
 /// What the profile thinks of a title, from 1 to 10.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct RatingSet {

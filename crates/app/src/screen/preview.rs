@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
-use library::Title;
 use player::{LoadRequest, PlayerEvent};
 use tokio::sync::oneshot;
 
@@ -18,8 +17,6 @@ use crate::state::View;
 
 /// The picture rests this long on a title before its film starts.
 const WAIT: Duration = Duration::from_millis(900);
-/// A preview seen for less than this is the start of the film.
-const WATCHED: f64 = 60.;
 /// The window can be left this long before the film behind it stops.
 const AWAY: Duration = Duration::from_secs(30);
 /// Unused, mpv and its buffers are given back after this long.
@@ -42,15 +39,11 @@ pub(super) struct Preview {
     pub ahead: Option<Task<player::Result<Engine>>>,
     /// The title it is for, whether its film started or not.
     of: Option<String>,
-    /// The film or the episode that runs.
-    what: Option<String>,
     aspect: Option<f32>,
     size: (u32, u32),
     /// The last frame that is not of this film, and when the first one of it came.
     before: u64,
     shown: Option<Instant>,
-    /// Seconds it started at, and where it is.
-    ran: (f64, f64),
     /// When the engine was last of use.
     used: Instant,
     /// When the window was left.
@@ -70,12 +63,10 @@ impl Default for Preview {
             engine: None,
             ahead: None,
             of: None,
-            what: None,
             aspect: None,
             size: (0, 0),
             before: 0,
             shown: None,
-            ran: (0., 0.),
             used: Instant::now(),
             away: None,
             battery: false,
@@ -98,18 +89,9 @@ impl Preview {
         self.shown.is_some_and(|since| since.elapsed() < film::FADE)
     }
 
-    /// Where the film goes on from when it is watched for good: it does not jump back under the eyes. Left alone for
-    /// longer, it was not being watched.
-    pub fn going_on(&self, title: &Title, what: &str) -> Option<f64> {
-        let (from, at) = self.ran;
-        let same = self.of.as_ref() == Some(&title.id) && self.what.as_deref() == Some(what);
-        let same = same && self.shown.is_some() && title.progress > 0.;
-        (same && (from..from + WATCHED).contains(&at)).then_some(at)
-    }
-
     /// Gives mpv to a film that is really watched.
     pub fn take_engine(&mut self) -> Option<Engine> {
-        (self.of, self.what, self.shown) = (None, None, None);
+        (self.of, self.shown) = (None, None);
         (self.stream, self.start) = (None, Task::ready(()));
         self._listen.clear();
         self.engine.take()
@@ -133,8 +115,8 @@ impl Preview {
 }
 
 impl Screen {
-    /// The title whose film can run behind the picture, what runs, where it is, and the second to start at.
-    fn to_preview(&self, cx: &Context<Self>) -> Option<(String, String, Source, f64)> {
+    /// The title whose film can run behind the picture, where it is, and the second to start at.
+    fn to_preview(&self, cx: &Context<Self>) -> Option<(String, Source, f64)> {
         let seen = matches!(self.state.view, View::Home | View::Title) && !self.state.open;
         let away = self.preview.away.is_some_and(|since| since.elapsed() > AWAY);
         // The film in the corner has the only mpv, and the eyes.
@@ -157,7 +139,7 @@ impl Screen {
         if matches!(&source, Source::Silo(id) if self.preview.converted.contains(id)) {
             return None;
         }
-        Some((title.id.clone(), id, source, f64::from(share * title.minutes) * 60.))
+        Some((title.id.clone(), source, f64::from(share * title.minutes) * 60.))
     }
 
     /// Follows the title in the picture.
@@ -172,11 +154,10 @@ impl Screen {
             self.preview.used = Instant::now();
         }
         self.preview.stream = None;
-        (self.preview.of, self.preview.what) =
-            wanted.as_ref().map(|(title, what, ..)| (title.clone(), what.clone())).unzip();
+        self.preview.of = wanted.as_ref().map(|(title, ..)| title.clone());
         self.preview.start = match wanted {
             None => Task::ready(()),
-            Some((_, _, source, from)) => cx.spawn(async move |this, cx| {
+            Some((_, source, from)) => cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(WAIT).await;
                 let Ok(missing) = this.update(cx, |this, _| this.preview.engine.is_none()) else { return };
                 if missing {
@@ -236,7 +217,7 @@ impl Screen {
         let request =
             LoadRequest { url, start: Some(from), silent: true, without_subtitles: true, ..LoadRequest::default() };
         engine.tell(|p| p.load(&request));
-        (preview.aspect, preview.shown, preview.ran) = (None, None, (from, from));
+        (preview.aspect, preview.shown) = (None, None);
         preview._listen = vec![
             cx.spawn(async move |this, cx| {
                 while frames.recv_async().await.is_ok() {
@@ -278,7 +259,6 @@ impl Screen {
                 self.preview.before = self.preview.sequence();
                 self.size_preview();
             }
-            PlayerEvent::Position(at) => self.preview.ran.1 = at,
             // Its colours need Dolby's own processing: without it the picture is green and purple.
             PlayerEvent::Tracks(tracks) if film::unshowable(&tracks) => {
                 let preview = &mut self.preview;

@@ -447,6 +447,83 @@ impl Screen {
         }
     }
 
+    /// Marks episodes of the open page. Same: at once, and back if the server says no.
+    pub(super) fn mark_episodes(&mut self, ids: Vec<String>, on: bool, cx: &mut Context<Self>) {
+        // The one on screen stays, wherever the series goes on.
+        self.state.season = self.season().map(|s| s.number);
+        let before: Vec<Episode> = self.page.sheet.episodes.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
+        for episode in self.page.sheet.episodes.iter_mut().filter(|e| ids.contains(&e.id)) {
+            (episode.seen, episode.progress) = (on, 0.);
+        }
+        cx.notify();
+        let Some(backend) = &self.backend else { return };
+        let Some(db) = backend.db() else { return };
+        let client = backend.client.clone().filter(|_| self.film().is_some_and(|f| f.silo.is_some()));
+        let turns = self.page.rated.clone();
+        let sent = backend.run(async move {
+            let _turn = turns.lock().await;
+            if let Some(client) = client {
+                client.set_all_watched(&ids, on).await?;
+            }
+            let now = jiff::Timestamp::now().to_string();
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || db.mark_episodes(&ids, on, &now)).await {
+                log::error!("{error}");
+            }
+            Ok::<_, silo::Error>(())
+        });
+        let viewer = self.viewer;
+        cx.spawn(async move |this, cx| {
+            let Some(sent) = sent.await else { return };
+            _ = this.update(cx, |this, cx| {
+                if this.viewer != viewer {
+                    return;
+                }
+                let Err(error) = sent else {
+                    // Which episode comes next is read again.
+                    return this.backend.iter().for_each(|b| b.show_again());
+                };
+                log::warn!("episodes were not marked: {error}");
+                for was in before {
+                    if let Some(episode) = this.page.sheet.episodes.iter_mut().find(|e| e.id == was.id) {
+                        *episode = was;
+                    }
+                }
+                this.complain(tr("Silo n’a pas enregistré. Réessaie.", "Silo did not save it. Try again."), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Takes a title out of the row of what to go on with, until it is played again.
+    pub(super) fn dismiss(&mut self, title: usize, cx: &mut Context<Self>) {
+        let Some(film) = self.library.titles.get(title) else { return };
+        let (key, silo) = (film.id.clone(), film.silo.clone());
+        let Some(backend) = &self.backend else { return };
+        let Some(db) = backend.db() else { return };
+        let client = backend.client.clone().zip(silo.clone());
+        let sent = backend.run(async move {
+            if let Some((client, id)) = client {
+                client.dismiss(&id).await?;
+            }
+            let id = silo.unwrap_or(key);
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || db.dismiss(&id)).await {
+                log::error!("{error}");
+            }
+            Ok::<_, silo::Error>(())
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(sent) = sent.await else { return };
+            _ = this.update(cx, |this, cx| match sent {
+                Ok(()) => this.backend.iter().for_each(|b| b.show_again()),
+                Err(error) => {
+                    log::warn!("a title stays in the row: {error}");
+                    this.complain(tr("Silo n’a pas enregistré. Réessaie.", "Silo did not save it. Try again."), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Asks for a season. This may start a download: only ever on a click.
     fn request_season(&mut self, season: u32, cx: &mut Context<Self>) {
         if self.page.asking.is_some() {
@@ -748,7 +825,9 @@ impl Screen {
             .w(px(self.motion.frame.content()))
             .h_full()
             .opacity(opacity);
-        let head = |segments: Segments| div().absolute().left_0().top(px(20.)).flex().child(segments);
+        let head = |segments: Segments| {
+            div().absolute().left_0().top(px(20.)).flex().items_center().gap(px(10.)).child(segments)
+        };
         let heading =
             |name: &str| div().absolute().left_0().top(px(25.)).section().text_color(t.fg).child(name.to_owned());
         if self.page.strip && !film.is_series() {
@@ -773,6 +852,22 @@ impl Screen {
             let at = seasons.iter().position(|s| s.number == current.number).unwrap_or(0);
             let named = seasons.len() <= NAMED_SEASONS;
             let names: Vec<String> = seasons.iter().map(|s| season_name(s.number, named)).collect();
+            let all: Vec<String> = self.episodes().map(|e| e.id.clone()).collect();
+            let seen = !all.is_empty() && self.episodes().all(|e| e.seen);
+            let whole = (!all.is_empty() && self.state.view == View::Title).then(|| {
+                let name = match seen {
+                    true => tr("Marquer la saison non vue", "Mark the season as not watched"),
+                    false => tr("Marquer la saison vue", "Mark the season as watched"),
+                };
+                Button::new("season-seen", Look::Tile)
+                    .small()
+                    .icon("check")
+                    .name(name)
+                    .on(seen)
+                    .disabled(self.offline)
+                    .on_click(cx.listener(move |this, _, _, cx| this.mark_episodes(all.clone(), !seen, cx)))
+            });
+            let head = |segments| head(segments).children(whole);
             low = low.child(head(Segments::new("seasons", names, at, move |i, _, cx| {
                 _ = screen.update(cx, |this, cx| {
                     this.state.season = this.page.sheet.seasons.get(i).map(|s| s.number);
