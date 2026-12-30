@@ -53,10 +53,11 @@ impl Screen {
     pub(super) fn title_block(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let m = &self.motion;
         let opacity = m.info.alpha();
-        let Some(film) = self.library.titles.get(self.state.current).filter(|_| opacity > 0.02) else {
+        let (named, going) = self.on_picture();
+        let Some(film) = self.library.titles.get(named).filter(|_| opacity > 0.02) else {
             return div().into_any_element();
         };
-        let enter = |line: usize| if cx.reduce_motion() { 1. } else { self.title_in.at(line, 40, 480) };
+        let enter = |line: usize| if going || cx.reduce_motion() { 1. } else { self.title_in.at(line, 40, 480) };
         let (first, second) = (enter(0), enter(1));
         let logo = film.logo.as_ref().and_then(|a| art::get(a, 420., 1., window, cx)).map(|image| {
             let size = image.size(0);

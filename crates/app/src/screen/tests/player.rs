@@ -247,6 +247,21 @@ fn a_film_goes_on_in_the_corner(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_page_under_a_film_that_comes_back_keeps_its_title(cx: &mut TestAppContext) {
+    let mut f = Film::start(cx);
+    f.w.keys("r");
+    f.act(|s, window, cx| {
+        let film = s.state.current;
+        let other = (0..s.library.titles.len()).find(|&t| t != film).unwrap();
+        s.open_title(other, window, cx);
+        s.grow_film(window, cx);
+        assert_eq!((s.state.current, s.on_picture()), (film, (other, true)));
+    });
+    f.w.until("the film covers the page", |s| s.under.is_none());
+    assert!(f.w.get(|s| s.on_picture() == (s.state.current, false)));
+}
+
+#[gpui::test]
 fn the_next_episode_comes_in_the_corner(cx: &mut TestAppContext) {
     let mut f = Film::start(cx);
     let what = |id: &str| What { id: id.into(), file: None, title: "Phare".into(), episode: None, minutes: 50. };

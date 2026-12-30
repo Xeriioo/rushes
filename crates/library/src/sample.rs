@@ -30,6 +30,8 @@ struct SampleTitle {
     logo_width: u32,
     clip: Option<String>,
     scenes: Vec<SampleScene>,
+    #[serde(default)]
+    genres: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -73,7 +75,7 @@ pub fn load(root: &Path) -> io::Result<Library> {
         wanted: false,
         liked: false,
         seen: false,
-        genres: Vec::new(),
+        genres: t.genres,
         rating: 0.,
         age: String::new(),
         rated: 0,

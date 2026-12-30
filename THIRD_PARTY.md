@@ -9,5 +9,6 @@
 | `crates/ui/fonts` | [Atkinson Hyperlegible Next](https://github.com/googlefonts/atkinson-hyperlegible-next) by the Braille Institute, [Noto Serif](https://github.com/notofonts/latin-greek-cyrillic) | OFL-1.1 (`crates/ui/fonts/OFL.txt`) | For subtitles |
 | `crates/ui/icons` | [Lucide](https://lucide.dev), adapted | ISC | Sizes and strokes |
 | `crates/app/assets/welcome.jpg` | A frame of [Tears of Steel](https://mango.blender.org), (CC) Blender Foundation | CC-BY-3.0 | One frame, compressed again |
+| `docs/img` | Captures of the app with the open movies of the [Blender Foundation](https://www.blender.org/about/) and [Blender Studio](https://studio.blender.org/remixing/): Sintel, Tears of Steel, Sprite Fright, Cosmos Laundromat, Charge, Spring, Wing It!, Big Buck Bunny, Elephants Dream | CC-BY | Posters, logos and stills, inside the interface |
 
 Linked at run time: libmpv (LGPL-2.1 or GPL-2.0, depending on how the distribution builds it).

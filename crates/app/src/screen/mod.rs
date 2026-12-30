@@ -124,6 +124,8 @@ pub struct Screen {
     aspect: Option<f32>,
     /// The last picture of a film that was left, while the still comes back.
     leaving: Option<(stage::Picture, Instant)>,
+    /// The page the film came back over from the corner, while it goes.
+    under: Option<corner::Under>,
     flight: Option<film::Flight>,
     next: Option<film::Next>,
     /// The last film and where it was left: the database learns it a little later.
@@ -291,6 +293,7 @@ impl Screen {
             scale: 1.,
             aspect: None,
             leaving: None,
+            under: None,
             flight: None,
             next: None,
             left: None,
@@ -421,6 +424,7 @@ impl Screen {
         }
         self.motion.renumber(to);
         self.picture.renumber(to);
+        self.under = None;
         self.follow_opened(cx);
         self.find_again(cx);
         self.refresh_weeks();
@@ -1365,6 +1369,9 @@ impl Render for Screen {
         if moving || entering {
             window.request_animation_frame();
         }
+        if self.under().is_none() {
+            self.under = None;
+        }
         let t = theme(cx);
         let black = self.motion.black.alpha();
         let film = self.playing.as_ref().filter(|_| !self.state.mini).and_then(|p| p.picture());
@@ -1382,6 +1389,9 @@ impl Render for Screen {
         });
         let films: Vec<_> = last.into_iter().chain(film).collect();
         let pointing = self.drag.is_none() && self.pointed();
+        let picture = self.picture.render(self.motion.picture(), films, reduced, window, cx).into_any_element();
+        // The film that comes back from the corner was over the page, and stays there until it covers it.
+        let (picture, over) = if self.under.is_some() { (None, Some(picture)) } else { (Some(picture), None) };
         let root = div()
             .id("root")
             .size_full()
@@ -1402,8 +1412,9 @@ impl Render for Screen {
             .on_drop(cx.listener(|this, files: &gpui::ExternalPaths, window, cx| {
                 this.open_paths(files.paths(), window, cx);
             }))
+            .children(self.under_still(window, cx))
             .children((black > 0.01).then(|| div().absolute().inset_0().bg(gpui::black()).opacity(black)))
-            .child(self.picture.render(self.motion.picture(), films, reduced, window, cx))
+            .children(picture)
             .child(picture::shade(self.motion.shade.alpha(), layout::shaded(self.motion.frame)))
             .children(self.motion.head_shade().map(|dark| div().absolute().inset_0().bg(gpui::black()).opacity(dark)))
             .child(self.title_block(window, cx))
@@ -1413,6 +1424,7 @@ impl Render for Screen {
             .children(self.sample(window, cx))
             .children(self.cards(window, cx))
             .children(self.flying_card(window, cx))
+            .children(over)
             .children(self.next_block(cx))
             .children(self.player_controls(window, cx))
             .child(self.rail(cx))
