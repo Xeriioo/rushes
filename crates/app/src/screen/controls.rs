@@ -37,7 +37,8 @@ impl Screen {
         let p = self.playing.as_ref()?;
         let f = self.motion.frame;
         let shown = p.controls.alpha();
-        let notice = self.waiting_text(p);
+        // At the same place as the panel of the room, which leaves when the film comes: one, then the other.
+        let notice = self.waiting_text(p).filter(|_| !self.company_shows());
         let flash = self.flash_panel(p, cx);
         if shown < 0.01 && notice.is_none() && flash.is_none() {
             return None;

@@ -1031,12 +1031,17 @@ impl Screen {
         m.room.alpha() * (width + 12.)
     }
 
+    /// Whether the panel is over the page, or still leaving it.
+    pub(super) fn company_shows(&self) -> bool {
+        self.together.party.is_some() && self.motion.room.alpha() > 0.02
+    }
+
     pub(super) fn company_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (shown, open) = (self.motion.room.alpha(), self.motion.room_open.get());
         let lines = self.company_lines();
         let tall = lines.iter().map(Line::height).sum::<f32>() + PAD;
         let tall = use_spring("company-size", tall, Tune::PANEL, window, cx);
-        let party = self.together.party.as_ref().filter(|_| shown > 0.02)?;
+        let party = self.together.party.as_ref().filter(|_| self.company_shows())?;
         let t = theme(cx);
         let ink = Ink { text: t.fg, muted: t.muted, hover: t.tile, main: Look::Primary };
         let tall = tall.min(self.motion.frame.h - ROOM_HEAD - 2. * ROOM_EDGE);
