@@ -898,7 +898,7 @@ mod tests {
         b.order("a", Action::Play, 600., 0., RoomPlayback::Playing);
         let mut answered = 0;
         for k in 0..3000 {
-            b.film.slow = Duration::from_secs(if b.film.moves % 2 == 0 { 20 } else { 8 });
+            b.film.slow = Duration::from_secs(if b.film.moves.is_multiple_of(2) { 20 } else { 8 });
             b.run(0.1);
             let ready = b.said.iter().filter(|s| matches!(s, Say::Ready { .. })).count();
             if ready > answered {
