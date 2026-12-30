@@ -43,7 +43,7 @@ flatpak install --user rushes.flatpak
 
 The Flatpak is new and has hardly been used: say so if it does not start.
 
-You need a Wayland session, a Vulkan driver and Mesa. Rushes is used on AMD and Intel graphics. NVIDIA has not been tried.
+You need a Wayland session, a Vulkan driver and Mesa. Rushes is used on AMD and Intel graphics. NVIDIA has not been tried yet, and is next.
 
 ## Watching
 
@@ -55,7 +55,7 @@ Files play as they are, with hardware decoding when the graphics card has it. Wh
 
 The player lets you change the version, the audio track, the subtitles and their font, size, colour and position, the picture, the speed and the sound output. Subtitles can be shifted when they are late. `X` saves the image on screen to your pictures folder.
 
-HDR films are converted to SDR. There is no HDR output yet.
+HDR films are converted to SDR for now. HDR output is planned.
 
 ## With Silo
 
