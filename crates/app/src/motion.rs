@@ -319,7 +319,10 @@ impl Motion {
         let home = s.view == View::Home && !s.idle;
         let seen = Seen { open: s.open, home, version: s.list_version };
         let before = std::mem::replace(&mut self.seen, seen);
-        self.sx.goal = if s.open { 0. } else { s.sx };
+        // Away from the home page the row stays where it is: posters are written with its scroll.
+        if home {
+            self.sx.goal = if s.open { 0. } else { s.sx };
+        }
         self.sy.goal = if s.open && home { s.sy } else { 0. };
         for poster in self.posters.values_mut() {
             poster.leaving = true;
@@ -355,7 +358,9 @@ impl Motion {
                 self.place(s.row[k], goal, birth, k, f);
             }
         } else if s.view == View::Title {
-            self.place(s.current, layout::title_poster(s.open, f), Birth::Rise, 0, f);
+            let goal = layout::title_poster(s.open, f);
+            let x = goal.x + self.on_pixels(self.sx.goal);
+            self.place(s.current, layout::Poster { x, ..goal }, Birth::Rise, 0, f);
         }
         let away = matches!(s.view, View::Play | View::End);
         for (_, poster) in self.posters.iter_mut().filter(|(_, p)| p.leaving) {
@@ -805,5 +810,24 @@ mod tests {
         let b = boxes(&m);
         assert!((b[&3].x - 100.).abs() < 0.1 && (b[&3].y - 334.).abs() < 0.1 && (b[&3].w - 200.).abs() < 0.3);
         assert_eq!(b.len(), 1, "the others are gone");
+        // From a row that was scrolled, and back from a film, during which the row may change.
+        for before in [View::Home, View::Play] {
+            let mut s = state(100);
+            (s.focus, s.sx) = (12, 1080.);
+            let mut m = Motion::new(&s, F, 2.4);
+            settle(&mut m, &s);
+            let from = boxes(&m)[&12];
+            s.open_title(12);
+            m.aim(&s, F, 2.4);
+            assert_eq!(boxes(&m)[&12], from);
+            settle(&mut m, &s);
+            if before == View::Play {
+                s.view = View::Play;
+                settle(&mut m, &s);
+                (s.view, s.sx) = (View::Title, 40.);
+                settle(&mut m, &s);
+            }
+            assert!((boxes(&m)[&12].x - 100.).abs() < 0.1, "{before:?}");
+        }
     }
 }
