@@ -38,6 +38,10 @@ impl Pace {
             self.shown = Some(now);
             return now;
         }
+        // Much less than the usual interval is no missed frame: the film that gave its pace has stopped.
+        if self.pace > 0. && since < self.pace * 0.6 {
+            (self.pace, self.count) = (since.max(0.001), 0);
+        }
         self.recent[self.count % self.recent.len()] = since;
         self.count += 1;
         if self.count.is_multiple_of(self.recent.len()) {
@@ -71,6 +75,11 @@ impl Pace {
 thread_local! {
     /// The same time, for what is asked without the app at hand. Only the UI thread has one.
     static FRAME: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Whether no frame was drawn for a while.
+pub fn at_rest(cx: &App) -> bool {
+    cx.try_global::<Pace>().and_then(|pace| pace.real).is_none_or(|real| real.elapsed().as_secs_f32() > PAUSE)
 }
 
 /// To be called once, at the start of each frame.
@@ -177,6 +186,27 @@ mod tests {
         // A missed frame is not a slower motion.
         let next = pace.frame(at(201. * 8.33 + 2.));
         assert!(next - shown[199] > Duration::from_millis(13));
+    }
+
+    #[test]
+    fn a_motion_after_a_film_goes_at_the_pace_of_the_screen() {
+        let start = Instant::now();
+        for (before, screen) in (95..105).flat_map(|n| [(n, 8.33_f32), (n, 16.67)]) {
+            let mut pace = Pace::default();
+            let mut ms = 0.;
+            let mut frame = |wait: f32| {
+                ms += wait;
+                pace.frame(start + Duration::from_secs_f32(ms / 1000.))
+            };
+            (0..before).for_each(|_| _ = frame(41.7));
+            let mut last = frame(2000.);
+            for i in 0..60 {
+                let next = frame(screen);
+                let step = (next - last).as_secs_f32() * 1000.;
+                assert!((step - screen).abs() < screen * 0.3, "{before} images, then frame {i} moves by {step} ms");
+                last = next;
+            }
+        }
     }
 
     #[test]

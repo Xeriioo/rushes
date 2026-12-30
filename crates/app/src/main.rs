@@ -76,9 +76,20 @@ fn main() {
             cx.new(|cx| {
                 cx.spawn_in(window, async move |screen, cx| pad::run(screen, cx).await).detach();
                 cx.spawn_in(window, async move |_, cx| {
-                    // Once the first page has come in.
-                    cx.background_executor().timer(std::time::Duration::from_millis(1600)).await;
-                    _ = cx.update(|window, _| ui::line::warm(window));
+                    // Once the first page has come in, one font at a time, between two motions when there are any. A film
+                    // behind the page never rests: they are not waited for long.
+                    cx.background_executor().timer(std::time::Duration::from_millis(1200)).await;
+                    for k in 0.. {
+                        for _ in 0..8 {
+                            cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+                            if cx.update(|_, cx| ui::anim::at_rest(cx)).unwrap_or(true) {
+                                break;
+                            }
+                        }
+                        if !cx.update(|window, _| ui::line::warm(k, window)).unwrap_or(false) {
+                            break;
+                        }
+                    }
                 })
                 .detach();
                 let mut screen = screen::Screen::new(library, backend, settings, window, cx);

@@ -19,10 +19,10 @@ use crate::theme::Theme;
 /// Reads the bytes of an image, on a background thread.
 pub type Fetch = Arc<dyn Fn(&Art) -> Result<Vec<u8>, artwork::Error> + Send + Sync>;
 
-/// Memory for decoded images on a screen of plain density. A full wall at 1440 × 900 needs about 12 MB, a picture 4 MB.
+/// Memory for decoded images on a screen of plain density. The graphics card has as much again. A full wall at 1440 × 900 needs about 12 MB, a picture 4 MB.
 const BUDGET: usize = 96 << 20;
 /// Same, at most: a density of two needs four times as much for the same images.
-const MOST: usize = 320 << 20;
+const MOST: usize = 240 << 20;
 /// An image that had to be waited for comes in over its empty tile.
 const APPEAR: Duration = Duration::from_millis(220);
 /// Images decoded at the same time.

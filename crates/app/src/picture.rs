@@ -27,6 +27,8 @@ struct Still {
     asked: Instant,
     /// When its image was there. Until then the one before stays.
     born: Option<Instant>,
+    /// When it started to go, because the image of the next one is late. It does not come back.
+    left: Option<Instant>,
 }
 
 impl Still {
@@ -52,7 +54,7 @@ impl Picture {
         if self.stills.len() > 2 {
             self.stills.remove(1);
         }
-        self.stills.push(Still { title, art, side, asked: Instant::now(), born: None });
+        self.stills.push(Still { title, art, side, asked: Instant::now(), born: None, left: None });
     }
 
     /// The library was read again: see `State::renumber`.
@@ -70,12 +72,20 @@ impl Picture {
                 still.born = Some(now);
             }
         }
-        let covers = |s: &Still| s.born.map_or(since(s.asked) >= PATIENCE + FADE, |born| since(born) >= FADE);
-        if let Some(covered) = self.stills.iter().rposition(covers) {
+        // One that does not come leaves black behind the one it replaces.
+        if self.stills.last().is_some_and(|s| s.born.is_none() && since(s.asked) >= PATIENCE) {
+            for still in self.stills.iter_mut().filter(|s| s.born.is_some()) {
+                still.left.get_or_insert(now);
+            }
+        }
+        let over = |at: Option<Instant>, time| at.is_some_and(|at| since(at) >= time);
+        if let Some(covered) = self.stills.iter().rposition(|s| s.left.is_none() && over(s.born, FADE)) {
             self.stills.drain(..covered);
         }
-        let slides = |s: &Still| s.born.is_some_and(|born| since(born) < SLIDE);
-        !reduced && self.stills.last().is_some_and(slides) || self.stills.len() > 1
+        self.stills.retain(|s| !over(s.left, FADE));
+        // It fades in even when nothing slides.
+        let time = if reduced { FADE } else { SLIDE };
+        self.stills.last().is_some_and(|s| s.born.is_some() && !over(s.born, time)) || self.stills.len() > 1
     }
 
     /// `films` are the pictures of the film and their opacity, the last one on top.
@@ -89,15 +99,11 @@ impl Picture {
     ) -> impl IntoElement + use<> {
         // Behind a film that covers it, a still could only show as a line at the edge.
         let covered = films.iter().any(|(_, opacity)| *opacity >= 1.);
-        // One that does not come leaves black behind the one it replaces.
-        let late = self.stills.last().filter(|s| s.born.is_none()).map_or(0., |s| {
-            let waited = since(s.asked).saturating_sub(PATIENCE).as_secs_f32();
-            (waited / FADE.as_secs_f32()).min(1.)
-        });
         let layers = self.stills.iter().filter(|_| !covered).filter_map(|still| {
             let image = still.image(window, cx)?;
             let age = still.born.map_or(0., |born| since(born).as_secs_f32());
-            let opacity = (age / FADE.as_secs_f32()).clamp(0., 1.) * (1. - late);
+            let gone = still.left.map_or(0., |left| since(left).as_secs_f32());
+            let opacity = (age / FADE.as_secs_f32()).min(1.) * (1. - gone / FADE.as_secs_f32()).max(0.);
             let slide = if reduced { 0. } else { 1. - ease_out(age / SLIDE.as_secs_f32()) };
             let (dx, grow, radius) = (still.side * 34. * slide, 1. + 0.05 * slide, b.r);
             // Where the spring is, not where the layout rounds it.

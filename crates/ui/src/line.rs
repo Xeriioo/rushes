@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gpui::{
-    App, Global, Hsla, IntoElement, Pixels, Point, SharedString, Styled, TextAlign, TextRun, TruncateFrom, Window,
-    canvas, font, px,
+    App, FontWeight, Global, Hsla, IntoElement, Pixels, Point, SharedString, Styled, TextAlign, TextRun, TruncateFrom,
+    Window, canvas, font, px,
 };
 
 use crate::theme::{MONO, SANS};
@@ -110,36 +110,36 @@ fn shaped(
     Some(line)
 }
 
-/// Reads the fonts before they are needed: the first text in a face takes ten milliseconds or more, and it would be in
-/// the middle of the motion that opens a page.
-pub fn warm(window: &Window) {
-    use gpui::FontWeight;
+const FACES: [(&str, FontWeight); 8] = [
+    (SANS, FontWeight::NORMAL),
+    (SANS, FontWeight::MEDIUM),
+    (SANS, FontWeight::SEMIBOLD),
+    (MONO, FontWeight::NORMAL),
+    (MONO, FontWeight::MEDIUM),
+    ("Geist T18", FontWeight::SEMIBOLD),
+    ("Geist T25", FontWeight::SEMIBOLD),
+    ("Geist T35", FontWeight::SEMIBOLD),
+];
+
+/// Reads the font number `k` before it is needed: the first text in a face takes ten milliseconds or more, and it would
+/// be in the middle of the motion that opens a page. Returns whether there was one.
+pub fn warm(k: usize, window: &Window) -> bool {
+    let Some((family, weight)) = FACES.get(k).copied() else { return false };
     let text = SharedString::from("Aàbcçdeéèêfghijklmnoôpqrstuùvwxyz ÀÉBCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 ,.:’·×");
-    let faces = [
-        (SANS, FontWeight::NORMAL),
-        (SANS, FontWeight::MEDIUM),
-        (SANS, FontWeight::SEMIBOLD),
-        (MONO, FontWeight::NORMAL),
-        (MONO, FontWeight::MEDIUM),
-        ("Geist T18", FontWeight::SEMIBOLD),
-        ("Geist T25", FontWeight::SEMIBOLD),
-        ("Geist T35", FontWeight::SEMIBOLD),
-    ];
-    for (family, weight) in faces {
-        let mut font = font(family);
-        font.weight = weight;
-        let run = TextRun {
-            len: text.len(),
-            font,
-            color: gpui::black(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let since = std::time::Instant::now();
-        window.text_system().shape_line(text.clone(), px(16.), &[run], None);
-        log::debug!("{family} read in {:?}", since.elapsed());
-    }
+    let mut font = font(family);
+    font.weight = weight;
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let since = std::time::Instant::now();
+    window.text_system().shape_line(text, px(16.), &[run], None);
+    log::debug!("{family} read in {:?}", since.elapsed());
+    true
 }
 
 /// To be called once per frame, while building it.
