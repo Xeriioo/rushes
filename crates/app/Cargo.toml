@@ -9,8 +9,10 @@ description = "Films and series, from Silo and from this PC"
 [dependencies]
 artwork.workspace = true
 ashpd.workspace = true
+async-io.workspace = true
 env_logger.workspace = true
 flume.workspace = true
+futures-lite.workspace = true
 gilrs.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true

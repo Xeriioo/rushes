@@ -29,6 +29,29 @@ pub enum Change {
     Mark(Mark),
     /// Requests, new episodes.
     News,
+    /// Same, and what the server says of it.
+    Told(Notice),
+}
+
+/// Something the profile waited for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Notice {
+    /// `request.fulfilled`, `episode.available` and others.
+    pub r#type: String,
+    /// The film or the series, once it is in the catalog.
+    pub series_id: Option<String>,
+    pub series_title: Option<String>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub episode_title: Option<String>,
+    pub reason_flags: Reason,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Reason {
+    pub title: Option<String>,
 }
 
 /// The marks that changed, and only those.
@@ -156,7 +179,10 @@ async fn connection(client: &Client, tell: &mut impl FnMut(Change) -> bool) -> R
                 Ok(mark) if mark.in_watchlist.or(mark.is_favorite).or(mark.played).is_some() => Change::Mark(mark),
                 _ => Change::Progress,
             },
-            ("event", "notifications") => Change::News,
+            ("event", "notifications") => match serde_json::from_value::<Notice>(frame.data) {
+                Ok(notice) if !notice.r#type.is_empty() => Change::Told(notice),
+                _ => Change::News,
+            },
             _ => continue,
         };
         if !tell(change) {

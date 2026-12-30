@@ -334,6 +334,14 @@ impl Screen {
                         },
                         cx,
                     ),
+                    self.toggle(
+                        tr("Prévenir des arrivées et des nouveaux épisodes", "Notify of arrivals and new episodes"),
+                        s.notify,
+                        |s, on| {
+                            s.notify = on > 0;
+                        },
+                        cx,
+                    ),
                     line(
                         tr("Épisode suivant", "Next episode"),
                         self.choice("next", next, at, |s, k| s.next = NEXT[k.min(2)], cx),

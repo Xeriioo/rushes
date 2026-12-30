@@ -502,6 +502,7 @@ fn every_setting_does_something(cx: &mut TestAppContext) {
     w.click("section-0");
     w.toggles("Reprendre là où je me suis arrêté", |s| s.resume);
     w.toggles("Passer les génériques de début", |s| s.skip_intros);
+    w.toggles("Prévenir des arrivées et des nouveaux épisodes", |s| s.notify);
     w.choices("next", 3, |s| s.next);
     w.choices("quality", 4, |s| s.quality.clone());
     w.toggles("Animer l’image sur l’accueil", |s| s.animate);

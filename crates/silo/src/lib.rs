@@ -6,7 +6,7 @@ mod catalog;
 mod client;
 pub mod downloads;
 mod error;
-mod events;
+pub mod events;
 mod marks;
 pub mod playback;
 pub mod requests;

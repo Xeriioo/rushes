@@ -13,6 +13,7 @@ use library::sync;
 use library::{Art, Db, Library, Remote};
 use serde::{Deserialize, Serialize};
 use silo::downloads::Device;
+use silo::events::Notice;
 use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
 use silo::types::{CalendarEvent, EffectiveSettingValue, MediaRequest};
 use silo::{Change, Client, Proof, Tokens, Url};
@@ -57,6 +58,8 @@ pub enum News {
     Habits(Instant, Vec<EffectiveSettingValue>),
     /// The copies on their way.
     Kept(Vec<Kept>),
+    /// Something the profile waited for is there.
+    Told(Notice),
     /// The video files of this PC.
     Files(Vec<pc::Video>),
     Scanning(bool),
@@ -608,6 +611,10 @@ async fn serve(
                 }
             }
             Change::News => stale.news = true,
+            Change::Told(notice) => {
+                stale.news = true;
+                news.send(News::Told(notice));
+            }
         };
         note(first);
         if !at_once {

@@ -5409,8 +5409,10 @@ version = "0.1.0"
 dependencies = [
  "artwork",
  "ashpd 0.14.3",
+ "async-io",
  "env_logger",
  "flume",
+ "futures-lite",
  "gilrs",
  "gpui",
  "gpui_platform",

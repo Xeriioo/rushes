@@ -38,13 +38,15 @@ use gpui::{
 };
 use library::model::Sort;
 use library::{Art, Library};
+use silo::events::Notice;
 use ui::anim::Entrance;
 use ui::input::Changed;
 use ui::{TextField, theme};
 
 use crate::backend::{Backend, Content, News, Told};
+use crate::data;
 use crate::data::Home;
-use crate::desktop::Desktop;
+use crate::desktop::{self, Desktop};
 use crate::engine;
 use crate::files::Ask;
 use crate::i18n::tr;
@@ -365,6 +367,7 @@ impl Screen {
                 cx.notify();
             }
             News::Opened(file) => self.play_file(&file, window, cx),
+            News::Told(notice) => self.announce(notice, window, cx),
             News::Unopened => {
                 self.preview.ahead = None;
                 if let Some(step) = self.hello.ended.filter(|_| self.playing.is_none()) {
@@ -425,6 +428,27 @@ impl Screen {
             self.state.sx = layout::row_follow(self.state.sx, k, count, self.motion.frame);
         }
         self.changed(cx);
+    }
+
+    /// The desktop says what came. A click leads to it.
+    fn announce(&self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
+        let id = notice.series_id.clone();
+        let known = id.as_ref().and_then(|id| self.library.on_silo(id)).map(|k| self.library.titles[k].title.clone());
+        let Some((title, body)) = data::notice(&notice, known).filter(|_| self.settings.notify) else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let clicked = cx.background_executor().spawn(async move { desktop::announce(&title, &body).await }).await;
+            let Some(id) = id.filter(|_| clicked) else { return };
+            _ = this.update_in(cx, |this, window, cx| {
+                window.activate_window();
+                // A film that plays is not left for the page of another.
+                if matches!(this.state.view, View::Home | View::Title)
+                    && let Some(title) = this.library.on_silo(&id)
+                {
+                    this.open_title(title, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The state changed: everything it decides follows.

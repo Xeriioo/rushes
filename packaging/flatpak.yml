@@ -20,6 +20,7 @@ finish-args:
   # The folders of films. Read only: the app never changes a file of the user.
   - --filesystem=host:ro
   - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
 
 cleanup:
   - /include

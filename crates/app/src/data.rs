@@ -3,6 +3,7 @@
 use library::model::Sort;
 use library::sheet::{Facts, Job};
 use library::{Art, Kind, Library, Remote, Title, sync};
+use silo::events::Notice;
 use silo::types::{CalendarEvent, MediaRequest};
 
 use crate::i18n::{length, tr};
@@ -521,4 +522,38 @@ pub fn ends(minutes: f32) -> String {
 fn local_time(plus_seconds: f32) -> (i8, i8) {
     let then = jiff::Zoned::now().saturating_add(jiff::SignedDuration::from_secs(plus_seconds as i64));
     (then.hour(), then.minute())
+}
+
+/// What the desktop says of something that came: a title and a line. None for what the app has no words for.
+pub fn notice(notice: &Notice, known: Option<String>) -> Option<(String, String)> {
+    let title = known.or_else(|| notice.reason_flags.title.clone()).or_else(|| notice.series_title.clone())?;
+    let line = match notice.r#type.as_str() {
+        "request.fulfilled" | "watchlist.available" => tr("À voir maintenant", "Ready to watch").to_owned(),
+        "request.approved" => tr("Demande acceptée", "Request approved").to_owned(),
+        "request.declined" => tr("Demande refusée", "Request declined").to_owned(),
+        "episode.available" => {
+            let (season, number) = (notice.season_number?, notice.episode_number?);
+            let place = format!("{} {season}, {} {number}", tr("Saison", "Season"), tr("épisode", "episode"));
+            match notice.episode_title.as_deref().filter(|name| !name.is_empty()) {
+                Some(name) => format!("{place}, {name}"),
+                None => place,
+            }
+        }
+        _ => return None,
+    };
+    Some((title, line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_came_is_said_in_words() {
+        let mut came = Notice { r#type: "episode.available".into(), ..Default::default() };
+        (came.series_title, came.season_number, came.episode_number) = (Some("Phare".into()), Some(2), Some(3));
+        assert_eq!(notice(&came, None).unwrap(), ("Phare".into(), "Saison 2, épisode 3".into()));
+        came.r#type = "webhook.auto_disabled".into();
+        assert_eq!(notice(&came, None), None);
+    }
 }
