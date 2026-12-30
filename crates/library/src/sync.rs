@@ -64,10 +64,22 @@ pub async fn catalog(client: &Client, db: &Db, shown: impl Fn()) -> Result<()> {
     Ok(())
 }
 
-/// The titles added since the last listing: the first page is enough most of the time.
+/// The titles added since the last listing: the first page is enough most of the time. When it holds them all, it also
+/// tells what is gone.
 pub async fn latest(client: &Client, db: &Db) -> Result<()> {
-    for name in ["movie", "series"] {
-        db.put_cards(&client.catalog(name, None).await?.items, 0)?;
+    for (name, kind) in [("movie", Kind::Film), ("series", Kind::Series)] {
+        let page = client.catalog(name, None).await?;
+        if page.next().is_some() {
+            db.put_cards(&page.items, 0)?;
+            continue;
+        }
+        let round = db.note::<i64>(ROUND)?.unwrap_or(0) + 1;
+        db.set_note(ROUND, &round)?;
+        db.put_cards(&page.items, round)?;
+        let gone = db.sweep(kind, round)?;
+        if gone > 0 {
+            log::info!("{gone} titles are no longer on the server");
+        }
     }
     Ok(())
 }

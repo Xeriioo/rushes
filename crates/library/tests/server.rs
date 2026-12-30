@@ -48,6 +48,22 @@ async fn work_started_for_a_profile_stays_with_it() {
 }
 
 #[tokio::test]
+async fn a_title_deleted_from_the_server_leaves_with_the_next_reading() {
+    let mock = Mock::start(Options::default()).unwrap();
+    let client = signed_in(&mock).await.acting_as(proof(OPEN));
+    let db = Db::in_memory().unwrap();
+    sync::catalog(&client, &db, || {}).await.unwrap();
+    let mut film = client.catalog("movie", None).await.unwrap().items.remove(0);
+    film.content_id = "deleted-since".into();
+    let round = db.note::<i64>("round").unwrap().unwrap();
+    db.put_cards(&[film], round).unwrap();
+
+    sync::latest(&client, &db).await.unwrap();
+    // The full listing finds nothing left to take away.
+    assert_eq!(db.sweep(library::Kind::Film, round + 1).unwrap(), 0);
+}
+
+#[tokio::test]
 async fn marks_made_elsewhere_arrive() {
     let mock = Mock::start(Options::default()).unwrap();
     let client = signed_in(&mock).await.acting_as(proof(OPEN));
