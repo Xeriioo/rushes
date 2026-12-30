@@ -1917,7 +1917,7 @@ impl From<RenderImageParams> for AtlasKey {
 }
 
 #[expect(missing_docs)]
-pub trait PlatformAtlas {
+pub trait PlatformAtlas: Send + Sync {
     /// The builder runs with the atlas locked and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
@@ -1925,6 +1925,12 @@ pub trait PlatformAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
+
+    /// Uploads an image ahead of the first time it is painted. Meant for a background thread: the atlas is never locked
+    /// while bytes are copied. Without it, painting uploads the image in the middle of a frame.
+    fn prepare(&self, _key: AtlasKey, _size: Size<DevicePixels>, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
 
@@ -2025,6 +2031,17 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
                 entry.insert(tile);
                 Ok(Some(tile))
+            }
+        }
+    }
+
+    /// Names a tile that is already in the backend. Gives it back when the key has one.
+    pub fn insert_ready(&mut self, key: AtlasKey, tile: AtlasTile) -> Option<AtlasTile> {
+        match self.tiles_by_key.entry(key) {
+            Entry::Occupied(_) => Some(tile),
+            Entry::Vacant(entry) => {
+                entry.insert(tile);
+                None
             }
         }
     }

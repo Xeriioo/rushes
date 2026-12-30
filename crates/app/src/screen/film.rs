@@ -450,7 +450,7 @@ impl Playing {
     pub fn picture(&self) -> Option<(stage::Picture, f32)> {
         let shown = self.shown?;
         let picture = self.engine.as_ref()?.film()?.picture().filter(|p| p.sequence() > self.before)?;
-        Some((picture, (shown.elapsed().as_secs_f32() / FADE.as_secs_f32()).min(1.)))
+        Some((picture, (ui::anim::since(shown).as_secs_f32() / FADE.as_secs_f32()).min(1.)))
     }
 
     pub fn tracks_of(&self, kind: TrackKind) -> impl Iterator<Item = &Track> {
@@ -513,7 +513,7 @@ impl Flight {
     }
 
     pub fn opacity(&self) -> f32 {
-        self.landing.map_or(1., |since| 1. - (since.elapsed().as_secs_f32() / LAND.as_secs_f32()).min(1.))
+        self.landing.map_or(1., |since| 1. - (ui::anim::since(since).as_secs_f32() / LAND.as_secs_f32()).min(1.))
     }
 }
 

@@ -39,7 +39,7 @@ impl Screen {
             let aspect = size.width.0 as f32 / size.height.0.max(1) as f32;
             // Same weight for a long line and for a square mark.
             let width = (LOGO_AREA * aspect).sqrt().max(300.).min(LOGO_HEIGHT * aspect).min(400.);
-            div().w(px(width)).h(px(width / aspect)).child(art::cover(Some(image), 0., &theme(cx)))
+            div().w(px(width)).h(px(width / aspect)).child(art::bare(image, 0.))
         });
         let title = match logo {
             Some(logo) => logo,

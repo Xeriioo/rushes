@@ -393,7 +393,7 @@ impl Screen {
         }
         let (slide, seen) = match p.turned {
             Some((since, further)) if !cx.reduce_motion() => {
-                let t = ease_out(since.elapsed().as_secs_f32() / TURN.as_secs_f32());
+                let t = ease_out(ui::anim::since(since).as_secs_f32() / TURN.as_secs_f32());
                 if t < 1. {
                     window.request_animation_frame();
                 }

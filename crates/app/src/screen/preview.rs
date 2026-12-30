@@ -91,7 +91,7 @@ impl Preview {
     pub fn picture(&self) -> Option<(stage::Picture, f32)> {
         let shown = self.shown?;
         let picture = self.engine.as_ref()?.film()?.picture()?;
-        Some((picture, (shown.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.)))
+        Some((picture, (ui::anim::since(shown).as_secs_f32() / film::FADE.as_secs_f32()).min(1.)))
     }
 
     pub fn fading(&self) -> bool {

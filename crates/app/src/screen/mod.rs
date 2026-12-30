@@ -1266,7 +1266,7 @@ impl Render for Screen {
                 self.page.play = false;
             }
         }
-        let moving = self.motion.step(&self.state, now, reduced) | self.picture.step(reduced);
+        let moving = self.motion.step(&self.state, now, reduced) | self.picture.step(reduced, window, cx);
         let moving = moving | self.step_film(reduced, cx) | self.preview.fading();
         let shown = [self.asks.entered, self.find.entered, self.settings_page.entered];
         let still = self.title_in.done(600)
@@ -1285,7 +1285,7 @@ impl Render for Screen {
         let film = film.or_else(|| self.preview.picture());
         // Under a film that comes in, the last picture stays whole. Over a still, it goes.
         let last = self.leaving.as_ref().map(|(picture, since)| {
-            let gone = (since.elapsed().as_secs_f32() / film::FADE.as_secs_f32()).min(1.);
+            let gone = (ui::anim::since(*since).as_secs_f32() / film::FADE.as_secs_f32()).min(1.);
             (picture.clone(), if film.is_some() { 1. } else { 1. - gone })
         });
         let films: Vec<_> = last.into_iter().chain(film).collect();

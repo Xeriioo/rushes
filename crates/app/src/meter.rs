@@ -37,9 +37,11 @@ struct Rhythm {
     last: Option<Instant>,
     gaps: Vec<f32>,
     late: usize,
+    /// Of the last frame, without what the renderer does.
+    work: f32,
 }
 
-static RHYTHM: Mutex<Rhythm> = Mutex::new(Rhythm { last: None, gaps: Vec::new(), late: 0 });
+static RHYTHM: Mutex<Rhythm> = Mutex::new(Rhythm { last: None, gaps: Vec::new(), late: 0, work: 0. });
 
 /// At the start of a frame. `moves`: another one was asked for by a motion.
 fn beat(started: Instant, moves: bool) {
@@ -52,8 +54,9 @@ fn beat(started: Instant, moves: bool) {
         if sorted.len() > 8 && gap > usual * 1.6 {
             r.late += 1;
             println!(
-                "late: {gap:.1} ms instead of {usual:.1}, at {:.2} s",
-                START.get_or_init(Instant::now).elapsed().as_secs_f32()
+                "late: {gap:.1} ms instead of {usual:.1}, at {:.2} s, after {:.1} ms of work",
+                START.get_or_init(Instant::now).elapsed().as_secs_f32(),
+                r.work
             );
         }
         r.gaps.push(gap);
@@ -95,6 +98,8 @@ pub fn probe(started: Instant, filled: bool, moves: bool) -> Option<AnyElement> 
 }
 
 fn record(parts: Parts) {
+    RHYTHM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).work =
+        parts.iter().sum::<Duration>().as_secs_f32() * 1000.;
     let mut frames = FRAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     frames.push(parts);
     if frames.len() == BATCH {

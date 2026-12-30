@@ -749,7 +749,7 @@ impl Screen {
                         .when(image.is_none(), |d| {
                             d.rounded(px(12.)).bg(t.tile).section().text_color(t.muted).child(letter)
                         })
-                        .when_some(image, |d, image| d.child(art::cover(Some(image), 12., &t))),
+                        .when_some(image, |d, image| d.child(art::bare(image, 12.))),
                 ),
             )
             .child(div().ml(px(16.)).flex_1().medium(17.).text_color(t.fg).truncate().child(profile.name.clone()))

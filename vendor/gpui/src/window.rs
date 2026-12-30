@@ -1242,6 +1242,22 @@ struct InactiveTextureGroup {
     inactive_keys: Vec<RenderImageParams>,
 }
 
+/// See [`Window::image_uploader`].
+#[derive(Clone)]
+pub struct ImageUploader(Arc<dyn PlatformAtlas>);
+
+impl ImageUploader {
+    /// Sends the first frame of an image to the GPU. It takes a while: not for the UI thread.
+    pub fn upload(&self, image: &RenderImage) -> Result<()> {
+        let params = RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        };
+        let bytes = image.as_bytes(0).context("an image without a frame")?;
+        self.0.prepare(AtlasKey::from(params), image.size(0), bytes)
+    }
+}
+
 struct WindowImageAtlasCache {
     frame_counter: u64,
     max_inactive_bytes: usize,
@@ -6167,6 +6183,22 @@ impl Window {
             opacity,
             dma_buf,
         });
+    }
+
+    /// What uploads images from another thread, before they are painted.
+    pub fn image_uploader(&self) -> ImageUploader {
+        ImageUploader(self.sprite_atlas.clone())
+    }
+
+    /// How many bytes of images that are not on screen stay on the GPU. `usize::MAX` leaves it to the caller, who then
+    /// has to call [`Window::drop_image`].
+    pub fn set_inactive_image_bytes(&mut self, bytes: usize) {
+        self.image_atlas_cache.max_inactive_bytes = bytes;
+    }
+
+    /// Paints what `f` paints with this much of its opacity.
+    pub fn with_opacity<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_element_opacity(Some(opacity), f)
     }
 
     /// Removes an image from the sprite atlas.

@@ -36,6 +36,11 @@ impl<K: Hash + Eq + Clone, V> Shelf<K, V> {
         Some(old.value)
     }
 
+    /// What does not fit any more leaves at the end of the frame.
+    pub fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+    }
+
     /// Ends the frame and returns what has to be freed to fit the budget.
     pub fn end_frame(&mut self) -> Vec<V> {
         let frame = self.frame;

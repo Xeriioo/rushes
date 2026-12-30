@@ -165,7 +165,7 @@ impl Timeline {
 
     /// The line itself. `share` is how much was watched, `marks` are where the chapters start.
     pub fn line(&self, b: Box2, share: f32, marks: Vec<f32>, reduced: bool) -> impl IntoElement + Styled + use<> {
-        let grown = self.born.elapsed().as_secs_f32() / GROW.as_secs_f32();
+        let grown = ui::anim::since(self.born).as_secs_f32() / GROW.as_secs_f32();
         let grown = if reduced { 1. } else { 1. - (1. - grown.min(1.)).powi(3) };
         let (share, amount) = (self.held.unwrap_or(share).clamp(0., 1.), self.amount.get());
         let (at, bend) = (self.at.get(), self.bend.get());

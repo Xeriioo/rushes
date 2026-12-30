@@ -1,24 +1,40 @@
 //! The picture behind everything: stills that replace each other, and the film over them.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{App, Bounds, Pixels, Window, canvas, div, linear_color_stop, linear_gradient, point, px, rgb, rgba, size};
+use gpui::{
+    App, Bounds, Pixels, RenderImage, Window, canvas, div, linear_color_stop, linear_gradient, point, px, rgb, rgba,
+    size,
+};
 use library::Art;
-use ui::anim::ease_out;
+use ui::anim::{self, ease_out, since};
 use ui::art;
 
 use crate::layout::Box2;
 
 const FADE: Duration = Duration::from_millis(420);
 const SLIDE: Duration = Duration::from_millis(900);
+/// The still before does not stay longer than this under the name of another title.
+const PATIENCE: Duration = Duration::from_millis(600);
 
 struct Still {
     title: usize,
     art: Option<Art>,
     /// -1 when it comes from the left, 1 from the right.
     side: f32,
-    born: Instant,
+    asked: Instant,
+    /// When its image was there. Until then the one before stays.
+    born: Option<Instant>,
+}
+
+impl Still {
+    /// Asked at the size of the window: a picture that moves must not be decoded again.
+    fn image(&self, window: &Window, cx: &App) -> Option<Arc<RenderImage>> {
+        let view = window.viewport_size();
+        art::get(self.art.as_ref()?, view.width.into(), view.height.into(), window, cx)
+    }
 }
 
 /// The stills on screen, the last one on top.
@@ -36,9 +52,7 @@ impl Picture {
         if self.stills.len() > 2 {
             self.stills.remove(1);
         }
-        let first = self.stills.is_empty();
-        let born = if first { Instant::now() - SLIDE } else { Instant::now() };
-        self.stills.push(Still { title, art, side, born });
+        self.stills.push(Still { title, art, side, asked: Instant::now(), born: None });
     }
 
     /// The library was read again: see `State::renumber`.
@@ -49,11 +63,19 @@ impl Picture {
     }
 
     /// Forgets the stills that are covered. Returns whether something still moves.
-    pub fn step(&mut self, reduced: bool) -> bool {
-        if let Some(covered) = self.stills.iter().rposition(|s| s.born.elapsed() >= FADE) {
+    pub fn step(&mut self, reduced: bool, window: &Window, cx: &App) -> bool {
+        let now = anim::now(cx);
+        for still in self.stills.iter_mut().filter(|s| s.born.is_none()) {
+            if still.image(window, cx).is_some() {
+                still.born = Some(now);
+            }
+        }
+        let covers = |s: &Still| s.born.map_or(since(s.asked) >= PATIENCE + FADE, |born| since(born) >= FADE);
+        if let Some(covered) = self.stills.iter().rposition(covers) {
             self.stills.drain(..covered);
         }
-        !reduced && self.stills.last().is_some_and(|s| s.born.elapsed() < SLIDE) || self.stills.len() > 1
+        let slides = |s: &Still| s.born.is_some_and(|born| since(born) < SLIDE);
+        !reduced && self.stills.last().is_some_and(slides) || self.stills.len() > 1
     }
 
     /// `films` are the pictures of the film and their opacity, the last one on top.
@@ -67,13 +89,16 @@ impl Picture {
     ) -> impl IntoElement + use<> {
         // Behind a film that covers it, a still could only show as a line at the edge.
         let covered = films.iter().any(|(_, opacity)| *opacity >= 1.);
+        // One that does not come leaves black behind the one it replaces.
+        let late = self.stills.last().filter(|s| s.born.is_none()).map_or(0., |s| {
+            let waited = since(s.asked).saturating_sub(PATIENCE).as_secs_f32();
+            (waited / FADE.as_secs_f32()).min(1.)
+        });
         let layers = self.stills.iter().filter(|_| !covered).filter_map(|still| {
-            // Asked at the size of the window: a picture that moves must not be decoded again.
-            let view = window.viewport_size();
-            let image = art::get(still.art.as_ref()?, view.width.into(), view.height.into(), window, cx)?;
-            let since = still.born.elapsed().as_secs_f32();
-            let opacity = (since / FADE.as_secs_f32()).clamp(0., 1.);
-            let slide = if reduced { 0. } else { 1. - ease_out(since / SLIDE.as_secs_f32()) };
+            let image = still.image(window, cx)?;
+            let age = still.born.map_or(0., |born| since(born).as_secs_f32());
+            let opacity = (age / FADE.as_secs_f32()).clamp(0., 1.) * (1. - late);
+            let slide = if reduced { 0. } else { 1. - ease_out(age / SLIDE.as_secs_f32()) };
             let (dx, grow, radius) = (still.side * 34. * slide, 1. + 0.05 * slide, b.r);
             // Where the spring is, not where the layout rounds it.
             let bounds = Bounds::new(point(px(b.x), px(b.y)), size(px(b.w), px(b.h)));

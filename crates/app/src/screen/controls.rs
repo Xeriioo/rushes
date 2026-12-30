@@ -425,7 +425,7 @@ impl Screen {
                     .w(px(w))
                     .h(px(h))
                     .opacity(frame.opacity)
-                    .child(art::cover(Some(image), 12. * frame.scale, &ui::Theme::dark())),
+                    .child(art::instant(image, 12. * frame.scale)),
             );
         }
         let chapter = p.chapter_at(seconds).filter(|_| p.chapters.len() > 1);
@@ -516,7 +516,7 @@ impl Screen {
                 .w(px(w.max(1.)))
                 .h(px(h.max(1.)))
                 .opacity(flight.opacity())
-                .child(art::cover(Some(image), r.max(0.), &ui::Theme::dark())),
+                .child(art::instant(image, r)),
         )
     }
 }
