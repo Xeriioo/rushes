@@ -674,11 +674,11 @@ fn lefts(sql: &Connection) -> Result<HashMap<String, (f32, Option<Next>)>> {
     let mut current = sql.prepare("SELECT title, episode, season, number, position, duration FROM resume")?;
     let mut rows = current.query([])?;
     while let Some(row) = rows.next()? {
+        let (at, of): (f64, f64) = (row.get(4)?, row.get(5)?);
         let next = match (row.get(1)?, row.get(2)?, row.get(3)?) {
-            (Some(id), Some(season), Some(number)) => Some(Next { id, season, number }),
+            (Some(id), Some(season), Some(number)) => Some(Next { id, season, number, minutes: (of / 60.) as f32 }),
             _ => None,
         };
-        let (at, of) = (row.get(4)?, row.get(5)?);
         left.insert(row.get(0)?, (if begun(at, of) { share(at, of) as f32 } else { 0. }, next));
     }
     Ok(left)

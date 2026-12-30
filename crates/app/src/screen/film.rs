@@ -642,7 +642,7 @@ impl Screen {
                 file: self.library.files.get(&next.id).cloned(),
                 title: t.title.clone(),
                 episode: Some((next.season, next.number)),
-                minutes: t.minutes,
+                minutes: if next.minutes > 0. { next.minutes } else { t.minutes },
             });
         }
         let sheet = Some(&self.page.sheet).filter(|s| s.id == t.id)?;

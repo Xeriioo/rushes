@@ -23,6 +23,8 @@ const AWAY: Duration = Duration::from_secs(30);
 const SPARE: Duration = Duration::from_secs(60);
 /// Where a film that was never started is shown from: its first minutes are logos on black.
 const INSIDE: f32 = 0.1;
+/// The same in seconds, when nobody says how long it is.
+const PAST_LOGOS: f64 = 90.;
 /// The page of a title shows a picture a little wider than the window.
 const MARGIN: f32 = 100.;
 
@@ -134,12 +136,13 @@ impl Screen {
         if !self.playable(title) {
             return None;
         }
-        let film::What { id, file, .. } = self.what(self.state.current)?;
+        let film::What { id, file, minutes, .. } = self.what(self.state.current)?;
         let source = file.map_or_else(|| Source::Silo(id.clone()), Source::File);
         if matches!(&source, Source::Silo(id) if self.preview.converted.contains(id)) {
             return None;
         }
-        Some((title.id.clone(), source, f64::from(share * title.minutes) * 60.))
+        let from = if minutes > 0. { f64::from(share * minutes) * 60. } else { PAST_LOGOS };
+        Some((title.id.clone(), source, from))
     }
 
     /// Follows the title in the picture.

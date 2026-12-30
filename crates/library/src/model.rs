@@ -108,6 +108,8 @@ pub struct Next {
     pub id: String,
     pub season: u32,
     pub number: u32,
+    /// 0 when nobody said.
+    pub minutes: f32,
 }
 
 impl Title {
