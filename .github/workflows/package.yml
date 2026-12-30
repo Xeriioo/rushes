@@ -57,8 +57,17 @@ jobs:
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
       options: --privileged
+      volumes:
+        - /usr/local/lib/android:/spare/android
+        - /usr/share/dotnet:/spare/dotnet
+        - /opt/hostedtoolcache:/spare/tools
     timeout-minutes: 90
     steps:
+      - name: Room on the disk
+        run: |
+          # The SDKs of the runner are of no use here, and the build does not fit next to them.
+          rm -rf /spare/android/* /spare/dotnet/* /spare/tools/*
+          df -h .
       - uses: actions/checkout@v7
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
