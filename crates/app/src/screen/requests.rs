@@ -21,7 +21,7 @@ use super::Screen;
 use crate::asked::{Leave, Mark, Request, Stage};
 use crate::backend::Account;
 use crate::i18n::{count, tr};
-use crate::layout::{self, ASIDE_W, ASK_H, ASK_HEAD, ASK_PITCH, ASK_TOP, ASK_W, Asks, Frame, LEFT, RIGHT};
+use crate::layout::{self, ASK_H, ASK_HEAD, ASK_PITCH, ASK_TOP, ASK_W, Asks, Frame, LEFT, RIGHT};
 use crate::state::Page as Open;
 
 /// The server is asked once the user stops typing, or stops on a title.
@@ -586,12 +586,14 @@ impl Screen {
             }
             _ => tr("Demandes", "Requests").to_owned(),
         };
-        let field = FIELD_W.min(wide - 170.).max(150.);
+        // Above few posters, the heading takes the room there is before the column.
+        let head_w = if columns < 3 { f.content() - layout::aside_w(f) - 35. } else { wide };
+        let field = FIELD_W.min(head_w - 170.).max(150.);
         let head = div()
             .absolute()
             .left(px(LEFT))
             .top(px(26.))
-            .w(px(wide))
+            .w(px(head_w))
             .h(px(40.))
             .flex()
             .items_center()
@@ -616,13 +618,14 @@ impl Screen {
         let below = |x: f32, w: f32| {
             div().absolute().left(px(x)).top(px(ASK_HEAD)).w(px(w)).h(px(f.h - ASK_HEAD)).overflow_hidden()
         };
-        let aside = f.w - RIGHT - ASIDE_W;
+        let aside_w = layout::aside_w(f);
+        let aside = f.w - RIGHT - aside_w;
         let tall = page.tall.clone();
         let column = div()
             .absolute()
             .left(px(10.))
             .top(px(ASK_TOP - ASK_HEAD - self.motion.aside_scroll()))
-            .w(px(ASIDE_W))
+            .w(px(aside_w))
             .flex()
             .flex_col()
             .on_children_prepainted(move |parts, _, _| {
@@ -636,7 +639,7 @@ impl Screen {
             .opacity(opacity)
             .child(below(LEFT - 10., wide + 20.).children(posters))
             .child(head)
-            .child(below(aside - 10., ASIDE_W + 20.).child(column))
+            .child(below(aside - 10., aside_w + 20.).child(column))
             .into_any_element()
     }
 
@@ -937,7 +940,7 @@ impl Screen {
                 .body(15.)
                 .line_height(px(22.5))
                 .text_color(t.fg)
-                .child(Paragraph::new(overview, ASIDE_W));
+                .child(Paragraph::new(overview, layout::aside_w(self.motion.frame)));
             lines.push(overview.into_any_element());
         }
         let state = detail.map_or(&one.request, |d| &d.request);

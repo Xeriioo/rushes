@@ -689,11 +689,16 @@ pub const ASK_PITCH: (f32, f32) = (169., 290.);
 /// Top of the first line of posters, and what stays above it when the page scrolls.
 pub const ASK_TOP: f32 = 92.;
 pub const ASK_HEAD: f32 = 74.;
-pub const ASIDE_W: f32 = 420.;
+const ASIDE_W: f32 = 420.;
+
+/// Width of the column. A small window leaves room for two posters next to it.
+pub fn aside_w(f: Frame) -> f32 {
+    (f.content() * 0.34).clamp(250., ASIDE_W)
+}
 
 /// Columns of the requests.
 pub fn ask_columns(f: Frame) -> usize {
-    let (gap, side) = (ASK_PITCH.0 - ASK_W, 35. + ASIDE_W);
+    let (gap, side) = (ASK_PITCH.0 - ASK_W, 35. + aside_w(f));
     (((f.content() - side + gap) / ASK_PITCH.0) as usize).max(1)
 }
 

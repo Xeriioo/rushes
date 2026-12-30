@@ -196,14 +196,19 @@ impl State {
         self.hot = None;
         self.trail.clear();
         self.idle = false;
+        if !self.open {
+            // The picture is again the one of the poster that stands out.
+            self.focus(self.focus);
+        }
     }
 
     /// The library was read again: titles have new numbers. `to` says which, or None for one that is gone.
     pub fn renumber(&mut self, to: impl Fn(usize) -> Option<usize>, row: Vec<usize>) {
         let current = to(self.current);
+        // The poster that stands out stays the same film, wherever it went in the row and whatever page is open.
+        let out = self.row.get(self.focus).copied().and_then(&to);
         self.row = row;
-        // The poster that stands out stays the same film, wherever it went in the row.
-        self.focus = current.and_then(|c| self.row.iter().position(|&t| t == c)).unwrap_or(self.focus);
+        self.focus = out.and_then(|c| self.row.iter().position(|&t| t == c)).unwrap_or(self.focus);
         self.focus = self.focus.min(self.row.len().saturating_sub(1));
         self.current = match current {
             Some(title) => title,
@@ -341,6 +346,13 @@ mod tests {
         assert_eq!((s.view, s.open, s.current), (View::Title, false, 9));
         s.back();
         assert_eq!((s.view, s.open, s.page, s.sy), (View::Home, true, Page::Films, 500.));
+        s.open_title(9);
+        s.go(Page::Home);
+        assert_eq!((s.open, s.current), (false, 4), "the picture goes with the poster that stands out");
+        s.open_title(9);
+        s.renumber(Some, vec![5, 6, 4]);
+        s.go(Page::Home);
+        assert_eq!((s.focus, s.current), (2, 4), "also when the library was read again meanwhile");
     }
 
     #[test]

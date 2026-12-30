@@ -144,6 +144,8 @@ pub struct Screen {
     title_in: Entrance,
     page_in: Entrance,
     last_page: Option<Page>,
+    /// On the row of the home page.
+    resting: bool,
     /// Whether the picture behind is the one of the home page, and since when.
     ours: (bool, Instant),
     /// The page last open: what the drawer still shows while it closes.
@@ -302,6 +304,7 @@ impl Screen {
             title_in: Entrance::now(),
             page_in: Entrance::now(),
             last_page: None,
+            resting: true,
             ours: (true, Instant::now()),
             shown: Page::Home,
             last_input: Instant::now(),
@@ -460,6 +463,13 @@ impl Screen {
     /// The state changed: everything it decides follows.
     fn changed(&mut self, cx: &mut Context<Self>) {
         let frame = self.motion.frame;
+        let resting = self.state.view == View::Home && !self.state.open;
+        if resting && !std::mem::replace(&mut self.resting, resting) {
+            // The poster that stands out may be further in the row than when it was left.
+            let count = self.state.row.len();
+            self.state.sx = layout::row_follow(self.state.sx, self.state.focus, count, frame);
+        }
+        self.resting = resting;
         self.state.recent_top = home::sections(&self.home, frame).recent_top;
         self.propose_folders(cx);
         self.refresh_person();
@@ -520,7 +530,11 @@ impl Screen {
     }
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.state.current;
         self.state.go(page);
+        if self.state.current != before {
+            (self.side, self.title_in) = (0., Entrance::now());
+        }
         self.lines.clear();
         self.state.rail_open = false;
         self.clear_filter(window, cx);
@@ -652,7 +666,7 @@ impl Screen {
             Page::Collections if x < layout::LEFT + layout::names_w(self.motion.frame) => {
                 layout::names_max(self.home.collections.len(), f)
             }
-            Page::Requests if x > f.w - layout::RIGHT - layout::ASIDE_W - 16. => {
+            Page::Requests if x > f.w - layout::RIGHT - layout::aside_w(f) - 16. => {
                 self.asks.aside_max(f.h - f.drawer_top(Page::Requests))
             }
             _ => return None,
