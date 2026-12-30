@@ -310,11 +310,16 @@ pub fn visible_row(count: usize, sx: f32, f: Frame) -> std::ops::Range<usize> {
     first.min(count)..last.min(count)
 }
 
+/// What the film in the corner hides of the end of the row.
+fn taken(mini: bool) -> f32 {
+    if mini { CORNER_W + CORNER_EDGE } else { 0. }
+}
+
 /// How far the row scrolls.
-pub fn row_max(count: usize, f: Frame) -> f32 {
+pub fn row_max(count: usize, mini: bool, f: Frame) -> f32 {
     // The poster in focus and its neighbours are larger and push the end of the row.
     const PUSHED: f32 = (1.27 - 0.95 + 2. * (1.05 - 0.95)) * POSTER_W;
-    (count as f32 * ROW_PITCH - ROW_GAP + PUSHED - f.content()).max(0.)
+    (count as f32 * ROW_PITCH - ROW_GAP + PUSHED + taken(mini) - f.content()).max(0.)
 }
 
 /// Posters of a whole page, in groups that each start a line.
@@ -586,15 +591,15 @@ impl Dated {
 }
 
 /// The scroll of the row that keeps its poster `k` comfortably in view.
-pub fn row_follow(sx: f32, k: usize, count: usize, f: Frame) -> f32 {
+pub fn row_follow(sx: f32, k: usize, count: usize, mini: bool, f: Frame) -> f32 {
     let at = k as f32 * ROW_PITCH;
-    let edge = f.content() - 250.;
+    let edge = (f.content() - 250. - taken(mini)).max(0.);
     let to = match at - sx {
         d if d < 0. => at - 40.,
         d if d > edge => at - edge,
         _ => sx,
     };
-    to.clamp(0., row_max(count, f))
+    to.clamp(0., row_max(count, mini, f))
 }
 
 /// In a low window the poster stays under the way back.

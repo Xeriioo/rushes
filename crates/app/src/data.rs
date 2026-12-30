@@ -454,8 +454,17 @@ pub fn capital(text: &str) -> String {
 
 /// The name of a language, from the two or three letters of a file.
 pub fn language(code: &str) -> String {
+    language_names(code).map_or_else(|| code.to_uppercase(), |(fr, en)| tr(fr, en).to_owned())
+}
+
+/// Whether a word in lower case is the name of the language of this code.
+pub fn language_named(code: &str, word: &str) -> bool {
+    language_names(code).is_some_and(|(fr, en)| fr == word || en.to_lowercase() == word)
+}
+
+fn language_names(code: &str) -> Option<(&'static str, &'static str)> {
     let (short, _) = code.split_once(['-', '_']).unwrap_or((code, ""));
-    let (fr, en) = match short.to_ascii_lowercase().as_str() {
+    Some(match short.to_ascii_lowercase().as_str() {
         "fr" | "fra" | "fre" => ("français", "French"),
         "en" | "eng" => ("anglais", "English"),
         "es" | "spa" => ("espagnol", "Spanish"),
@@ -485,9 +494,8 @@ pub fn language(code: &str) -> String {
         "hu" | "hun" => ("hongrois", "Hungarian"),
         "ro" | "ron" | "rum" => ("roumain", "Romanian"),
         "br" | "bre" => ("breton", "Breton"),
-        _ => return code.to_uppercase(),
-    };
-    tr(fr, en).to_owned()
+        _ => return None,
+    })
 }
 
 /// `Finit à 23 h 40`, for a film started now.

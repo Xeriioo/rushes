@@ -434,7 +434,7 @@ impl Screen {
             self.title_in = Entrance::now();
         } else {
             let (k, count) = (self.state.focus, self.state.row.len());
-            self.state.sx = layout::row_follow(self.state.sx, k, count, self.motion.frame);
+            self.state.sx = layout::row_follow(self.state.sx, k, count, self.state.mini, self.motion.frame);
         }
         self.changed(cx);
     }
@@ -467,7 +467,7 @@ impl Screen {
         if resting && !std::mem::replace(&mut self.resting, resting) {
             // The poster that stands out may be further in the row than when it was left.
             let count = self.state.row.len();
-            self.state.sx = layout::row_follow(self.state.sx, self.state.focus, count, frame);
+            self.state.sx = layout::row_follow(self.state.sx, self.state.focus, count, self.state.mini, frame);
         }
         self.resting = resting;
         self.state.recent_top = home::sections(&self.home, frame).recent_top;
@@ -524,7 +524,7 @@ impl Screen {
         }
         self.side = if k > self.state.focus { 1. } else { -1. };
         self.state.focus(k);
-        self.state.sx = layout::row_follow(self.state.sx, k, self.state.row.len(), self.motion.frame);
+        self.state.sx = layout::row_follow(self.state.sx, k, self.state.row.len(), self.state.mini, self.motion.frame);
         self.title_in = Entrance::now();
         self.changed(cx);
     }
@@ -786,7 +786,7 @@ impl Screen {
         (drag.last, drag.at) = (moved, Instant::now());
         match axis {
             Axis::Row => {
-                s.sx = resist(drag.scroll.0 - dx, layout::row_max(s.row.len(), f));
+                s.sx = resist(drag.scroll.0 - dx, layout::row_max(s.row.len(), s.mini, f));
                 self.motion.sx.jump(s.sx);
             }
             Axis::Cards => {
@@ -838,7 +838,7 @@ impl Screen {
         let s = &mut self.state;
         match axis {
             Axis::Row => {
-                s.sx = (s.sx - velocity * 0.24).clamp(0., layout::row_max(s.row.len(), f));
+                s.sx = (s.sx - velocity * 0.24).clamp(0., layout::row_max(s.row.len(), s.mini, f));
                 self.motion.sx.kick(-velocity);
             }
             Axis::Cards => {
@@ -1095,7 +1095,7 @@ impl Screen {
             (self.state.hot, self.state.at) = (None, None);
             self.changed(cx);
         } else if dx.abs() > dy.abs() {
-            let max = layout::row_max(self.state.row.len(), self.motion.frame);
+            let max = layout::row_max(self.state.row.len(), self.state.mini, self.motion.frame);
             self.state.sx = (self.state.sx + dx).clamp(0., max);
             self.changed(cx);
         } else if dy > 4. && rested > WHEEL_PAUSE {

@@ -16,7 +16,7 @@ use super::Screen;
 use super::film::{Playing, SPEEDS, Search, Sleep, Subtitle, speed_text};
 use super::knobs::On;
 use super::together::Wish;
-use crate::data::language;
+use crate::data::{self, language};
 use crate::i18n::tr;
 use crate::knob::{self, DELAY, Kind, Knob, PICTURE, STYLE};
 use crate::layout::{PLAYER_MENU, PLAYER_SIDE};
@@ -787,31 +787,68 @@ fn received(p: &Playing) -> String {
     [size, codec, speed].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
-/// `Français, forcés`. Two tracks with the same name also say their title, or their number.
+/// `Français, forcés`. Tracks with the same name also say what their title adds, then their format,
+/// then their number.
 fn names(tracks: Vec<(Option<&str>, Option<&str>, Vec<&str>)>) -> Vec<String> {
-    let known = |text: &Option<&str>| text.filter(|t| !t.is_empty() && *t != "und").map(str::to_owned);
-    let base = |(spoken, title, flags): &(Option<&str>, Option<&str>, Vec<&str>)| {
-        let name = known(spoken).map(|l| language(&l)).or_else(|| known(title));
-        name.map(|name| {
-            capital(&[name].into_iter().chain(flags.iter().map(|f| (*f).to_owned())).collect::<Vec<_>>().join(", "))
+    let known = |text: Option<&str>| text.filter(|t| !t.is_empty() && *t != "und").map(str::to_owned);
+    let said: Vec<[Option<String>; 3]> = tracks
+        .iter()
+        .map(|(spoken, title, flags)| {
+            let (spoken, title) = (known(*spoken), known(*title));
+            let named = spoken.is_some() || title.is_some();
+            let name = spoken.as_deref().map(language).or_else(|| title.clone());
+            let name = name.into_iter().chain(flags.iter().map(|f| (*f).to_owned())).collect::<Vec<_>>().join(", ");
+            let title = title.zip(spoken);
+            let (adds, format) = title.map_or((None, None), |(title, spoken)| {
+                (title_adds(&title, &spoken, !flags.is_empty()), title_words(&title).find_map(format_name))
+            });
+            [named.then(|| capital(&name)), adds, format.map(str::to_owned)]
         })
+        .collect();
+    let told = |i: usize, parts: usize| -> String {
+        said[i][..parts].iter().flatten().cloned().collect::<Vec<_>>().join(", ")
     };
-    let bases: Vec<Option<String>> = tracks.iter().map(base).collect();
-    let mut found: Vec<String> = Vec::new();
-    for (i, (track, name)) in tracks.iter().zip(&bases).enumerate() {
-        let twice = bases.iter().filter(|b| *b == name).count() > 1;
-        let title = known(&track.1).filter(|t| twice && name.as_ref() != Some(t));
-        let mut text = match (name, title) {
-            (Some(name), Some(title)) => format!("{name}, {title}"),
-            (Some(name), None) => name.clone(),
-            (None, _) => format!("{} {}", tr("Piste", "Track"), i + 1),
-        };
-        if found.contains(&text) {
-            text = format!("{text} {}", i + 1);
-        }
-        found.push(text);
+    (0..said.len())
+        .map(|i| {
+            let number = i + 1;
+            if said[i][0].is_none() {
+                return format!("{} {number}", tr("Piste", "Track"));
+            }
+            let alone = |parts: &usize| (0..said.len()).all(|k| k == i || told(k, *parts) != told(i, *parts));
+            (1..=3).find(alone).map_or_else(|| format!("{} {number}", told(i, 3)), |parts| told(i, parts))
+        })
+        .collect()
+}
+
+fn title_words(title: &str) -> impl Iterator<Item = &str> {
+    title.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+}
+
+/// What the title of a track says that its language, its flags and its format do not.
+fn title_adds(title: &str, spoken: &str, flagged: bool) -> Option<String> {
+    let known = |word: &str| {
+        let lower = word.to_lowercase();
+        language(word) == language(spoken)
+            || data::language_named(spoken, &lower)
+            || format_name(word).is_some()
+            || ["full", "complet", "complets"].contains(&lower.as_str())
+            || flagged && ["forced", "forcé", "forcés", "sdh", "cc"].contains(&lower.as_str())
+    };
+    if !title_words(title).any(known) {
+        return Some(title.to_owned());
     }
-    found
+    let left: Vec<&str> = title_words(title).filter(|w| !known(w)).collect();
+    (!left.is_empty()).then(|| left.join(" "))
+}
+
+fn format_name(word: &str) -> Option<&'static str> {
+    match word.to_ascii_lowercase().as_str() {
+        "srt" | "subrip" => Some("SRT"),
+        "ass" | "ssa" => Some("ASS"),
+        "pgs" | "sup" => Some("PGS"),
+        "vobsub" => Some("VobSub"),
+        _ => None,
+    }
 }
 
 fn capital(text: &str) -> String {
@@ -965,6 +1002,30 @@ mod tests {
             (Some("eng"), None, vec!["forcés"]),
         ]);
         assert_eq!(named, ["Français, VFF", "Français, VFQ", "Anglais", "Piste 4", "Anglais, forcés"]);
+        // As a release names them: the language again, and the format.
+        let named = names(vec![
+            (Some("fre"), Some("FR Forced : SRT"), vec!["forcés"]),
+            (Some("fre"), Some("FR Full : SRT"), vec![]),
+            (Some("fre"), Some("French (Canada)"), vec![]),
+            (Some("eng"), Some("ENG Full : SRT"), vec![]),
+            (Some("fre"), Some("FR Forced : PGS"), vec!["forcés"]),
+            (Some("fre"), Some("FR Full : PGS"), vec![]),
+            (Some("ita"), None, vec![]),
+            (Some("ita"), None, vec![]),
+        ]);
+        assert_eq!(
+            named,
+            [
+                "Français, forcés, SRT",
+                "Français, SRT",
+                "Français, Canada",
+                "Anglais",
+                "Français, forcés, PGS",
+                "Français, PGS",
+                "Italien 7",
+                "Italien 8"
+            ]
+        );
     }
 
     #[test]
