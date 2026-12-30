@@ -548,11 +548,12 @@ const EVERYWHERE: [Shortcut; 3] = [
 ];
 
 /// The keys of the player.
-const FILM_KEYS: [Shortcut; 18] = [
+const FILM_KEYS: [Shortcut; 19] = [
     (("Lecture, pause", "Play, pause"), &[("Espace", "Space")]),
     (("Reculer, avancer de 10 s", "Back, forward 10 s"), &[("←", "←"), ("→", "→")]),
     (("Image par image", "Frame by frame"), &[(",", ","), (".", ".")]),
     (("Chapitre précédent, suivant", "Previous, next chapter"), &[("Page ↑", "Page Up"), ("Page ↓", "Page Down")]),
+    (("Garder l’image", "Save the image"), &[("X", "X")]),
     (("Épisode précédent, suivant", "Previous, next episode"), &[("P", "P"), ("N", "N")]),
     (("Scènes ou épisodes", "Scenes or episodes"), &[("↓", "↓")]),
     (("Moins fort, plus fort", "Quieter, louder"), &[("-", "-"), ("+", "+")]),

@@ -247,6 +247,27 @@ fn a_film_goes_on_in_the_corner(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_next_episode_comes_in_the_corner(cx: &mut TestAppContext) {
+    let mut f = Film::start(cx);
+    let what = |id: &str| What { id: id.into(), file: None, title: "Phare".into(), episode: None, minutes: 50. };
+    f.w.keys("r escape");
+    f.w.click("rail-2");
+    let key = f.see(|p| p.key.clone());
+    f.act(|s, _, _| {
+        s.pretends = Some(super::film::Pretence::Plays);
+        s.playing.as_mut().unwrap().after = ["station-halley:1:2", "station-halley:1:3"].map(what).into();
+    });
+    f.act(|s, window, cx| s.film_over(window, cx));
+    f.w.at(View::Home, true, Page::Films);
+    assert_eq!(f.see(|p| (p.what.id.clone(), p.key.clone(), p.after.len())), ("station-halley:1:2".into(), key, 1));
+    assert!(f.w.get(|s| s.state.mini));
+    // Not when they do not follow each other, and not after the last one.
+    f.act(|s, _, _| s.settings.next = None);
+    f.act(|s, window, cx| s.film_over(window, cx));
+    assert!(f.w.get(|s| s.playing.is_none() && !s.state.mini));
+}
+
+#[gpui::test]
 fn the_corner_closes_where_one_is(cx: &mut TestAppContext) {
     let mut f = Film::start(cx);
     f.w.keys("r escape");

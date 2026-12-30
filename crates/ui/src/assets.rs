@@ -14,8 +14,8 @@ macro_rules! icons {
 }
 
 icons!(
-    "back", "book", "calendar", "cc", "check", "close", "corner", "down", "film", "fold", "folder", "fwd", "gear",
-    "grid", "heart", "history", "home", "inbox", "info", "left", "max", "min", "minus", "moon", "mute", "next",
+    "back", "book", "calendar", "camera", "cc", "check", "close", "corner", "down", "film", "fold", "folder", "fwd",
+    "gear", "grid", "heart", "history", "home", "inbox", "info", "left", "max", "min", "minus", "moon", "mute", "next",
     "pause", "people", "play", "plus", "prev", "quiet", "right", "search", "shuffle", "stack", "star", "tv", "up",
     "vol",
 );

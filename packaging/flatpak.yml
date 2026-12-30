@@ -19,6 +19,8 @@ finish-args:
   - --device=input
   # The folders of films. Read only: the app never changes a file of the user.
   - --filesystem=host:ro
+  # The images kept from a film.
+  - --filesystem=xdg-pictures:create
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.freedesktop.Notifications
 

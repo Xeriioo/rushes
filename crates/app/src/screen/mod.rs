@@ -986,6 +986,7 @@ impl Screen {
             "m" => self.mute_said(cx),
             "<" | "[" | ">" | "]" => self.speed_said(matches!(key, ">" | "]"), cx),
             "g" | "h" => self.delay_said(key == "h", cx),
+            "x" => self.keep_image(cx),
             "c" => self.toggle_menu(Panel::Tracks, cx),
             "s" => self.toggle_menu(Panel::Root, cx),
             "q" => self.toggle_menu(Panel::Quality, cx),

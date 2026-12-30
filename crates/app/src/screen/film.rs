@@ -1,6 +1,6 @@
 //! A film being watched: what the user does with it, and what mpv and the server say.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use crate::i18n::tr;
 use crate::knob::{self, DELAY, Knob};
 use crate::layout::{self, Box2};
 use crate::meter;
+use crate::pictures;
 use crate::play::{self, Load, Order, Place, Refusal, Told, Window as Reach, Worth};
 use crate::settings::Sight;
 use crate::state::{State, Tab, View};
@@ -218,6 +219,8 @@ pub(super) struct Playing {
     pub flash: Option<Flash>,
     /// The list of the keys is open.
     pub keys: bool,
+    /// The episodes that follow, kept when the film goes to the corner: its page may be left.
+    pub after: VecDeque<What>,
     /// The options mpv was told.
     dressed: Vec<(&'static str, String)>,
     /// Nothing is said at this moment: the look of the subtitles is shown on a sample.
@@ -333,6 +336,7 @@ impl Playing {
             speed: 100,
             delay: 0,
             quality: AUTO.to_owned(),
+            after: VecDeque::new(),
             held: None,
             undo: (None, Subtitle::Nothing),
             chapters: Vec::new(),
@@ -700,8 +704,24 @@ impl Screen {
             self.grow_film(window, cx);
             return from.into_iter().for_each(|at| self.seek(at, cx));
         }
-        self.state.mini = false;
-        self.close_over_film();
+        self.begin(what, from, shared, false, window, cx);
+    }
+
+    /// Starts a film in the place of the one that plays: in the picture, or where that one is, in the corner.
+    fn begin(
+        &mut self,
+        what: What,
+        from: Option<f64>,
+        shared: Option<Shared>,
+        corner: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !corner {
+            self.state.mini = false;
+            self.close_over_film();
+        }
+        let before = self.playing.as_ref().map(|p| p.key.clone()).filter(|_| corner);
         let known = self.left.take().filter(|(id, _)| *id == what.id).map(|(_, at)| at);
         // Without a database, the library is all that says where it was left.
         let sample = || {
@@ -733,6 +753,7 @@ impl Screen {
         };
         playing.key = match &shared {
             Some(shared) => shared.key.clone(),
+            None if corner => before,
             None => self.library.titles.get(self.state.current).map(|t| t.id.clone()),
         }
         .unwrap_or_default();
@@ -741,14 +762,16 @@ impl Screen {
             (playing.fixed, playing.on, playing.speed) = (file, on, 100);
         }
         playing.place.position = from.unwrap_or(0.);
-        self.aspect = None;
         self.playing = Some(playing);
-        self.state.view = View::Play;
-        self.state.scenes = false;
-        self.state.hot_card = None;
-        self.motion.tune_picture(Tune::PICTURE_LAUNCH);
-        self.last_input = Instant::now();
-        window.focus(&self.focus, cx);
+        if !corner {
+            self.aspect = None;
+            self.state.view = View::Play;
+            self.state.scenes = false;
+            self.state.hot_card = None;
+            self.motion.tune_picture(Tune::PICTURE_LAUNCH);
+            self.last_input = Instant::now();
+            window.focus(&self.focus, cx);
+        }
         self.read_tiles(cx);
         match engine {
             #[cfg(test)]
@@ -1553,6 +1576,35 @@ impl Screen {
         cx.notify();
     }
 
+    /// Keeps the image on screen as a file, without the subtitles.
+    pub(super) fn keep_image(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.playing.as_ref().filter(|p| p.shown.is_some()) else { return };
+        let Some(camera) = p.engine.as_ref().and_then(|e| e.player()).map(|p| p.camera()) else { return };
+        let named = [Some(p.what.title.clone()), p.what.episode.map(|(s, e)| format!("S{s:02}E{e:02}"))];
+        let at = library::text::clock(p.position() as f32).replace(':', ".");
+        let name: Vec<String> = named.into_iter().flatten().chain([at]).collect();
+        // Making the file of a 4K image takes a while.
+        let kept = cx.background_executor().spawn(async move {
+            let file = pictures::free(&pictures::folder(), &name.join(" "))?;
+            camera.keep(&file).map_err(std::io::Error::other)?;
+            Ok::<_, std::io::Error>(file)
+        });
+        cx.spawn(async move |this, cx| {
+            let kept = kept.await;
+            _ = this.update(cx, |this, cx| match kept {
+                Ok(file) => {
+                    let folder = file.parent().and_then(|f| f.file_name()).unwrap_or_default().to_string_lossy();
+                    this.flash("camera", format!("{} {folder}", tr("Image dans", "Image in")), cx);
+                }
+                Err(error) => {
+                    log::error!("an image cannot be kept: {error}");
+                    this.complain(tr("L’image ne s’enregistre pas.", "The image cannot be saved."), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// A jump of the arrows. Presses that follow each other are one longer jump.
     pub(super) fn jump_said(&mut self, by: f64, cx: &mut Context<Self>) {
         let before = self.playing.as_ref().and_then(|p| p.flash.as_ref());
@@ -1861,9 +1913,9 @@ impl Screen {
             return;
         }
         if self.state.mini {
-            // Nothing takes the place of what is being looked at.
+            // Nothing takes the place of what is being looked at: the next episode comes in the corner too.
             if ended {
-                self.quit_film(window, cx);
+                self.go_on_in_corner(window, cx);
             }
             return;
         }
@@ -1890,6 +1942,28 @@ impl Screen {
             (p.menu, p.keys) = (None, false);
         }
         self.changed(cx);
+    }
+
+    fn go_on_in_corner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.playing else { return };
+        let wanted = self.settings.next.is_some() && !p.stay && p.sleep != Some(Sleep::End);
+        let mut after = std::mem::take(&mut p.after);
+        let Some(next) = after.pop_front().filter(|_| wanted) else { return self.quit_film(window, cx) };
+        self.begin(next, None, None, true, window, cx);
+        if let Some(p) = &mut self.playing {
+            p.after = after;
+        }
+    }
+
+    /// The episodes after the one that plays, while the page of their series is at hand.
+    pub(super) fn episodes_after(&self) -> VecDeque<What> {
+        let title = self.library.titles.get(self.state.current).filter(|t| t.is_series() && self.plays_here());
+        let sheet = Some(&self.page.sheet).filter(|s| title.is_some_and(|t| t.id == s.id));
+        let at = sheet.zip(self.playing.as_ref()).and_then(|(s, p)| s.episodes.iter().position(|e| e.id == p.what.id));
+        let Some(((title, sheet), at)) = title.zip(sheet).zip(at) else { return VecDeque::new() };
+        let bonus = sheet.episodes[at].season == 0;
+        let after = sheet.episodes[at + 1..].iter().filter(|e| e.season > 0 || bonus);
+        after.map(|e| self.episode_of(title, e)).collect()
     }
 
     /// Left during its credits, a film was seen to its end.

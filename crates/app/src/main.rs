@@ -14,6 +14,7 @@ mod meter;
 mod motion;
 mod pad;
 mod picture;
+mod pictures;
 mod play;
 mod screen;
 mod settings;

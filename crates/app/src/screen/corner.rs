@@ -22,8 +22,9 @@ impl Screen {
         if self.state.view != View::Play {
             return;
         }
+        let after = self.episodes_after();
         let Some(p) = &mut self.playing else { return };
-        (p.menu, p.keys) = (None, false);
+        (p.menu, p.keys, p.after) = (None, false, after);
         p.line.leave();
         if std::mem::take(&mut p.full) && window.is_fullscreen() {
             window.toggle_fullscreen();
