@@ -12,6 +12,7 @@ use silo::Error;
 use silo::together::{Deed, Guests, Heard, Invite, Moment, Over, Room, Rooms, Say};
 use silo::types::{RoomPhase, RoomPlayback, WatchDetail, WatchTogetherRoomMember, WatchTogetherRoomSnapshot};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot::{self, Receiver};
 use ui::anim::use_spring;
 use ui::spring::Tune;
 use ui::theme::{Type, theme};
@@ -29,6 +30,8 @@ use crate::together::{Act, Answer, Together, Want};
 const COPIED: Duration = Duration::from_millis(1600);
 /// A connection that comes back sooner than this was not missed.
 const LOST: Duration = Duration::from_secs(3);
+/// Leaving does not wait longer than this for a room that was being opened.
+const GIVE_UP: Duration = Duration::from_secs(5);
 /// Before the name of a title is asked again.
 const NAME_AGAIN: Duration = Duration::from_secs(5);
 /// Nobody goes back to a film they had just started.
@@ -40,8 +43,15 @@ const PAD: f32 = 8.;
 pub(super) struct Company {
     pub can: Rooms,
     pub party: Option<Party>,
-    /// A room is being opened or joined.
-    entering: Option<Task<()>>,
+    entering: Option<Entering>,
+}
+
+/// A room is being opened or joined.
+struct Entering {
+    /// Dropped, nobody comes in any more.
+    _task: Task<()>,
+    /// The server was told, if there was something to tell.
+    over: Receiver<()>,
 }
 
 pub(super) struct Party {
@@ -90,10 +100,13 @@ impl Company {
 
     /// Leaves the room. Without its host it is over: the others learn it at once.
     pub fn farewell(&mut self) -> impl Future<Output = ()> + Send + use<> {
-        self.entering = None;
+        let entering = self.entering.take().map(|entering| entering.over);
         let hosted = self.hosts();
         let room = self.party.take().filter(|_| hosted).map(|party| party.room);
         async move {
+            if let Some(over) = entering {
+                _ = tokio::time::timeout(GIVE_UP, over).await;
+            }
             let Some(room) = room else { return };
             if let Err(error) = room.close().await {
                 log::warn!("the room is not closed: {error}");
@@ -135,6 +148,12 @@ impl Party {
     #[cfg(test)]
     pub fn title(&self) -> Option<&str> {
         self.what.as_ref().map(|w| w.title.as_str())
+    }
+
+    /// As if the library did not have the film.
+    #[cfg(test)]
+    pub fn lacks_title(&mut self) {
+        self.key = None;
     }
 
     fn just_copied(&self, wish: &Wish) -> bool {
@@ -251,26 +270,52 @@ impl Screen {
             return;
         }
         let Some((client, backend)) = self.client().zip(self.backend.as_ref()) else { return };
-        let entered = backend.run(enter(client));
-        self.together.entering = Some(cx.spawn_in(window, async move |this, cx| {
+        let (hand, entered) = oneshot::channel();
+        let (taken, settled) = oneshot::channel();
+        let (done, over) = oneshot::channel();
+        let enter = enter(client);
+        drop(backend.run(async move {
+            let entered = enter.await.map(|(room, seen)| (Arc::new(room), seen));
+            let ours = entered.as_ref().ok().filter(|(_, seen)| seen.self_can_manage_room);
+            let ours = ours.map(|(room, _)| room.clone());
+            _ = hand.send(entered);
+            // Nobody took it: a room its host never came to stays open for a day.
+            if settled.await.is_err()
+                && let Some(Err(error)) = async { Some(ours?.close().await) }.await
+            {
+                log::warn!("the room is not closed: {error}");
+            }
+            _ = done.send(());
+        }));
+        let task = cx.spawn_in(window, async move |this, cx| {
             let entered = entered.await;
             _ = this.update_in(cx, |this, window, cx| {
                 match entered {
-                    Some(Ok((room, seen))) => this.settle_in(room, seen, window, cx),
-                    Some(Err(error)) => {
+                    Ok(Ok((room, seen))) => {
+                        this.settle_in(room, seen, window, cx);
+                        _ = taken.send(());
+                    }
+                    Ok(Err(error)) => {
                         log::debug!("room: {error}");
                         this.complain(refused(&error), cx);
                     }
-                    None => {}
+                    Err(_) => {}
                 }
                 this.together.entering = None;
             });
-        }));
+        });
+        self.together.entering = Some(Entering { _task: task, over });
     }
 
-    fn settle_in(&mut self, room: Room, seen: WatchTogetherRoomSnapshot, window: &mut Window, cx: &mut Context<Self>) {
+    fn settle_in(
+        &mut self,
+        room: Arc<Room>,
+        seen: WatchTogetherRoomSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(backend) = &self.backend else { return };
-        let (room, (says, said), (tell, heard)) = (Arc::new(room), unbounded_channel(), flume::unbounded());
+        let ((says, said), (tell, heard)) = (unbounded_channel(), flume::unbounded());
         let attended = {
             let room = room.clone();
             backend.run(async move { room.attend(said, move |heard| tell.send(heard).is_ok()).await })
@@ -462,7 +507,11 @@ impl Screen {
         let Some(what) = party.what.clone() else { return };
         let room = &party.sync.room;
         party.opened = Some(room.selection_revision);
-        let shared = Shared { file: room.selected_file_id.clone(), on: room.playback_state == RoomPlayback::Playing };
+        let shared = Shared {
+            key: party.key.clone(),
+            file: room.selected_file_id.clone(),
+            on: room.playback_state == RoomPlayback::Playing,
+        };
         let from = party.sync.place(Moment::now());
         // Another session than the one the room knows.
         party.sync.close();
@@ -575,10 +624,20 @@ impl Screen {
         }
     }
 
+    /// Plays a film outside of any room.
+    pub(super) fn play_alone(&mut self, what: What, from: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
+        (self.page.play, self.page.strip) = (false, false);
+        self.play_here(what, from, None, window, cx);
+    }
+
     /// Plays a film: alone, or for everyone when this window hosts a room.
     pub(super) fn play(&mut self, what: What, from: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
+        // Only this PC has it: a room has no use for it.
+        let ours = self.library.titles.get(self.state.current).is_some_and(|t| t.silo.is_none());
+        let Some(party) = self.together.party.as_ref().filter(|_| !ours) else {
+            return self.play_alone(what, from, window, cx);
+        };
         (self.page.play, self.page.strip) = (false, false);
-        let Some(party) = &mut self.together.party else { return self.play_here(what, from, None, window, cx) };
         let same = party.what.as_ref().is_some_and(|w| w.id == what.id);
         let shared = self.playing.as_ref().is_some_and(|p| p.shared);
         if party.sync.plays() && same {
@@ -738,7 +797,10 @@ impl Screen {
         self.ask_room(window, cx, ask, |this, error, window, cx| {
             if let Some(error) = error {
                 log::warn!("no other file for the room: {error}");
-                this.quit_film(window, cx);
+                if this.playing.as_ref().is_none_or(|p| !p.shared) {
+                    return;
+                }
+                this.close_film(window, cx);
                 let text = tr("Ce film ne se lit pas sur ce PC.", "This film cannot be played on this PC.");
                 this.complain(text, cx);
             }

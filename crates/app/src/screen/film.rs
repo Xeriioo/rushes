@@ -87,6 +87,8 @@ pub(super) struct What {
 
 /// How a film is opened for a room.
 pub(super) struct Shared {
+    /// Its title in the library, which may not have it.
+    pub key: Option<String>,
     pub file: Option<String>,
     /// The room is not paused.
     pub on: bool,
@@ -723,12 +725,16 @@ impl Screen {
                 engine
             }
         };
-        if let Some(Shared { file, on }) = shared {
+        playing.key = match &shared {
+            Some(shared) => shared.key.clone(),
+            None => self.library.titles.get(self.state.current).map(|t| t.id.clone()),
+        }
+        .unwrap_or_default();
+        if let Some(Shared { file, on, .. }) = shared {
             (playing.shared, playing.guided) = (true, true);
             (playing.fixed, playing.on, playing.speed) = (file, on, 100);
         }
         playing.place.position = from.unwrap_or(0.);
-        playing.key = self.library.titles.get(self.state.current).map(|t| t.id.clone()).unwrap_or_default();
         self.aspect = None;
         self.playing = Some(playing);
         self.state.view = View::Play;
@@ -751,7 +757,7 @@ impl Screen {
                         Ok(engine) => this.start(engine, from, window, cx),
                         Err(error) => {
                             log::error!("no player: {error}");
-                            this.quit_film(window, cx);
+                            this.close_film(window, cx);
                             let text = tr("La vidéo ne démarre pas sur ce PC.", "Video does not start on this PC.");
                             this.complain(text, cx);
                         }
@@ -978,7 +984,7 @@ impl Screen {
                 self.broken("load_failed", window, cx);
             }
             PlayerEvent::Error(error) => log::debug!("player: {error}"),
-            PlayerEvent::Shutdown => self.quit_film(window, cx),
+            PlayerEvent::Shutdown => self.close_film(window, cx),
             _ => {}
         }
         cx.notify();
@@ -991,7 +997,7 @@ impl Screen {
         p.tries.0 += 1;
         if p.local() || p.tries.0 > TRIES {
             let text = tr("La lecture s’est arrêtée : ce fichier ne se lit pas.", "Playback stopped: unreadable file.");
-            self.quit_film(window, cx);
+            self.close_film(window, cx);
             return self.complain(text, cx);
         }
         (p.seeking, p.waiting, p.moved) = (Some(at), true, Instant::now());
@@ -1041,7 +1047,7 @@ impl Screen {
                 {
                     return cx.notify();
                 }
-                self.quit_film(window, cx);
+                self.close_film(window, cx);
                 self.complain(text, cx);
             }
             Told::Gone { paused_too_long } => {
@@ -1249,7 +1255,8 @@ impl Screen {
         if let Some(left) = self.next.as_mut().filter(|_| on).and_then(|n| n.wait.as_mut()) {
             *left = left.saturating_sub(1);
             if *left == 0 {
-                self.play_next(window, cx);
+                // Nobody pressed anything: it is not for the room this window may be in.
+                self.go_on(false, window, cx);
             }
         }
     }
@@ -1271,17 +1278,18 @@ impl Screen {
         .detach();
     }
 
-    fn remote(&mut self, remote: Remote, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remote(&mut self, remote: Remote, window: &mut Window, cx: &mut Context<Self>) {
         let end = self.state.view == View::End;
         let Some(p) = &self.playing else { return };
         match remote {
             Remote::PlayPause => self.toggle_play(window, cx),
             Remote::Play => self.set_playing(true, window, cx),
             Remote::Pause => self.set_playing(false, window, cx),
-            Remote::Stop => self.quit_film(window, cx),
+            // A headset that is put down says so too: it is not for everyone.
+            Remote::Stop => self.close_film(window, cx),
             Remote::Next if end => self.play_next(window, cx),
             // Only from one episode to the next: a film left by mistake is a nuisance.
-            Remote::Next if p.what.episode.is_some() => {
+            Remote::Next if p.what.episode.is_some() && (!p.shared || self.hosts()) => {
                 self.next = self.what_next();
                 self.play_next(window, cx);
             }
@@ -1765,7 +1773,8 @@ impl Screen {
         self.close_film(window, cx);
     }
 
-    /// Back to the page of the title. The last picture stays while the still comes back.
+    /// Back to the page of the title. A room goes on without this window, which may come back: that is all a failure
+    /// of this PC may do. The last picture stays while the still comes back.
     pub(super) fn close_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_over_film();
         let Some(mut p) = self.playing.take() else { return };
@@ -1916,6 +1925,11 @@ impl Screen {
     }
 
     pub(super) fn play_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_on(true, window, cx);
+    }
+
+    /// Plays what follows, for the room too when it was `asked`.
+    fn go_on(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(next) = self.next.take() else { return };
         if next.title != self.state.current {
             self.state.current = next.title;
@@ -1927,7 +1941,8 @@ impl Screen {
             self.read_sheet(cx);
         }
         match next.what {
-            Some(what) => self.play(what, None, window, cx),
+            Some(what) if asked => self.play(what, None, window, cx),
+            Some(what) => self.play_alone(what, None, window, cx),
             None => {
                 self.quit_film(window, cx);
                 self.page.play = true;

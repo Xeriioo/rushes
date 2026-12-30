@@ -5,6 +5,8 @@ use mock_silo::{DOUBLE, RoomsMode};
 use serde_json::Value;
 
 use super::*;
+use crate::desktop::Remote;
+use crate::play::{Refusal, Told};
 use crate::screen::film::{Playing, Pretence, Sleep};
 use crate::screen::player_menu::Panel;
 use crate::state::Room;
@@ -14,6 +16,7 @@ const FILM: &str = "aiguilles";
 const BEGUN: &str = "les-cartographes";
 /// They never saw it.
 const NEW: &str = "doline";
+const SERIES: &str = "station-halley";
 /// Nobody hears a gap smaller than this one.
 const NEAR: f64 = 0.6;
 
@@ -114,8 +117,29 @@ impl<'a> Evening<'a> {
     }
 
     fn page(&mut self) {
-        let title = self.w.get(|s| s.library.titles.iter().position(|t| t.silo.as_deref() == Some(FILM))).unwrap();
+        self.page_of(FILM);
+    }
+
+    fn page_of(&mut self, id: &str) -> usize {
+        let title = self.w.get(|s| s.library.titles.iter().position(|t| t.silo.as_deref() == Some(id))).unwrap();
         self.act(|s, window, cx| s.open_title(title, window, cx));
+        title
+    }
+
+    /// Whether the room still plays what it was playing, without this window.
+    #[track_caller]
+    fn they_go_on(&mut self, revision: &Value) {
+        self.pass(1.);
+        self.playing();
+        let room = self.room("state", None);
+        assert_eq!((&room["phase"], &room["selection_revision"]), (&Value::from("playing"), revision));
+        assert!(self.w.get(|s| s.together.party.is_some()), "and we are still in it");
+        self.pass(0.5);
+        assert!(!self.member(DOUBLE).unwrap().1);
+    }
+
+    fn requests(&self, method: &str, path: &str) -> usize {
+        self.w.mock.log().iter().filter(|l| l.method == method && l.path.contains(path)).count()
     }
 
     fn act<T>(&mut self, act: impl FnOnce(&mut Screen, &mut Window, &mut Context<Screen>) -> T) -> T {
@@ -475,4 +499,150 @@ fn the_end_that_was_watched_counts(cx: &mut TestAppContext) {
     let (there, plays, _) = e.known(NEW);
     assert_eq!((&there["completed"], plays), (&Value::Bool(true), 1));
     assert_eq!(e.w.get(|s| s.left.clone()), Some((NEW.to_owned(), 0.)), "nothing to go back to");
+}
+
+#[gpui::test]
+fn what_fails_here_does_not_stop_the_others(cx: &mut TestAppContext) {
+    let mut e = Evening::hosting(cx);
+    let revision = e.room("state", None)["selection_revision"].clone();
+    e.act(|s, window, cx| s.answer(Told::Refused(Refusal::Other), window, cx));
+    assert!(e.w.get(|s| s.playing.is_none()));
+    e.they_go_on(&revision);
+    // The way back is on the panel.
+    e.act(|s, _, cx| s.unfold_company(cx));
+    e.choose(tr("Revenir au film", "Back to the film"));
+    e.until("the film is back", |s| s.playing.as_ref().is_some_and(|p| p.shared && p.on));
+    e.together();
+    e.act(|s, window, cx| s.remote(Remote::Stop, window, cx));
+    assert!(e.w.get(|s| s.playing.is_none()));
+    e.they_go_on(&revision);
+}
+
+#[gpui::test]
+fn a_file_of_this_pc_plays_outside_the_room(cx: &mut TestAppContext) {
+    let mut e = Evening::hosting(cx);
+    let revision = e.room("state", None)["selection_revision"].clone();
+    let known = e.w.get(|s| {
+        let film = s.library.titles.iter().find(|t| t.silo.as_deref() == Some(NEW)).unwrap();
+        format!("{} ({}).mkv", film.title, film.year)
+    });
+    let folder = e.w.root.join("videos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let files = [folder.join(known), folder.join("Noel chez Mamie (2024).mkv")];
+    for file in &files {
+        std::fs::write(file, b"not a video").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+    }
+    e.act(|s, window, cx| s.open_paths(std::slice::from_ref(&folder), window, cx));
+    e.until("the files are listed", |s| s.local.names().len() == 2 && !s.local.scanning);
+    for file in &files {
+        e.act(|s, window, cx| s.play_file(file, window, cx));
+        assert!(e.see(|p| p.local() && !p.shared), "it plays, for us");
+        e.they_go_on(&revision);
+    }
+    // Neither does its page take it to the room.
+    e.act(|s, window, cx| s.quit_film(window, cx));
+    assert!(e.w.get(|s| s.library.titles[s.state.current].silo.is_none()));
+    e.act(|s, window, cx| s.watch(window, cx));
+    assert!(e.see(|p| p.local() && !p.shared));
+    e.they_go_on(&revision);
+}
+
+#[gpui::test]
+fn the_countdown_plays_the_next_episode_for_us_alone(cx: &mut TestAppContext) {
+    let mut e = Evening::start(cx);
+    let series = e.page_of(SERIES);
+    e.until("its episodes are read", |s| s.page.sheet.id == s.library.titles[series].id);
+    e.act(|s, window, cx| s.watch(window, cx));
+    e.until("the episode plays", |s| s.playing.as_ref().is_some_and(|p| p.load.is_some() && p.duration() > 0.));
+    let first = e.see(|p| p.what.id.clone());
+    e.act(|s, window, cx| s.show_company(window, cx));
+    e.until("a room is open", |s| s.together.party.is_some());
+    e.room("join", None);
+    // Nobody is there yet: the host goes on alone.
+    e.act(|s, window, cx| s.set_playing(true, window, cx));
+    e.act(|s, window, cx| s.film_over(window, cx));
+    assert!(e.w.get(|s| s.state.view == View::End));
+    e.until("the next one plays", |s| s.playing.as_ref().is_some_and(|p| p.what.id != first && p.on));
+    e.pass(1.);
+    assert!(e.see(|p| !p.shared));
+    let room = e.room("state", None);
+    assert_eq!((&room["phase"], &room["selection_revision"]), (&Value::from("lobby"), &Value::from(0)));
+}
+
+#[gpui::test]
+fn the_next_button_of_a_guest_does_nothing(cx: &mut TestAppContext) {
+    let mut e = Evening::invited(&format!("{SERIES}:1:2"), Some(0.2), cx);
+    e.until("the film plays", |s| s.playing.as_ref().is_some_and(|p| p.shared && p.on));
+    e.together();
+    e.until("its page is read", |s| s.page.sheet.id == s.library.titles[s.state.current].id);
+    e.w.keys("escape");
+    assert!(e.w.get(|s| s.state.mini));
+    let before = e.see(|p| p.what.id.clone());
+    e.act(|s, window, cx| s.remote(Remote::Next, window, cx));
+    e.pass(0.5);
+    assert!(e.w.get(|s| s.together.party.is_some() && s.state.mini));
+    assert!(e.see(|p| p.shared && p.what.id == before));
+}
+
+#[gpui::test]
+fn who_comes_late_opens_the_film_where_the_others_are(cx: &mut TestAppContext) {
+    let mut e = Evening::start(cx);
+    let code = e.w.mock.foreign_room(&format!("{SERIES}:1:2")).unwrap();
+    e.room("start", None);
+    e.playing();
+    // It has played for a while, and its name comes after the clock of the server.
+    e.w.mock.set_ahead(30.);
+    e.w.mock.fail(&format!("/watch/{SERIES}:1:2"), 500, 1);
+    e.act(|s, window, cx| s.join_room(silo::together::Invite::Code(code), window, cx));
+    e.until("the film opens", |s| s.playing.as_ref().is_some_and(|p| p.shared));
+    let (here, room) = (e.see(Playing::position), e.room("state", None)["position"].as_f64().unwrap());
+    assert!(room > 25. && (here - room).abs() < 3., "{here} and not {room}");
+}
+
+#[gpui::test]
+fn a_film_the_library_lacks_leaves_the_others_as_they_are(cx: &mut TestAppContext) {
+    let mut e = Evening::start(cx);
+    e.page_of(NEW);
+    let code = e.w.mock.foreign_room(FILM).unwrap();
+    e.act(|s, window, cx| s.join_room(silo::together::Invite::Code(code), window, cx));
+    e.until("its title is known", |s| s.together.party.as_ref().is_some_and(|p| p.title().is_some()));
+    e.act(|s, _, _| s.together.party.as_mut().unwrap().lacks_title());
+    e.room("start", None);
+    e.until("the film plays", |s| s.playing.as_ref().is_some_and(|p| p.shared && p.on));
+    // The page behind is the one that was open.
+    let known = |s: &Screen| {
+        let title = &s.library.titles[s.state.current];
+        (title.silo.clone(), title.progress, title.seen)
+    };
+    let before = e.w.get(known);
+    assert_eq!(before.0.as_deref(), Some(NEW));
+    // Ours again, and to its end.
+    e.act(|s, _, cx| s.leave_room(cx));
+    let to = e.see(Playing::duration) * 0.95;
+    e.act(|s, _, cx| s.seek(to, cx));
+    let after = e.act(|s, window, cx| {
+        s.quit_film(window, cx);
+        known(s)
+    });
+    assert_eq!(after, before);
+}
+
+#[gpui::test]
+fn a_room_nobody_waits_for_any_more_is_closed(cx: &mut TestAppContext) {
+    let mut e = Evening::start(cx);
+    e.page();
+    e.w.mock.set_slow(Some(Duration::from_millis(200)));
+    e.w.click("together");
+    e.act(|s, window, cx| s.sign_out(window, cx));
+    assert!(e.w.get(|s| s.together.party.is_none()));
+    let started = Instant::now();
+    while e.requests("DELETE", "/watch-together/rooms/") == 0
+        || !e.w.mock.state()["rooms"].as_array().unwrap().is_empty()
+    {
+        assert!(started.elapsed() < Duration::from_secs(20), "the room stays: {:#}", e.w.mock.state()["rooms"]);
+        e.beat();
+    }
+    assert_eq!(e.requests("POST", "/watch-together/rooms"), 1);
 }

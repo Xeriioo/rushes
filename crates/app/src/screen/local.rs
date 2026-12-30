@@ -263,11 +263,10 @@ impl Screen {
             let Some(id) = known.or(same) else { return };
             what.id = id;
         }
-        if self.playing.is_some() {
-            self.quit_film(window, cx);
-        }
+        // The file is of this PC only: a room goes on without us, and does not take it.
+        self.close_film(window, cx);
         self.open_title(k, window, cx);
-        self.play(what, None, window, cx);
+        self.play_alone(what, None, window, cx);
     }
 
     fn open_file(&mut self, file: &Path, window: &mut Window, cx: &mut Context<Self>) {
