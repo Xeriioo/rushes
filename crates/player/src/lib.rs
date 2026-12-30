@@ -1,7 +1,7 @@
 //! Safe wrapper over libmpv: typed commands and events, and frames as dma-bufs from
 //! [`dmabuf::FrameProducer`]. No knowledge of Silo or of any UI toolkit.
 //!
-//! Ported from Osmose (`crates/player`, GPL-3.0-or-later, same author).
+//! Ported from Osmose (`crates/player`, same author).
 
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
