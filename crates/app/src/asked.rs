@@ -15,6 +15,10 @@ use crate::i18n::{count, french, length, tr};
 const FRESH: i64 = 14;
 /// Figures of a download older than this say nothing, in seconds.
 const STALE: i64 = 600;
+/// What was downloaded is in the library after this time, in seconds, or something took it away.
+const SCANNED: i64 = 3600;
+/// Absent for longer than this, it was deleted: the request is over, although Silo goes on saying that it is coming.
+const DELETED: i64 = 12 * 3600;
 
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -77,7 +81,7 @@ pub fn requests(library: &Library, asked: &Asked, now: Timestamp, zone: &TimeZon
     for r in asked.all.iter().filter(|r| r.state != "cancelled") {
         let one = read(library, r, now, zone);
         let old = one.stage == Stage::Here && since(r.completed_at.as_ref(), now).is_none_or(|s| s > FRESH * 86400);
-        if old {
+        if old || absent(r, now).is_some_and(|s| s > DELETED) {
             continue;
         }
         // One that was hidden and then failed is told again. One that arrived as well as expected is not.
@@ -94,6 +98,12 @@ pub fn requests(library: &Library, asked: &Asked, now: Timestamp, zone: &TimeZon
 fn since(at: Option<&String>, now: Timestamp) -> Option<i64> {
     let at: Timestamp = at?.parse().ok()?;
     Some(now.duration_since(at).as_secs())
+}
+
+/// How long ago what is not in the library was downloaded, in seconds.
+fn absent(r: &MediaRequest, now: Timestamp) -> Option<i64> {
+    let over = r.status == "completed" && r.state == "processing";
+    since(Some(r.completed_at.as_ref().unwrap_or(&r.updated_at)), now).filter(|_| over)
 }
 
 fn read(library: &Library, r: &MediaRequest, now: Timestamp, zone: &TimeZone) -> Request {
@@ -113,6 +123,13 @@ fn read(library: &Library, r: &MediaRequest, now: Timestamp, zone: &TimeZone) ->
         "declined" => (Stage::Trouble, tr("Refusée", "Declined").to_owned()),
         "failed" => (Stage::Trouble, tr("Échec", "Failed").to_owned()),
         "pending" => (Stage::Coming, tr("En attente d’accord", "Waiting for approval").to_owned()),
+        _ if absent(r, now).is_some_and(|s| s > SCANNED) => {
+            let text = tr("Téléchargée, mais absente de la bibliothèque", "Downloaded, but not in the library");
+            (Stage::Trouble, text.to_owned())
+        }
+        _ if r.status == "completed" => {
+            (Stage::Coming, tr("Téléchargée, rangement en cours", "Downloaded, almost there").to_owned())
+        }
         state => match download {
             Some(d) if d.phase == "import_blocked" => {
                 (Stage::Trouble, tr("Téléchargé, mais bloqué au rangement", "Downloaded, but stuck").to_owned())
@@ -124,14 +141,16 @@ fn read(library: &Library, r: &MediaRequest, now: Timestamp, zone: &TimeZone) ->
     };
     let done = fresh.and_then(|d| d.percent).map(|p| (p as f32 / 100.).clamp(0., 1.));
     let unsent = r.targets.iter().all(|t| t.status == "failed");
+    let lost = r.state == "processing" && stage == Stage::Trouble && r.status == "completed";
     let leave = match r.state.as_str() {
+        _ if lost => Leave::Hide { sent: false },
         "pending" => Leave::Cancel,
         "approved" if unsent => Leave::Cancel,
         "failed" if r.targets.iter().all(|t| t.status != "completed") => Leave::Forget,
         "available" | "declined" | "failed" => Leave::Hide { sent: false },
         _ => Leave::Hide { sent: true },
     };
-    let again = (r.state == "failed").then(|| MediaRequestCreate {
+    let again = (r.state == "failed" || lost).then(|| MediaRequestCreate {
         media_type: r.media_type.clone(),
         tmdb_id: r.tmdb_id,
         title: r.title.clone(),
@@ -139,7 +158,7 @@ fn read(library: &Library, r: &MediaRequest, now: Timestamp, zone: &TimeZone) ->
         poster_path: r.poster_path.clone(),
         seasons: r.seasons.clone(),
     });
-    let steps = steps(r, &status, fresh, now, zone);
+    let steps = steps(r, &status, stage, fresh, now, zone);
     let key = (r.media_type.clone(), r.tmdb_id);
     Request {
         id: r.id.clone(),
@@ -223,6 +242,7 @@ const DAYS: (&str, &str) = ("jours", "days");
 fn steps(
     r: &MediaRequest,
     status: &str,
+    stage: Stage,
     fresh: Option<&RequestDownload>,
     now: Timestamp,
     zone: &TimeZone,
@@ -261,12 +281,15 @@ fn steps(
             all.push(step(tr("Dans la bibliothèque", "In the library"), when(r.completed_at.as_ref()), Mark::Done));
         }
         _ => {
-            let blocked = r.download.as_ref().is_some_and(|d| d.phase == "import_blocked");
             let size = fresh.and_then(|d| {
                 let (all, left) = (d.bytes_total?, d.bytes_left?);
                 Some(format!("{} {} {}", gigabytes(all.saturating_sub(left)), tr("sur", "of"), size(all)))
             });
-            all.push(step(status, size.unwrap_or_default(), if blocked { Mark::Wrong } else { Mark::Now }));
+            all.push(step(
+                status,
+                size.unwrap_or_default(),
+                if stage == Stage::Trouble { Mark::Wrong } else { Mark::Now },
+            ));
             all.push(next);
         }
     }
@@ -338,6 +361,21 @@ mod tests {
         r.download.as_mut().unwrap().updated_at = Some("2026-12-30T11:00:00Z".into());
         let read = one(&r);
         assert_eq!((read.status.as_str(), read.done), ("Téléchargement", None), "the figures are too old");
+    }
+
+    #[test]
+    fn what_was_deleted_after_its_download_is_no_longer_waited_for() {
+        let mut r = asked("processing");
+        r.status = "completed".into();
+        let shown = |r: &MediaRequest| {
+            let asked = Asked { all: vec![r.clone()], hidden: Default::default() };
+            requests(&Library::default(), &asked, now(), &TimeZone::UTC).0.pop().map(|r| (r.stage, r.again.is_some()))
+        };
+        assert_eq!(shown(&r), None, "that was three days ago");
+        r.updated_at = "2026-12-30T09:00:00Z".into();
+        assert_eq!(shown(&r), Some((Stage::Trouble, true)));
+        r.updated_at = "2026-12-30T11:50:00Z".into();
+        assert_eq!(shown(&r), Some((Stage::Coming, false)), "the library was not read again yet");
     }
 
     #[test]
