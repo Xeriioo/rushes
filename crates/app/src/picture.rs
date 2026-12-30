@@ -143,8 +143,8 @@ impl Picture {
 }
 
 /// The only gradient of the app: it keeps the title readable. GPUI has two stops per gradient, so the left one is
-/// made of two.
-pub fn shade(opacity: f32) -> impl IntoElement {
+/// made of two. `wide` is the share of the window that is dark all over.
+pub fn shade(opacity: f32, wide: f32) -> impl IntoElement {
     let ramp = |angle, from: u32, to: u32| {
         linear_gradient(angle, linear_color_stop(rgba(from), 0.), linear_color_stop(rgba(to), 1.))
     };
@@ -152,14 +152,14 @@ pub fn shade(opacity: f32) -> impl IntoElement {
         .absolute()
         .inset_0()
         .opacity(opacity)
-        .child(div().absolute().left_0().top_0().h_full().w(gpui::relative(0.42)).bg(ramp(90., 0x000000bb, 0x00000099)))
+        .child(div().absolute().left_0().top_0().h_full().w(gpui::relative(wide)).bg(ramp(90., 0x000000bb, 0x00000099)))
         .child(
             div()
                 .absolute()
-                .left(gpui::relative(0.42))
+                .left(gpui::relative(wide))
                 .top_0()
                 .h_full()
-                .w(gpui::relative(0.34))
+                .w(gpui::relative((1. - wide).min(0.34)))
                 .bg(ramp(90., 0x00000099, 0x00000000)),
         )
         .child(

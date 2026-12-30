@@ -1403,7 +1403,7 @@ impl Render for Screen {
             }))
             .children((black > 0.01).then(|| div().absolute().inset_0().bg(gpui::black()).opacity(black)))
             .child(self.picture.render(self.motion.picture(), films, reduced, window, cx))
-            .child(picture::shade(self.motion.shade.alpha()))
+            .child(picture::shade(self.motion.shade.alpha(), layout::shaded(self.motion.frame)))
             .children(self.motion.head_shade().map(|dark| div().absolute().inset_0().bg(gpui::black()).opacity(dark)))
             .child(self.title_block(window, cx))
             .children(self.open_actions(cx))

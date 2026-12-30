@@ -69,6 +69,11 @@ pub fn names_w(f: Frame) -> f32 {
     (f.content() - 2. * SHELF_PITCH + 16. - 24.).clamp(300., 460.)
 }
 
+/// Size of their letters: a full name fits.
+pub fn names_size(f: Frame) -> f32 {
+    50. * (names_w(f) / 420.).clamp(0.75, 1.)
+}
+
 /// Where the large posters start in the page, and how many stand on a line.
 fn shelf(page: Page, f: Frame) -> (f32, f32, usize) {
     let (left, top) = if page == Page::Collections { (names_w(f) + 24., 56.) } else { (310., 158.) };
@@ -191,7 +196,7 @@ pub fn layout(s: &State, f: Frame, aspect: f32) -> Goals {
         picture,
         info_x: match (title, s.open) {
             (true, true) => LEFT + 180.,
-            (true, false) => LEFT + 222.,
+            (true, false) => LEFT + title_poster_w(f) + 22.,
             _ => LEFT,
         },
         info_y: match (title, s.open) {
@@ -591,9 +596,25 @@ pub fn row_follow(sx: f32, k: usize, count: usize, f: Frame) -> f32 {
     to.clamp(0., row_max(count, f))
 }
 
+/// In a low window the poster stays under the way back.
+fn title_poster_w(f: Frame) -> f32 {
+    ((f.h - 342.) * 2. / 3.).clamp(120., 200.)
+}
+
+/// The room of the overview on the title page, which ends with the content of a small window.
+pub fn overview_w(f: Frame) -> f32 {
+    (f.w - RIGHT - LEFT - title_poster_w(f) - 22.).clamp(200., 560.)
+}
+
+/// How much of the picture is dark behind the texts on its left, as a share of the window.
+pub fn shaded(f: Frame) -> f32 {
+    (605. / f.w).clamp(0.42, 0.76)
+}
+
 /// The poster of the title page. It makes itself small when the page opens.
 pub fn title_poster(open: bool, f: Frame) -> Poster {
-    let (x, y, width) = if open { (LEFT + 64., 28., 96.) } else { (LEFT, f.h - 566., 200.) };
+    let (x, y, width) =
+        if open { (LEFT + 64., 28., 96.) } else { (LEFT, f.h - 266. - 1.5 * title_poster_w(f), title_poster_w(f)) };
     Poster { x, y, scale: width / POSTER_W, opacity: 1., caption: 0. }
 }
 
@@ -819,6 +840,8 @@ mod tests {
         let title = at(View::Title, false, Page::Home);
         assert_eq!((title.info_x, title.info_y), (322., 420.));
         assert_eq!((title_poster(false, F).x, title_poster(false, F).y), (100., 334.));
+        let low = Frame { w: 900., h: 620. };
+        assert!(title_poster(false, low).y >= 76. && overview_w(low) < 560.);
     }
 
     #[test]

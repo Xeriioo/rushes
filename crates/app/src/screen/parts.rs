@@ -118,6 +118,7 @@ impl Screen {
                     }))
                     .children(self.keep_button(film, cx))
             });
+        let wide = layout::overview_w(m.frame);
         div()
             .absolute()
             .left(px(m.info_x.get()))
@@ -146,11 +147,11 @@ impl Screen {
                         div()
                             .absolute()
                             .top(px(32. + 32. * m.overview.alpha()))
-                            .w(px(560.))
+                            .w(px(wide))
                             .opacity(m.overview.alpha())
                             .body(15.5)
                             .line_height(px(23.25))
-                            .child(Paragraph::new(film.overview.clone(), 560.).lines(3)),
+                            .child(Paragraph::new(film.overview.clone(), wide).lines(3)),
                     )
                     .children(ratings.map(|ratings| {
                         div().absolute().top(px(31.)).opacity(second * (2. * around - 1.).max(0.)).child(ratings)

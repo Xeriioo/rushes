@@ -88,7 +88,7 @@ impl Screen {
                 .h(px(NAME_H))
                 .opacity(e)
                 .cursor_pointer()
-                .heading(50., "Geist T35")
+                .heading(layout::names_size(self.motion.frame), "Geist T35")
                 .line_height(px(NAME_H))
                 .truncate()
                 .text_color(mix(alpha(t.muted, 0.75), t.fg, on.clamp(0., 1.)))
