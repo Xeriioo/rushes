@@ -102,30 +102,32 @@ fn split(rdev: u64) -> DrmDevice {
 /// A GBM device on an open DRM node; destroyed before the node is closed.
 pub(super) struct Device {
     raw: NonNull<c_void>,
-    node: File,
+    _node: File,
+    decoder: File,
 }
 
 impl Device {
     pub(super) fn open(node: &Node) -> Result<Rc<Device>> {
         let path = node.path.display();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&node.path)
-            .map_err(|e| render_err(format!("{path} cannot be opened: {e}")))?;
+        let open = || {
+            let file = OpenOptions::new().read(true).write(true).open(&node.path);
+            file.map_err(|e| render_err(format!("{path} cannot be opened: {e}")))
+        };
+        let (file, decoder) = (open()?, open()?);
         // SAFETY: the fd is an open DRM node that outlives the device (`Drop` destroys it first).
         let raw = unsafe { gbm_create_device(file.as_raw_fd()) };
         let raw = NonNull::new(raw).ok_or_else(|| render_err(format!("no GBM device on {path}")))?;
-        Ok(Rc::new(Device { raw, node: file }))
+        Ok(Rc::new(Device { raw, _node: file, decoder }))
     }
 
     pub(super) fn as_ptr(&self) -> *mut c_void {
         self.raw.as_ptr()
     }
 
-    /// The open node, handed to mpv so its VA-API decoder uses the same device.
-    pub(super) fn node_fd(&self) -> c_int {
-        self.node.as_raw_fd()
+    /// The same node opened apart, for mpv's VA-API decoder. Buffer handles belong to an open file: through one file,
+    /// the decoder closed handles that OpenGL still used, and Mesa aborted on the first picture of one film in ten.
+    pub(super) fn decoder_fd(&self) -> c_int {
+        self.decoder.as_raw_fd()
     }
 }
 

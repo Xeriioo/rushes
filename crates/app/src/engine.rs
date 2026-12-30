@@ -26,6 +26,11 @@ impl Engine {
             option("audio-client-name", crate::NAME),
             // The server is asked again after ten seconds without a picture: mpv must have given up by then.
             option("network-timeout", "10"),
+            // With its default filters a picture takes a laptop on battery the time of a whole refresh, and the
+            // interface that moves over the film loses one. These take half.
+            option("scale", "catmull_rom"),
+            option("dscale", "bilinear"),
+            option("cscale", "bilinear"),
         ];
         match fonts() {
             Ok(dir) => extra_options.push(option("sub-fonts-dir", &dir.to_string_lossy())),
