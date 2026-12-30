@@ -2,8 +2,9 @@
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, CursorStyle, MouseButton, Window, div, px};
+use library::Art;
 use ui::theme::{Type, over, theme};
-use ui::{Button, Look, Tip};
+use ui::{Button, Look, Tip, art};
 
 use super::Screen;
 use super::film::heading;
@@ -16,7 +17,32 @@ const RADIUS: f32 = 15.;
 /// How much of the film was seen, under it.
 const LINE: f32 = 3.;
 
+/// The page the film comes back over. The picture goes with the film and the title is that of the film from the first
+/// image: without this the page would be gone at once, instead of under the black that comes in.
+pub(super) struct Under {
+    title: usize,
+    still: Option<Art>,
+}
+
 impl Screen {
+    /// The page that goes, for as long as something of it shows.
+    pub(super) fn under(&self) -> Option<&Under> {
+        self.under.as_ref().filter(|_| self.state.view == View::Play && self.motion.black.alpha() < 0.99)
+    }
+
+    /// Its picture.
+    pub(super) fn under_still(&self, window: &Window, cx: &gpui::App) -> Option<AnyElement> {
+        let still = self.under()?.still.as_ref()?;
+        let view = window.viewport_size();
+        let image = art::get(still, view.width.into(), view.height.into(), window, cx)?;
+        Some(div().absolute().inset_0().child(art::instant(image, 0.)).into_any_element())
+    }
+
+    /// The title whose name is on the picture, and whether it is only going.
+    pub(super) fn on_picture(&self) -> (usize, bool) {
+        self.under().map_or((self.state.current, false), |under| (under.title, true))
+    }
+
     /// The film leaves the window to its page, and goes on in the corner.
     pub(super) fn shrink_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.view != View::Play {
@@ -43,6 +69,8 @@ impl Screen {
         // At once at the size it will have: it is looked at from the first image.
         p.forget_size();
         let title = self.library.find(&p.key);
+        let still = self.library.titles.get(self.behind()).and_then(|t| t.backdrop.clone());
+        self.under = Some(Under { title: self.state.current, still });
         self.state.mini = false;
         if let Some(title) = title.filter(|&t| t != self.state.current || self.state.view != View::Title) {
             self.open_title(title, window, cx);
