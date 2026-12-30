@@ -108,6 +108,14 @@ impl Screen {
         if page == Page::Series { &self.browse.series } else { &self.browse.films }
     }
 
+    /// The titles whose picture suits the page: what is chosen on the wall, what is new on the front page.
+    pub(super) fn front_picture(&self) -> &[usize] {
+        match self.state.only.as_ref().is_some_and(|only| only.genre.is_some() || only.maker.is_some()) {
+            true => &self.state.list,
+            false => &self.front(self.state.page).recent,
+        }
+    }
+
     /// Cuts the wall in groups that say where one is.
     pub(super) fn refresh_groups(&mut self) {
         self.browse.groups.clear();
@@ -239,6 +247,7 @@ impl Screen {
             .overflow_hidden()
             .opacity(opacity)
             .child(div().absolute().left(px(LEFT)).top_0().child(content))
+            .child(ui::veil(self.motion.scroll(), cx))
             .into_any_element()
     }
 

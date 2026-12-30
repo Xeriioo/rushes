@@ -136,6 +136,8 @@ pub struct Screen {
     title_in: Entrance,
     page_in: Entrance,
     last_page: Option<Page>,
+    /// Whether the picture behind is the one of the home page, and since when.
+    ours: (bool, Instant),
     /// The page last open: what the drawer still shows while it closes.
     shown: Page,
     last_input: Instant,
@@ -289,6 +291,7 @@ impl Screen {
             title_in: Entrance::now(),
             page_in: Entrance::now(),
             last_page: None,
+            ours: (true, Instant::now()),
             shown: Page::Home,
             last_input: Instant::now(),
             last_wheel: Instant::now(),
@@ -417,6 +420,7 @@ impl Screen {
     fn changed(&mut self, cx: &mut Context<Self>) {
         let frame = self.motion.frame;
         self.state.recent_top = home::sections(&self.home, frame).recent_top;
+        self.propose_folders(cx);
         self.refresh_person();
         self.refresh_shelf();
         self.state.refresh(&self.library, &self.home.recent);
@@ -430,7 +434,11 @@ impl Screen {
             self.page_in = Entrance::now();
             self.shown = page.unwrap_or(self.shown);
         }
-        let current = self.state.current;
+        let current = self.behind();
+        let ours = current == self.state.current;
+        if ours != self.ours.0 {
+            self.ours = (ours, Instant::now());
+        }
         match self.library.titles.get(current) {
             Some(title) => self.picture.show(current, title.backdrop.clone(), self.side),
             None => self.picture.show(usize::MAX, Some(Art::Welcome), 0.),
@@ -438,6 +446,21 @@ impl Screen {
         self.aim_preview(cx);
         self.follow_history(cx);
         cx.notify();
+    }
+
+    /// The title whose picture is behind everything. A page has one of its own above its drawer: the one of the home page
+    /// may have nothing to do with it, or be black at the top.
+    fn behind(&self) -> usize {
+        let current = self.state.current;
+        if self.state.view != View::Home || !self.state.open || self.playing.is_some() {
+            return current;
+        }
+        let drawn = |k: &&usize| self.library.titles.get(**k).is_some_and(|t| t.backdrop.is_some());
+        match self.state.page {
+            Page::Films | Page::Series => self.front_picture().iter().find(drawn).copied().unwrap_or(current),
+            Page::Collections => self.state.shelf.iter().find(drawn).copied().unwrap_or(current),
+            _ => current,
+        }
     }
 
     fn focus_row(&mut self, k: usize, cx: &mut Context<Self>) {
@@ -1268,6 +1291,7 @@ impl Render for Screen {
         }
         let moving = self.motion.step(&self.state, now, reduced) | self.picture.step(reduced, window, cx);
         let moving = moving | self.step_film(reduced, cx) | self.preview.fading();
+        let moving = moving | (!reduced && ui::anim::since(self.ours.1) < film::FADE);
         let shown = [self.asks.entered, self.find.entered, self.settings_page.entered];
         let still = self.title_in.done(600)
             && self.page_in.done(1300)
@@ -1282,7 +1306,13 @@ impl Render for Screen {
         let t = theme(cx);
         let black = self.motion.black.alpha();
         let film = self.playing.as_ref().filter(|_| !self.state.mini).and_then(|p| p.picture());
-        let film = film.or_else(|| self.preview.picture());
+        // The film of the home page goes with its picture.
+        let (ours, turned) = self.ours;
+        let part =
+            if reduced { 1. } else { (ui::anim::since(turned).as_secs_f32() / film::FADE.as_secs_f32()).min(1.) };
+        let part = if ours { part } else { 1. - part };
+        let run = || self.preview.picture().map(|(picture, opacity)| (picture, opacity * part));
+        let film = film.or_else(|| run().filter(|(_, opacity)| *opacity > 0.));
         // Under a film that comes in, the last picture stays whole. Over a still, it goes.
         let last = self.leaving.as_ref().map(|(picture, since)| {
             let gone = (ui::anim::since(*since).as_secs_f32() / film::FADE.as_secs_f32()).min(1.);

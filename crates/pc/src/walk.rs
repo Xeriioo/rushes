@@ -299,3 +299,26 @@ pub(crate) fn subtitles(folder: &Folder, keys: &HashSet<&str>, key: &str, alone:
 pub(crate) fn image(folder: &Folder, names: &[&str]) -> Option<PathBuf> {
     names.iter().find_map(|name| IMAGES.iter().find_map(|e| folder.files.get(&format!("{name}.{e}")).cloned()))
 }
+/// How many videos a folder holds, in it and just below, up to `most`. For a folder that was not chosen: it is not read
+/// further than that.
+pub fn count_videos(folder: &Path, most: usize) -> usize {
+    let mut found = 0;
+    let mut waiting = vec![(folder.to_path_buf(), 0)];
+    while let Some((folder, depth)) = waiting.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let (path, kind) = (entry.path(), entry.file_type());
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if kind.as_ref().is_ok_and(|k| k.is_dir()) && depth < 2 {
+                waiting.push((path, depth + 1));
+            } else if extension(&path).is_some_and(|e| VIDEOS.contains(&e.as_str())) {
+                found += 1;
+                if found >= most {
+                    return found;
+                }
+            }
+        }
+    }
+    found
+}

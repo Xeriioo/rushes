@@ -322,6 +322,8 @@ impl Screen {
             .overflow_hidden()
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // The pointer is still here after a click on a page: the wheel is for that page.
+            .on_scroll(cx.listener(Self::wheel))
             .on_hover(cx.listener(|this, on, _, cx| {
                 this.state.rail_open = *on;
                 this.changed(cx);

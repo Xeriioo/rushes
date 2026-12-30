@@ -99,6 +99,8 @@ modules:
         - --share=network
       env:
         CARGO_HOME: /run/build/rushes/cargo
+        # Each job links or compiles in several GB: the runner of GitHub dies with more.
+        CARGO_BUILD_JOBS: "2"
         LIBCLANG_PATH: /usr/lib/sdk/llvm22/lib
         # Takes the place of the flags of .cargo/config.toml, which ask for mold.
         RUSTFLAGS: -Cforce-frame-pointers=no

@@ -21,7 +21,7 @@ use super::film::What;
 use super::hello::Step;
 use crate::data;
 use crate::engine::Engine;
-use crate::files::{Ask, file_name};
+use crate::files::{Ask, file_name, likely_folders};
 use crate::i18n::{count, tr};
 use crate::layout::{LEFT, PC_FOLDER, PC_HEAD, PC_HIT, PC_NAME, PC_ROW, PC_TOP, RIGHT};
 use crate::state::{Page as Open, View};
@@ -39,6 +39,9 @@ pub struct Page {
     pub field: Entity<TextField>,
     hits: Vec<Hit>,
     asking: Task<()>,
+    /// Folders of the user that hold videos, proposed while none is chosen.
+    proposed: Option<Vec<(PathBuf, usize)>>,
+    looking: Task<()>,
 }
 
 /// A line of the list.
@@ -69,6 +72,8 @@ impl Page {
             field: cx.new(|cx| TextField::new(tr("Titre du film ou de la série", "Title of the film or series"), cx)),
             hits: Vec::new(),
             asking: Task::ready(()),
+            proposed: None,
+            looking: Task::ready(()),
         }
     }
 }
@@ -141,12 +146,31 @@ impl Screen {
         self.changed(cx);
     }
 
+    /// Looks for folders to propose, the first time the page is open without any.
+    pub(super) fn propose_folders(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.state.open && self.state.page == Open::ThisPc && self.settings.folders.is_empty();
+        if !wanted || self.local.proposed.is_some() || self.backend.is_none() {
+            return;
+        }
+        self.local.proposed = Some(Vec::new());
+        let found = cx.background_executor().spawn(async { likely_folders() });
+        self.local.looking = cx.spawn(async move |this, cx| {
+            let found = found.await;
+            _ = this.update(cx, |this, cx| {
+                this.local.proposed = Some(found);
+                cx.notify();
+            });
+        });
+    }
+
     /// Height of the page.
     pub(super) fn local_height(&self) -> f32 {
         let lines = match self.state.copies {
             true => self.shelves_kept().len() as f32 * PC_ROW,
             false => {
-                let below = 20. + self.settings.folders.len() as f32 * PC_FOLDER + 44.;
+                let proposed = self.local.proposed.as_ref().filter(|_| self.settings.folders.is_empty());
+                let proposed = proposed.map_or(0., |found| found.len() as f32 * PC_ROW + 14.);
+                let below = 20. + self.settings.folders.len() as f32 * PC_FOLDER + proposed + 44.;
                 self.local.files.len() as f32 * PC_ROW + self.panel_height() + below
             }
         };
@@ -598,6 +622,38 @@ impl Screen {
                 .label(tr("Ajouter un dossier", "Add a folder"))
                 .on_click(cx.listener(|this, _, window, cx| this.choose_folder(window, cx)));
             let y = if self.settings.folders.is_empty() { top } else { top + 8. };
+            let proposed = self.local.proposed.iter().flatten().filter(|_| self.settings.folders.is_empty());
+            let mut below = 0.;
+            for (k, (folder, videos)) in proposed.enumerate() {
+                let (name, path) = (file_name(folder), folder.clone());
+                let videos = count(*videos, ("vidéo", "video"), ("vidéos", "videos"));
+                let line = div()
+                    .absolute()
+                    .left_0()
+                    .top(px(top + below))
+                    .w_full()
+                    .max_w(px(640.))
+                    .h(px(PC_ROW))
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(icon("folder", 20., t.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().medium(15.5).text_color(t.fg).truncate().child(name))
+                            .child(div().body(13.5).text_color(t.muted).child(videos)),
+                    )
+                    .child(Button::new(("propose", k), Look::Tile).small().label(tr("Ajouter", "Add")).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.add_folders(vec![path.clone()], window, cx);
+                        }),
+                    ));
+                lines.push(line.into_any_element());
+                below += PC_ROW;
+            }
+            let y = if below > 0. { y + below + 14. } else { y };
             lines.push(div().absolute().left_0().top(px(y)).child(add).into_any_element());
         }
         lines

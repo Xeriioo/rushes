@@ -20,6 +20,6 @@ pub use input::TextField;
 pub use paragraph::Paragraph;
 pub use slider::Slider;
 pub use stars::Stars;
-pub use theme::{Theme, theme};
+pub use theme::{Theme, theme, veil};
 pub use tile::{Caption, Tile};
 pub use tooltip::Tip;
