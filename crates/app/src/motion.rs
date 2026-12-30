@@ -54,6 +54,7 @@ impl Poster {
         self.y.goal = goal.y;
         self.scale.goal = goal.scale;
         self.opacity.goal = goal.opacity;
+        self.opacity.tune = Tune::FADE;
         self.caption.goal = goal.caption;
         self.leaving = false;
     }
@@ -356,6 +357,7 @@ impl Motion {
             if home && s.open {
                 poster.scale.goal = 0.8;
                 poster.opacity.goal = 0.;
+                poster.opacity.tune = Tune::LEAVE;
             } else {
                 // They sink with the drawer.
                 poster.y.goal = f.h + 78. + self.sy.goal;
@@ -363,6 +365,12 @@ impl Motion {
                 poster.opacity.goal = if away { 0. } else { 1. };
             }
         }
+    }
+
+    /// How dark the picture is behind the small heading of an open page, where text runs over all of it.
+    pub fn head_shade(&self) -> Option<f32> {
+        let dark = 0.45 * (1. - self.around.alpha());
+        (dark > 0.005).then_some(dark)
     }
 
     /// The nearest place on whole pixels of the screen.

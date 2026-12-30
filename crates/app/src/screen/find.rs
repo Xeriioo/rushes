@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, Focusable, MouseButton, MouseMoveEvent, Task, Window, div, px};
-use library::Art;
+use library::model::Only;
 use library::text::fold;
+use library::{Art, Kind};
 use ui::anim::{Entrance, use_spring};
 use ui::spring::Tune;
 use ui::theme::{Type, theme};
@@ -13,7 +14,8 @@ use ui::{TextField, art, icon};
 
 use super::Screen;
 use super::parts::RAIL;
-use crate::i18n::tr;
+use crate::data;
+use crate::i18n::{count, tr};
 use crate::layout::{FIND_INPUT, FIND_ROW, FIND_TOP, FIND_W};
 use crate::meter;
 use crate::state::{Page, View};
@@ -22,7 +24,8 @@ use crate::state::{Page, View};
 const FOLLOW: Duration = Duration::from_millis(120);
 const TITLES: usize = 4;
 const PEOPLE: usize = 3;
-const LINES: usize = 7;
+const NAMES: usize = 2;
+const LINES: usize = 8;
 const PAD: f32 = 10.;
 
 #[derive(Clone, PartialEq)]
@@ -30,6 +33,9 @@ enum What {
     Title(usize),
     Person(String),
     Page(usize),
+    /// What a director made, or the titles of a genre.
+    Wall(Page, Only),
+    Random,
     /// One that is not in the rail.
     Dated(Page),
     Theme,
@@ -61,6 +67,11 @@ pub(super) struct Find {
 }
 
 impl Find {
+    #[cfg(test)]
+    pub fn names(&self) -> Vec<String> {
+        self.hits.iter().map(|hit| hit.name.clone()).collect()
+    }
+
     pub fn new(cx: &mut Context<Screen>) -> Self {
         Self {
             field: cx.new(|cx| TextField::new(tr("Film, série, personne", "Movie, series, person"), cx)),
@@ -200,6 +211,7 @@ impl Screen {
             art: photo.clone(),
             icon: "heart",
         });
+        let names = self.named(&q);
         let plain =
             |what, name: &str, note: &str, icon| Hit { what, name: name.into(), note: note.into(), art: None, icon };
         let mut actions: Vec<Hit> = RAIL
@@ -212,12 +224,13 @@ impl Screen {
         actions.push(plain(What::Dated(Page::Calendar), tr("Calendrier", "Calendar"), page, "calendar"));
         actions.push(plain(What::Dated(Page::History), tr("Historique", "History"), page, "history"));
         let action = tr("Action", "Action");
+        actions.push(plain(What::Random, tr("Un film au hasard", "A random movie"), action, "shuffle"));
         actions.push(plain(What::Theme, tr("Clair ou sombre", "Light or dark"), action, "gear"));
         if self.client().is_some() {
             actions.push(plain(What::Profile, tr("Changer de profil", "Switch profile"), action, "home"));
         }
         actions.retain(|a| fold(&a.name).contains(&q));
-        let mut hits: Vec<Hit> = titles.chain(people).chain(actions).take(LINES).collect();
+        let mut hits: Vec<Hit> = titles.chain(names).chain(people).chain(actions).take(LINES).collect();
         if hits.is_empty() {
             let name = format!("{} « {query} »", tr("Demander", "Request"));
             hits.push(plain(What::Request, &name, tr("Pas dans ta bibliothèque", "Not in your library"), "inbox"));
@@ -227,6 +240,62 @@ impl Screen {
         self.find.at = chosen.and_then(|c| hits.iter().position(|h| h.what == c)).unwrap_or(0);
         self.find.hits = hits;
         meter::took("search", since);
+    }
+
+    /// The directors and the genres whose name has a word that starts with `q`.
+    fn named(&self, q: &str) -> Vec<Hit> {
+        if q.chars().count() < 2 {
+            return Vec::new();
+        }
+        let inside = format!(" {q}");
+        let starts = |name: &str| {
+            let name = fold(name);
+            name.starts_with(q) || name.contains(&inside)
+        };
+        let films = [
+            (Page::Films, Kind::Film, ("film", "movie"), ("films", "movies")),
+            (Page::Series, Kind::Series, ("série", "series"), ("séries", "series")),
+        ];
+        let (mut makers, mut genres) = (Vec::new(), Vec::new());
+        for (page, kind, one, many) in films {
+            let hit = |only, name: &str, titles: &[usize], icon| Hit {
+                what: What::Wall(page, only),
+                name: name.to_owned(),
+                note: count(titles.len(), one, many),
+                art: None,
+                icon,
+            };
+            for (name, titles) in self.library.makers(kind).iter().filter(|(name, _)| starts(name)) {
+                makers.push(hit(Only { maker: Some(name.clone()), ..Only::default() }, name, titles, "film"));
+            }
+            for (name, titles) in self.library.genres(kind).iter().filter(|(name, _)| starts(data::genre(name))) {
+                let only = Only { genre: Some(name.clone()), ..Only::default() };
+                genres.push(hit(only, data::genre(name), titles, "grid"));
+            }
+        }
+        makers.truncate(NAMES);
+        genres.truncate(NAMES);
+        makers.into_iter().chain(genres).collect()
+    }
+
+    /// The page of a film nobody has seen here yet, never the one that is open.
+    pub(super) fn open_random(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let all = |new: bool| -> Vec<usize> {
+            let titles = self.library.titles.iter().enumerate();
+            let wanted = titles.filter(|(i, t)| {
+                let started = t.seen || t.progress > 0.;
+                t.kind == kind && *i != self.state.current && self.playable(t) && !(new && started)
+            });
+            wanted.map(|(i, _)| i).collect()
+        };
+        let mut found = all(true);
+        if found.is_empty() {
+            found = all(false);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        if let Some(&title) = found.get(now.subsec_micros() as usize % found.len().max(1)) {
+            self.open_title(title, window, cx);
+        }
     }
 
     fn follow_hit(&mut self, cx: &mut Context<Self>) {
@@ -280,6 +349,11 @@ impl Screen {
                     self.open_person(id, name, photo, cx);
                 }
             }
+            What::Wall(page, only) => {
+                self.go(page, window, cx);
+                self.open_wall(only, window, cx);
+            }
+            What::Random => self.open_random(Kind::Film, window, cx),
             What::Page(i) => self.go(Page::from_tab(i), window, cx),
             What::Dated(page) => self.open_dated(page, window, cx),
             What::Theme => self.set(|s| s.light = !s.light, window, cx),

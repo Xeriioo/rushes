@@ -427,6 +427,20 @@ fn the_search_goes_everywhere(cx: &mut TestAppContext) {
     w.until("the search is about it", |s| s.asks.count() == 0);
     w.keys("escape escape");
     w.at(View::Home, false, Page::Home);
+    w.keys("h a s a r d enter");
+    w.at(View::Title, false, Page::Home);
+    w.keys("escape");
+    // The name of a director leads to what they made.
+    let maker = w.get(|s| s.library.makers(library::Kind::Film)[0].0.clone());
+    w.keys("ctrl-k");
+    w.cx.simulate_input(&maker);
+    w.pass();
+    let k = w.get(|s| s.find.names().iter().position(|name| *name == maker).unwrap());
+    w.click(&format!("hit-{k}"));
+    w.at(View::Home, true, Page::Films);
+    assert_eq!(w.get(|s| s.state.only.clone().and_then(|only| only.maker)), Some(maker));
+    w.keys("escape escape");
+    w.at(View::Home, false, Page::Home);
     w.keys("c h a n g e r enter");
     assert_eq!(w.get(|s| s.state.view), View::Hello);
 }

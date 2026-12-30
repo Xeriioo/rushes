@@ -28,6 +28,8 @@ impl Tune {
     pub const CONTROLS: Self = Self::new(90., 1.);
     /// Opacities: quick, and never past their goal.
     pub const FADE: Self = Self::new(320., 1.);
+    /// What leaves the place where something else comes in.
+    pub const LEAVE: Self = Self::new(1500., 1.);
 
     pub const fn new(stiffness: f32, ratio: f32) -> Self {
         Self { stiffness, ratio }

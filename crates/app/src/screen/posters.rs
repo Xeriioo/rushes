@@ -28,7 +28,15 @@ impl Screen {
         });
         let posters: Vec<AnyElement> =
             shown.into_iter().filter_map(|(title, poster)| self.poster(title, poster, top, window, cx)).collect();
-        div().absolute().left_0().top(px(top)).w(px(f.w)).h(px((f.h - top).max(0.))).overflow_hidden().children(posters)
+        div()
+            .absolute()
+            .left_0()
+            .top(px(top))
+            .w(px(f.w))
+            .h(px((f.h - top).max(0.)))
+            .overflow_hidden()
+            .children(posters)
+            .when(self.shown.is_wall(), |d| d.child(ui::veil(self.motion.scroll(), cx)))
     }
 
     fn poster(

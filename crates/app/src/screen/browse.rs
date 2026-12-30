@@ -448,6 +448,16 @@ impl Screen {
                     ),
             )
             .child(field)
+            .when(!walled, |d| {
+                let kind = if films { library::Kind::Film } else { library::Kind::Series };
+                d.child(
+                    Button::new("random", Look::Tile)
+                        .small()
+                        .icon("shuffle")
+                        .name(tr("Au hasard", "Pick one at random"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_random(kind, window, cx))),
+                )
+            })
             .when(walled, |d| {
                 let unseen = only.unseen;
                 d.child(

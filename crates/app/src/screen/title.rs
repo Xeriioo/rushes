@@ -673,7 +673,7 @@ impl Screen {
             let head = div().h(px(38.)).section().text_color(t.fg).child(tr("Fichier", "File"));
             let facts = data::details(film, &sheet.facts).into_iter().map(|(name, value)| {
                 div()
-                    .w(px((f.content() - 4. * 28.) / 5.))
+                    .w(px(((f.content() - 4. * 28.) / 5.).floor()))
                     .child(div().body(13.5).text_color(t.muted).child(name))
                     .child(div().mt(px(2.)).medium(14.5).text_color(t.fg).truncate().child(value))
             });
