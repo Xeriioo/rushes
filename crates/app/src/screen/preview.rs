@@ -156,7 +156,8 @@ impl Screen {
             engine.tell(|p| p.stop());
             self.preview.used = Instant::now();
         }
-        self.preview.stream = None;
+        // Without its shape no frame is shown: the last ones come after it was stopped.
+        (self.preview.stream, self.preview.aspect) = (None, None);
         self.preview.of = wanted.as_ref().map(|(title, ..)| title.clone());
         self.preview.start = match wanted {
             None => Task::ready(()),
@@ -241,6 +242,9 @@ impl Screen {
 
     fn preview_frame(&mut self, cx: &mut Context<Self>) {
         let preview = &mut self.preview;
+        if preview.of.is_none() {
+            return;
+        }
         if preview.shown.is_none() {
             let picture = preview.engine.as_ref().and_then(|e| e.film()).and_then(|f| f.picture());
             // The first frames can still have the shape of the last film, with black around.

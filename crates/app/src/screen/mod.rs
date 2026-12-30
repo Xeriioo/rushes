@@ -488,6 +488,7 @@ impl Screen {
             self.page_in = Entrance::now();
             self.shown = page.unwrap_or(self.shown);
         }
+        self.page.unfolded = self.state.view == View::Title && (self.page.unfolded || self.state.open);
         let current = self.behind();
         let ours = current == self.state.current;
         if ours != self.ours.0 {

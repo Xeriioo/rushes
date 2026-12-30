@@ -246,6 +246,10 @@ impl Motion {
             // Under the window however far the page was scrolled: that is taken out when they are drawn.
             let scrolled = if shown { 0. } else { s.ly };
             card.y.goal = layout::card_top(drawer, k.saturating_sub(first), f) + scrolled;
+            if drawer == Some(layout::TITLE_TOP) {
+                // They came in one after the other. From now on they are part of the page, and what is under them too.
+                card.y.tune = Tune::DRAWER;
+            }
             card.scale.goal = if shown && s.hot_card == Some(k) { 1.04 } else { 1. };
         }
     }
@@ -812,6 +816,24 @@ mod tests {
         settle(&mut m, &s);
         let tops: Vec<f32> = (0..6).map(|k| m.card_y(k).unwrap()).collect();
         assert!(tops.iter().all(|y| *y > F.h - 1.), "they stay in the window: {tops:?}");
+    }
+
+    #[test]
+    fn cards_go_with_the_page_that_unfolds() {
+        let mut s = state(100);
+        s.open_title(3);
+        s.strip = Strip { count: 6, ..s.strip };
+        let mut m = Motion::new(&s, F, 2.4);
+        settle(&mut m, &s);
+        for open in [true, false] {
+            s.open = open;
+            m.aim(&s, F, 2.4);
+            for _ in 0..40 {
+                m.advance(&s, DT, false);
+                let from = |k: usize| m.card_y(k).unwrap() - m.drawer_top();
+                assert!((0..6).all(|k| (from(k) - layout::CARDS_TOP).abs() < 1.5), "{:?}", [0, 5].map(from));
+            }
+        }
     }
 
     #[test]

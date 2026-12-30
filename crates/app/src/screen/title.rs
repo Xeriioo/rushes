@@ -37,6 +37,8 @@ pub(super) struct Open {
     pub person: Person,
     /// The episode it was opened for, until its card is there.
     pub aim: Option<String>,
+    /// Its open page was seen. A drawer that comes down from another page does not show it on the way.
+    pub unfolded: bool,
     /// Something of it plays as soon as its episodes are known.
     pub play: bool,
     /// The strip was opened over the film: it only has scenes, even while it leaves.
@@ -664,6 +666,9 @@ impl Screen {
         let f = self.motion.frame;
         // Only what shows is built: at rest the page is under the window.
         if self.state.view != View::Title || self.motion.drawer_top() + self.low_top() > f.h {
+            return None;
+        }
+        if !self.page.unfolded && self.drag.is_none() {
             return None;
         }
         let film = self.film().filter(|film| film.id == self.page.sheet.id && self.page.ready)?;
