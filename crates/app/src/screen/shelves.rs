@@ -282,6 +282,8 @@ fn scene_note(film: &Title) -> String {
     match film.progress {
         p if p > 0. && film.is_series() && film.next.is_none() => tr("Épisode en cours", "Episode in progress").into(),
         p if p > 0. => data::left(film),
+        // Its next episode was not started.
+        _ if film.next.is_some() => data::left(film),
         _ if film.is_series() => data::under(film),
         _ => data::ends(film.minutes),
     }

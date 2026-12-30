@@ -51,11 +51,16 @@ impl Screen {
         };
         let at_home = !matches!(self.state.view, View::Title | View::Play | View::End);
         let meta = match at_home {
-            true if film.progress > 0. => data::left(film),
+            true if film.progress > 0. || film.next.is_some() => data::left(film),
             true => data::facts(film),
             false => data::page_facts(film),
         };
         let play = match film.progress {
+            p if p <= 0.
+                && let Some(next) = &film.next =>
+            {
+                format!("{} {}", tr("Regarder l’épisode", "Watch episode"), next.number)
+            }
             p if p <= 0. || !self.settings.resume => tr("Regarder", "Watch").to_owned(),
             _ if film.is_series() => match &film.next {
                 Some(next) => format!("{} {}", tr("Reprendre l’épisode", "Resume episode"), next.number),
