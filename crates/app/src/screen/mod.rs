@@ -1329,7 +1329,7 @@ impl Render for Screen {
             .children(self.find_panel(window, cx))
             .children(self.notice(window, cx))
             .children(self.hello_panel(window, cx))
-            .children(meter::probe(started, !self.library.titles.is_empty()));
+            .children(meter::probe(started, !self.library.titles.is_empty(), moving || entering));
         ui::art::end_frame(window, cx);
         ui::line::start_frame(cx);
         root

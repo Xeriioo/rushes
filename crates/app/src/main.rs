@@ -63,6 +63,11 @@ fn main() {
             // In pixels of the platform: 720 by 540 when the interface is at its largest.
             window_min_size: Some(size(px(828.), px(621.))),
             titlebar: Some(gpui::TitlebarOptions { title: Some(NAME.into()), ..Default::default() }),
+            // GPUI falls to 30 images per second on a laptop that saves its battery, and to 60 when it is warm. The app
+            // draws nothing while nothing moves: what is saved there is not worth a motion that stutters.
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let library = sample.unwrap_or_default();
