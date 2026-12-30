@@ -106,7 +106,7 @@ modules:
         CARGO_BUILD_JOBS: "2"
         LIBCLANG_PATH: /usr/lib/sdk/llvm22/lib
         # Takes the place of the flags of .cargo/config.toml, which ask for mold.
-        RUSTFLAGS: -Cforce-frame-pointers=no
+        RUSTFLAGS: -Cforce-frame-pointers=no -Lnative=/app/lib
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
     build-commands:
       - cargo build --release --locked -p rushes
