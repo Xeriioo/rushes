@@ -284,7 +284,8 @@ impl Screen {
                 div().absolute().left(px(LEFT)).top(px(98.)).body(16.).text_color(t.muted).child(text)
             });
         let head = m.wall_head.alpha();
-        let head = (head > 0.02).then(|| self.browse_head(head, cx));
+        // It leaves with its page: over the next one it would name something else.
+        let head = (head > 0.02 && self.shown.is_wall()).then(|| self.browse_head(head, cx));
         let hovered = window.use_keyed_state("grip-hover", cx, |_, _| false);
         let wide = use_spring("grip-width", if *hovered.read(cx) { 60. } else { 40. }, Tune::PANEL, window, cx);
         let grip = m.grip.alpha();
