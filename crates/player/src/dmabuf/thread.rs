@@ -243,8 +243,8 @@ fn run(
     let setup = || -> Result<(Gpu, MpvRender)> {
         let gpu = Gpu::select(device, &modifiers)?;
         // SAFETY: the GL context of `gpu` is current on this thread, which uses and drops the render
-        // context (before `gpu`); the node fd stays open as long as `gpu`.
-        let ctx = unsafe { MpvRender::new(Arc::clone(&core), gpu.device.node_fd(), Arc::clone(&shared)) }?;
+        // context (before `gpu`); the decoder fd stays open as long as `gpu`.
+        let ctx = unsafe { MpvRender::new(Arc::clone(&core), gpu.device.decoder_fd(), Arc::clone(&shared)) }?;
         Ok((gpu, ctx))
     };
     // Declared in drop order: the render context goes before the GL context it uses.
