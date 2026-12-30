@@ -42,6 +42,8 @@ pub struct Film {
     pub quality: String,
     /// The only file that will do: the one of a room.
     pub fixed: Option<String>,
+    /// A room says where it goes. Only what was really watched is kept, see [`Worth`].
+    pub shared: bool,
 }
 
 /// Where the film is, in seconds of the film.
@@ -50,6 +52,30 @@ pub struct Place {
     pub position: f64,
     pub duration: f64,
     pub paused: bool,
+    pub worth: Worth,
+}
+
+/// What is kept of a place, here and on the server. Past nine tenths of a film the server marks it as watched for good:
+/// whoever is taken there by somebody else must not be told to have seen it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Worth {
+    #[default]
+    Here,
+    /// The last second that was really watched, somewhere else.
+    Only(f64),
+    /// Nothing was watched: what was known before stays.
+    Nothing,
+}
+
+impl Place {
+    /// The second to keep. The server takes 0 for nothing to say, and leaves what it knows.
+    fn kept(&self) -> f64 {
+        match self.worth {
+            Worth::Here => self.position,
+            Worth::Only(at) => at,
+            Worth::Nothing => 0.,
+        }
+    }
 }
 
 pub enum Order {
@@ -291,12 +317,13 @@ impl Keeper {
     /// Returns the date it is kept under.
     async fn keep(&self, place: Place) -> Option<String> {
         // Nothing was seen yet, or the length is not known: that would erase what is.
-        if place.duration <= 0. || place.position <= 0. {
+        let position = place.kept();
+        if place.duration <= 0. || position <= 0. {
             return None;
         }
         let (db, id, now) = (self.db.clone()?, self.id.clone(), jiff::Timestamp::now().to_string());
         let at = now.clone();
-        let write = move || db.leave_at(&id, place.position, place.duration, &at);
+        let write = move || db.leave_at(&id, position, place.duration, &at);
         match tokio::task::spawn_blocking(write).await {
             Ok(Ok(())) => Some(now),
             Ok(Err(error)) => {
@@ -427,7 +454,8 @@ impl Server {
     async fn play(mut self, from: f64, orders: &mut Orders) {
         let mut attempt: Option<Box<Attempt>> = None;
         let mut pending = Some(Pending::new(Again::Lost, from));
-        let mut last: Option<Place> = None;
+        let shared = self.film.shared;
+        let mut last = shared.then(|| Place { position: from, worth: Worth::Nothing, ..Place::default() });
         // The date of the last place that was written, to say that the server knows it.
         let mut kept: Option<String> = None;
         let mut reports = tokio::time::interval(REPORT);
@@ -450,7 +478,7 @@ impl Server {
                     }
                     Some((Order::At(place), date)) => {
                         report = last.is_some_and(|l| {
-                            l.paused != place.paused || (l.position - place.position).abs() > JUMP
+                            l.paused != place.paused || (l.kept() - place.kept()).abs() > JUMP
                         });
                         last = Some(place);
                         kept = date.or(kept);
@@ -468,7 +496,8 @@ impl Server {
                     }
                     Some((Order::Version(file, position, audio), _)) => {
                         // Closed first: the account may only have the right to a few at a time.
-                        let tracks = match self.leave(attempt.take(), position, Again::Lost).await {
+                        let kept = last.filter(|_| shared).map_or(position, |l| l.kept());
+                        let tracks = match self.leave(attempt.take(), kept, Again::Lost).await {
                             Again::Tracks(tracks) => tracks,
                             _ => SelectedTracksV3::default(),
                         };
@@ -489,7 +518,8 @@ impl Server {
                         Some(running) => match self.ask_again(running, &asked).await {
                             // The session is lost, the film is not: from the same place, with a new one.
                             None => {
-                                asked.why = self.leave(attempt.take(), asked.position, asked.why).await;
+                                let kept = last.filter(|_| shared).map_or(asked.position, |l| l.kept());
+                                asked.why = self.leave(attempt.take(), kept, asked.why).await;
                                 asked.next = Instant::now();
                                 pending = Some(asked);
                                 continue;
@@ -505,7 +535,8 @@ impl Server {
                         },
                     };
                     match turn {
-                        Turn::Done => {}
+                        // The server would keep where the stream starts if this were the last it hears.
+                        Turn::Done => report = shared,
                         Turn::Over => break last,
                         Turn::Now => {
                             asked.next = Instant::now();
@@ -527,7 +558,7 @@ impl Server {
                 _ = reports.tick() => report = true,
             }
             let (Some(running), Some(place), true, None) = (&mut attempt, last, report, &pending) else { continue };
-            match running.report(place.position, place.paused).await {
+            match running.report(place.kept(), place.paused).await {
                 Ok(true) => {
                     if let Some(date) = kept.take() {
                         self.keeper.sent(date).await;
@@ -550,7 +581,7 @@ impl Server {
             }
         };
         if let Some(running) = attempt {
-            match running.stop(stop.map_or(from, |s| s.position)).await {
+            match running.stop(stop.map_or(from, |s| s.kept())).await {
                 Ok(taken) => {
                     if let Some(date) = kept.filter(|_| taken) {
                         self.keeper.sent(date).await;
@@ -840,7 +871,14 @@ mod tests {
             let client = client.acting_as(Some(Proof { id: "pr-camille".into(), token: None }));
             let (orders, receive) = mpsc::unbounded_channel();
             let (tell, told) = flume::unbounded();
-            let film = Film { id: title.into(), file: None, from: Some(20.), quality: quality.into(), fixed: None };
+            let film = Film {
+                id: title.into(),
+                file: None,
+                from: Some(20.),
+                quality: quality.into(),
+                fixed: None,
+                shared: false,
+            };
             let work = tokio::spawn(run(Some(client), None, Arc::default(), film, receive, tell));
             Self { mock, orders, told, work }
         }
@@ -865,7 +903,7 @@ mod tests {
         }
 
         async fn stop(self) {
-            let place = Place { position: 60., duration: 700., paused: false };
+            let place = Place { position: 60., duration: 700., ..Place::default() };
             self.orders.send(Order::Stop(place)).unwrap();
             self.work.await.unwrap();
         }

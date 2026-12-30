@@ -28,7 +28,7 @@ use crate::i18n::tr;
 use crate::knob::{self, DELAY, Knob};
 use crate::layout::{self, Box2};
 use crate::meter;
-use crate::play::{self, Load, Order, Place, Refusal, Told, Window as Reach};
+use crate::play::{self, Load, Order, Place, Refusal, Told, Window as Reach, Worth};
 use crate::settings::Sight;
 use crate::state::{State, Tab, View};
 use crate::timeline::Timeline;
@@ -66,6 +66,10 @@ pub(super) const FADE: Duration = Duration::from_millis(420);
 const ABOVE: f32 = 14.;
 /// What a key did is said for this long.
 pub(super) const FLASH: Duration = Duration::from_millis(900);
+/// A film that others move has to play for this long somewhere before that place is worth keeping.
+const WATCHED: f64 = 10.;
+/// Two positions mpv says one after the other are not further apart than this.
+const STRIDE: std::ops::RangeInclusive<f64> = -0.5..=2.;
 /// The chapter before, rather than the start of this one, for this many seconds after it started.
 const AGAIN: f64 = 3.;
 
@@ -160,6 +164,11 @@ pub(super) struct Playing {
     pub wanted: Option<f64>,
     /// The film of the room: what the user does with it goes through the room.
     pub shared: bool,
+    /// Others chose where it is: only what is really watched is kept.
+    guided: bool,
+    /// Seconds played since the last jump, and the last one worth keeping.
+    played: f64,
+    watched: Option<f64>,
     /// The file everyone in the room watches.
     fixed: Option<String>,
     /// How fast it goes to come back to the room.
@@ -295,6 +304,9 @@ impl Playing {
             seeking: None,
             wanted: None,
             shared: false,
+            guided: false,
+            played: 0.,
+            watched: None,
             fixed: None,
             rate: 1.,
             load: None,
@@ -356,9 +368,34 @@ impl Playing {
         self.size = (0, 0);
     }
 
-    /// Second of the film on screen, or being taken to.
+    /// Second of the film to show: where it is, or is asked to go.
     pub fn position(&self) -> f64 {
-        self.wanted.or(self.seeking).unwrap_or(self.place.position)
+        self.wanted.unwrap_or(self.at())
+    }
+
+    /// Second of the film on screen, or being taken to. The room may refuse the one it was asked for.
+    fn at(&self) -> f64 {
+        self.seeking.unwrap_or(self.place.position)
+    }
+
+    /// mpv is at this second.
+    fn advance(&mut self, at: f64) {
+        let step = at - self.place.position;
+        if !STRIDE.contains(&step) {
+            self.played = 0.;
+        } else if self.seeking.is_none() {
+            self.played += step.max(0.);
+        }
+        self.place.position = at;
+        self.watch();
+    }
+
+    fn watch(&mut self) {
+        if self.guided && self.played >= WATCHED {
+            self.watched = Some(self.place.position);
+            // Nobody else moves it any more, and it was watched where they left it.
+            self.guided = self.shared;
+        }
     }
 
     #[cfg(test)]
@@ -455,7 +492,7 @@ impl Playing {
         if self.held.is_none() {
             self.undo = (self.audio, self.subtitle.clone());
         }
-        (self.held, self.waiting) = (Some(self.position()), true);
+        (self.held, self.waiting) = (Some(self.at()), true);
         self.tell(|p| p.pause());
     }
 
@@ -469,7 +506,12 @@ impl Playing {
 
     fn here(&self) -> Place {
         let looking = self.taken.filter(|_| self.line.held().is_some());
-        Place { position: looking.unwrap_or(self.position()), paused: !self.on, ..self.place }
+        let worth = match self.watched {
+            _ if !self.guided => Worth::Here,
+            Some(at) => Worth::Only(at),
+            None => Worth::Nothing,
+        };
+        Place { position: looking.unwrap_or(self.at()), paused: !self.on, worth, ..self.place }
     }
 
     /// Opens `load` at this second of it, with the tracks that were chosen.
@@ -682,7 +724,8 @@ impl Screen {
             }
         };
         if let Some(Shared { file, on }) = shared {
-            (playing.shared, playing.fixed, playing.on, playing.speed) = (true, file, on, 100);
+            (playing.shared, playing.guided) = (true, true);
+            (playing.fixed, playing.on, playing.speed) = (file, on, 100);
         }
         playing.place.position = from.unwrap_or(0.);
         playing.key = self.library.titles.get(self.state.current).map(|t| t.id.clone()).unwrap_or_default();
@@ -770,6 +813,7 @@ impl Screen {
             from,
             quality: playing.quality.clone(),
             fixed: playing.fixed.clone(),
+            shared: playing.shared,
         };
         let (client, db) = self.backend.as_ref().map_or((None, None), |b| (b.client.clone(), b.db()));
         let work = play::run(client, db, machine, film, receive, tell);
@@ -878,7 +922,8 @@ impl Screen {
                 if at != p.place.position {
                     (p.moved, p.waiting) = (Instant::now(), false);
                 }
-                (p.place.position, p.placed) = (at, Instant::now());
+                p.advance(at);
+                p.placed = Instant::now();
                 if (at - p.tries.1).abs() > 20. {
                     p.tries = (0, at);
                 }
@@ -922,6 +967,7 @@ impl Screen {
                 } else {
                     p.ended = true;
                     p.place.position = p.place.duration;
+                    p.watch();
                     self.finish(window, cx);
                 }
             }
@@ -941,7 +987,7 @@ impl Screen {
     /// The film stopped before its end.
     fn broken(&mut self, why: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.playing else { return };
-        let at = p.position();
+        let at = p.at();
         p.tries.0 += 1;
         if p.local() || p.tries.0 > TRIES {
             let text = tr("La lecture s’est arrêtée : ce fichier ne se lit pas.", "Playback stopped: unreadable file.");
@@ -1097,7 +1143,7 @@ impl Screen {
         p.settled = true;
         if !p.local() && p.tracks_of(TrackKind::Video).any(|t| t.dolby_vision_profile == Some(5)) {
             // Its colours only make sense to a Dolby Vision screen: green and purple faces otherwise.
-            return p.order(Order::Again(Again::Failed("unsupported_dynamic_range"), p.position()));
+            return p.order(Order::Again(Again::Failed("unsupported_dynamic_range"), p.at()));
         }
         if p.local() {
             let number = |p: &Playing, k: usize| p.tracks_of(TrackKind::Audio).nth(k).map(|t| t.id);
@@ -1153,7 +1199,7 @@ impl Screen {
             return p.tell(|p| p.select_subtitle(Some(inside)));
         }
         if track.delivery == "burn_in_only" {
-            return p.order(Order::Again(Again::Tracks(p.selection()), p.position()));
+            return p.order(Order::Again(Again::Tracks(p.selection()), p.at()));
         }
         match p.texts.get(id) {
             Some(path) => p.tell(|p| p.add_subtitle(&path.to_string_lossy(), Some(id), track.language.as_deref())),
@@ -1364,7 +1410,11 @@ impl Screen {
 
     pub(super) fn seek_to(&mut self, to: f64, near: bool, cx: &mut Context<Self>) {
         self.last_input = Instant::now();
-        let Some(p) = self.playing.as_ref().filter(|p| p.shared) else { return self.seek_here(to, near, cx) };
+        let Some(p) = self.playing.as_ref().filter(|p| p.shared) else {
+            // A place that was chosen here is ours, wherever the film was before.
+            self.playing.iter_mut().for_each(|p| p.guided = false);
+            return self.seek_here(to, near, cx);
+        };
         // What the hand looks for on the line is not for everyone: only where it stops.
         if !near {
             let to = to.clamp(0., (p.place.duration - 1.).max(0.));
@@ -1570,7 +1620,7 @@ impl Screen {
         }
         p.hold();
         p.quality.clone_from(&label);
-        p.order(Order::Again(Again::Quality(label, p.selection()), p.position()));
+        p.order(Order::Again(Again::Quality(label, p.selection()), p.at()));
         cx.notify();
     }
 
@@ -1588,7 +1638,7 @@ impl Screen {
         let same = (0..wanted.audio_tracks.len()).find(|k| heard.is_some() && spoken(wanted, *k) == heard);
         let audio = same.map(|k| k as i64).or(wanted.effective_audio_track_index);
         p.hold();
-        p.order(Order::Version(file.to_owned(), p.position(), audio));
+        p.order(Order::Version(file.to_owned(), p.at(), audio));
         cx.notify();
     }
 
@@ -1638,7 +1688,7 @@ impl Screen {
         if p.converted() {
             p.hold();
             p.audio = Some(k);
-            p.order(Order::Again(Again::Tracks(p.selection()), p.position()));
+            p.order(Order::Again(Again::Tracks(p.selection()), p.at()));
         } else {
             p.audio = Some(k);
             if let Some(id) = p.tracks_of(TrackKind::Audio).nth(k).map(|t| t.id) {
@@ -1671,7 +1721,7 @@ impl Screen {
         }
         p.subtitle = wanted;
         if burned {
-            p.order(Order::Again(Again::Tracks(p.selection()), p.position()));
+            p.order(Order::Again(Again::Tracks(p.selection()), p.at()));
         } else {
             p.order(Order::Chose(p.selection()));
             self.apply_subtitle();
@@ -1721,10 +1771,14 @@ impl Screen {
         let Some(mut p) = self.playing.take() else { return };
         let mini = std::mem::take(&mut self.state.mini);
         self.leaving = p.picture().filter(|_| !mini).map(|(picture, _)| (picture, Instant::now()));
-        let at = p.here().position;
-        let share = at / p.place.duration.max(1.);
-        let over = share >= OVER;
-        if p.shown.is_some() {
+        let kept = match p.here() {
+            Place { worth: Worth::Here, position, .. } => Some(position),
+            Place { worth: Worth::Only(at), .. } => Some(at),
+            _ => None,
+        };
+        if let Some(at) = kept.filter(|_| p.shown.is_some()) {
+            let share = at / p.place.duration.max(1.);
+            let over = share >= OVER;
             self.left = Some((p.what.id.clone(), if over { 0. } else { at }));
             // The button says so at once: the database is read again a little later.
             let film = self.library.find(&p.key).and_then(|k| self.library.titles.get_mut(k));
@@ -2189,6 +2243,35 @@ mod tests {
         assert_eq!(read("2.eng.sdh.srt", Some("eng")), ("eng".into(), false, true));
         assert_eq!(read("fr.srt", Some("fr")), ("fr".into(), false, false));
         assert_eq!(read("srt", None), (String::new(), false, false));
+    }
+
+    #[test]
+    fn only_what_is_watched_is_worth_keeping() {
+        let what = What { id: "a".into(), file: None, title: "A".into(), episode: None, minutes: 60. };
+        let mut p = Playing::new(what);
+        (p.shared, p.guided, p.place.duration) = (true, true, 3600.);
+        let watch = |p: &mut Playing, from: f64, seconds: u32| {
+            p.advance(from);
+            (1..=seconds * 4).for_each(|k| p.advance(from + f64::from(k) / 4.));
+        };
+        watch(&mut p, 3420., 9);
+        assert_eq!(p.here().worth, Worth::Nothing, "crossed");
+        watch(&mut p, 600., 11);
+        assert_eq!(p.here().worth, Worth::Only(611.), "watched");
+        // Where the others are asked to go is not where the film is, nor is where it is being taken.
+        p.wanted = Some(3420.);
+        assert_eq!((p.position(), p.here().position), (3420., 611.));
+        (p.wanted, p.seeking) = (None, Some(3420.));
+        watch(&mut p, 3420., 30);
+        assert_eq!(p.here().worth, Worth::Only(611.), "it is still loading");
+        p.seeking = None;
+        watch(&mut p, 3421., 5);
+        assert_eq!(p.here().worth, Worth::Only(611.));
+        // Alone again, it is ours as soon as it was watched a little.
+        p.shared = false;
+        assert_eq!(p.here().worth, Worth::Only(611.));
+        watch(&mut p, 3426., 6);
+        assert_eq!(p.here().worth, Worth::Here);
     }
 
     #[test]

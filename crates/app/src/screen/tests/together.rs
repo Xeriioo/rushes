@@ -10,6 +10,10 @@ use crate::screen::player_menu::Panel;
 use crate::state::Room;
 
 const FILM: &str = "aiguilles";
+/// Camille is in the middle of it.
+const BEGUN: &str = "les-cartographes";
+/// They never saw it.
+const NEW: &str = "doline";
 /// Nobody hears a gap smaller than this one.
 const NEAR: f64 = 0.6;
 
@@ -40,8 +44,27 @@ impl<'a> Evening<'a> {
 
     /// The other one hosts.
     fn visiting(cx: &'a mut TestAppContext) -> Self {
+        let mut e = Self::invited(FILM, None, cx);
+        e.until("its title is known", |s| s.together.party.as_ref().is_some_and(|p| p.title().is_some()));
+        e.room("start", None);
+        e.until("the film plays", |s| s.playing.as_ref().is_some_and(|p| p.shared && p.on));
+        e.together();
+        e
+    }
+
+    /// In the room of the other one, who is at this `share` of the film when it has started.
+    fn invited(film: &str, share: Option<f64>, cx: &'a mut TestAppContext) -> Self {
         let mut e = Self::start(cx);
-        let code = e.w.mock.foreign_room(FILM).unwrap();
+        let read = |s: &Screen| s.backend.as_ref().and_then(|b| b.db()?.place(BEGUN).ok()).is_some_and(|at| at > 0.);
+        e.until("the places are read", read);
+        let code = e.w.mock.foreign_room(film).unwrap();
+        if let Some(share) = share {
+            e.room("start", None);
+            e.playing();
+            let length = e.known(film).0["duration"].as_f64().unwrap();
+            e.room("seek", Some((length * share).floor()));
+            e.playing();
+        }
         e.w.keys("ctrl-k");
         for letter in tr("rejoindre une", "join a").chars() {
             let key = if letter == ' ' { "space".to_owned() } else { letter.to_string() };
@@ -53,12 +76,41 @@ impl<'a> Evening<'a> {
             e.w.keys(&letter.to_string());
         }
         e.w.keys("enter");
-        e.until("the code opens the room", |s| s.together.party.is_some() && s.state.view == View::Home);
-        e.until("its title is known", |s| s.together.party.as_ref().is_some_and(|p| p.title().is_some()));
-        e.room("start", None);
-        e.until("the film plays", |s| s.playing.as_ref().is_some_and(|p| p.shared && p.on));
-        e.together();
+        e.until("the code opens the room", |s| s.together.party.is_some() && s.state.view != View::Find);
         e
+    }
+
+    /// Waits until the room plays, whoever is in it.
+    #[track_caller]
+    fn playing(&mut self) {
+        let started = Instant::now();
+        while self.room("state", None)["playback_state"] != "playing" {
+            assert!(started.elapsed() < Duration::from_secs(20), "it waits: {:#}", self.room("state", None));
+            self.beat();
+        }
+    }
+
+    /// What is known of a film: by the server, in its history, and here.
+    fn known(&mut self, film: &str) -> (Value, usize, f64) {
+        let ours = &self.w.mock.state()["profiles"][PROFILE];
+        let plays = ours["history"].as_array().unwrap().iter().filter(|id| *id == film).count();
+        let here = self.w.get(|s| s.backend.as_ref().unwrap().db().unwrap().place(film).unwrap());
+        (ours["progress"][film].clone(), plays, here)
+    }
+
+    /// Waits until no stream is left on the server.
+    #[track_caller]
+    fn closed(&mut self) {
+        let started = Instant::now();
+        while self.w.mock.state()["playback_sessions"].as_array().is_none_or(|s| !s.is_empty()) {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "a stream stays open: {}",
+                self.w.mock.state()["playback_sessions"]
+            );
+            self.beat();
+        }
+        self.pass(0.3);
     }
 
     fn page(&mut self) {
@@ -373,4 +425,54 @@ fn who_signs_out_ends_their_room(cx: &mut TestAppContext) {
         assert!(started.elapsed() < Duration::from_secs(20), "the room stays");
         e.beat();
     }
+}
+
+#[gpui::test]
+fn what_others_only_crossed_was_not_watched(cx: &mut TestAppContext) {
+    let mut e = Evening::invited(BEGUN, None, cx);
+    let before = e.known(BEGUN);
+    e.room("start", None);
+    e.until("the film plays", |s| s.playing.as_ref().is_some_and(|p| p.shared && p.on));
+    let length = e.see(Playing::duration);
+    for share in [0.95, 0.1] {
+        e.room("seek", Some((length * share).floor()));
+        e.arrive((length * share).floor());
+        e.pass(1.5);
+    }
+    assert_eq!(e.known(BEGUN), before, "while it plays");
+    e.act(|s, _, cx| s.leave_room(cx));
+    e.act(|s, window, cx| s.quit_film(window, cx));
+    e.closed();
+    assert_eq!(e.known(BEGUN), before, "once it is left");
+}
+
+#[gpui::test]
+fn who_saw_nothing_keeps_their_place(cx: &mut TestAppContext) {
+    // The others are close to the end.
+    let mut e = Evening::invited(BEGUN, Some(0.93), cx);
+    let before = e.known(BEGUN);
+    // Nothing comes: the film is left before its first picture.
+    e.act(|s, _, _| s.pretends = Some(Pretence::Dry));
+    e.until("the film opens", |s| s.playing.as_ref().is_some_and(|p| p.shared && p.load.is_some()));
+    let (at, length) = e.see(|p| (p.position(), p.duration()));
+    assert!((length * 0.9..length).contains(&at), "at {at} of {length}: {:#}", e.room("state", None));
+    e.pass(0.5);
+    e.act(|s, _, cx| s.leave_room(cx));
+    e.act(|s, window, cx| s.quit_film(window, cx));
+    e.closed();
+    assert_eq!(e.known(BEGUN), before);
+}
+
+#[gpui::test]
+fn the_end_that_was_watched_counts(cx: &mut TestAppContext) {
+    let mut e = Evening::invited(NEW, None, cx);
+    e.room("start", None);
+    e.until("the film plays", |s| s.playing.as_ref().is_some_and(|p| p.shared && p.on));
+    let end = e.see(Playing::duration);
+    e.room("seek", Some((end - 13.).floor()));
+    e.until("the film is over", |s| s.playing.is_none());
+    e.closed();
+    let (there, plays, _) = e.known(NEW);
+    assert_eq!((&there["completed"], plays), (&Value::Bool(true), 1));
+    assert_eq!(e.w.get(|s| s.left.clone()), Some((NEW.to_owned(), 0.)), "nothing to go back to");
 }
