@@ -40,6 +40,10 @@ struct Gallery {
     fetch: Fetch,
     /// Asked for in this frame and not ready. The last one asked is decoded first.
     wanted: Vec<Key>,
+    /// Likely to be asked for soon. They wait for all the others.
+    ahead: Vec<Key>,
+    /// Those of `loading` that nothing on screen waits for.
+    early: HashSet<Key>,
     loading: HashMap<Key, Task<()>>,
     failed: HashSet<Key>,
     /// The images that are coming in, and when each was first painted.
@@ -56,6 +60,8 @@ pub fn init(fetch: Fetch, cx: &mut App) {
         shelf: Shelf::new(BUDGET),
         fetch,
         wanted: Vec::new(),
+        ahead: Vec::new(),
+        early: HashSet::new(),
         loading: HashMap::new(),
         failed: HashSet::new(),
         fresh: HashMap::new(),
@@ -65,18 +71,40 @@ pub fn init(fetch: Fetch, cx: &mut App) {
 
 /// The image, once decoded, to cover `width` × `height` logical pixels. Asking for it starts the work.
 pub fn get(art: &Art, width: f32, height: f32, window: &Window, cx: &App) -> Option<Arc<RenderImage>> {
-    let scale = window.scale_factor();
-    // Steps of 16 pixels: a poster that grows by a hair must not be decoded again.
-    let step = |v: f32| ((v * scale / 16.).ceil() as u32).max(1) * 16;
-    let key = Key { art: art.clone(), width: step(width), height: step(height) };
+    let key = key(art, width, height, window);
     let mut gallery = cx.try_global::<Shared>()?.0.borrow_mut();
     if let Some(image) = gallery.shelf.get(&key) {
         return Some(image.clone());
     }
+    gallery.early.remove(&key);
     if !gallery.failed.contains(&key) && !gallery.loading.contains_key(&key) {
         gallery.wanted.push(key);
     }
     None
+}
+
+/// Reads an image before it is asked for, once nothing on screen waits for another.
+pub fn ahead(art: &Art, width: f32, height: f32, window: &Window, cx: &App) {
+    let Some(shared) = cx.try_global::<Shared>() else { return };
+    let key = key(art, width, height, window);
+    let gallery = &mut *shared.0.borrow_mut();
+    let known = gallery.shelf.get(&key).is_some() || gallery.failed.contains(&key);
+    if !known && !gallery.loading.contains_key(&key) {
+        gallery.ahead.push(key);
+    }
+}
+
+/// Whether an image that is not there yet can still come.
+pub fn comes(art: &Art, width: f32, height: f32, window: &Window, cx: &App) -> bool {
+    let key = key(art, width, height, window);
+    cx.try_global::<Shared>().is_some_and(|shared| !shared.0.borrow().failed.contains(&key))
+}
+
+fn key(art: &Art, width: f32, height: f32, window: &Window) -> Key {
+    let scale = window.scale_factor();
+    // Steps of 16 pixels: a poster that grows by a hair must not be decoded again.
+    let step = |v: f32| ((v * scale / 16.).ceil() as u32).max(1) * 16;
+    Key { art: art.clone(), width: step(width), height: step(height) }
 }
 
 /// Forgets failures: the server is back.
@@ -121,9 +149,17 @@ pub fn end_frame(window: &mut Window, cx: &mut App) {
 fn start(shared: &Rc<RefCell<Gallery>>, window: &Window, cx: &mut App) {
     let mut gallery = shared.borrow_mut();
     let handle = window.window_handle();
-    while gallery.loading.len() < WORKERS
-        && let Some(key) = gallery.wanted.pop()
-    {
+    while gallery.loading.len() < WORKERS {
+        let key = match gallery.wanted.pop() {
+            Some(key) => key,
+            // One at a time, and the first asked first: a worker stays free for what the screen needs.
+            None if gallery.loading.is_empty() && !gallery.ahead.is_empty() => {
+                let key = gallery.ahead.remove(0);
+                gallery.early.insert(key.clone());
+                key
+            }
+            None => break,
+        };
         if gallery.loading.contains_key(&key) {
             continue;
         }
@@ -148,9 +184,12 @@ fn start(shared: &Rc<RefCell<Gallery>>, window: &Window, cx: &mut App) {
             if let Some(task) = gallery.loading.remove(&name) {
                 task.detach();
             }
+            let early = gallery.early.remove(&name);
             match decoded {
                 Ok(Some((image, bytes))) => {
-                    gallery.fresh.insert(image.id, None);
+                    if !early {
+                        gallery.fresh.insert(image.id, None);
+                    }
                     _ = gallery.shelf.insert(name, image, bytes);
                 }
                 Ok(None) => _ = gallery.failed.insert(name),
@@ -166,6 +205,7 @@ fn start(shared: &Rc<RefCell<Gallery>>, window: &Window, cx: &mut App) {
         gallery.loading.insert(key, task);
     }
     gallery.wanted.clear();
+    gallery.ahead.clear();
 }
 
 fn texture(pixels: Pixels) -> Option<(Arc<RenderImage>, usize)> {

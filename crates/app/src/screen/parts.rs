@@ -26,6 +26,30 @@ pub(super) const RAIL: [(&str, &str, &str); 8] = [
 ];
 
 impl Screen {
+    /// Reads ahead the picture and the logo of the titles that are likely to come next.
+    pub(super) fn expect_titles(&self, window: &Window, cx: &gpui::App) {
+        let (view, focus) = (self.state.view, self.state.focus);
+        if view != View::Home {
+            return;
+        }
+        let beside = [focus.checked_add(1), focus.checked_sub(1)].into_iter().flatten();
+        let beside = beside.filter(|_| !self.state.open).filter_map(|k| self.state.row.get(k).copied());
+        for title in self.state.hot.into_iter().chain(beside) {
+            self.expect(title, window, cx);
+        }
+    }
+
+    pub(super) fn expect(&self, title: usize, window: &Window, cx: &gpui::App) {
+        let Some(film) = self.library.titles.get(title) else { return };
+        let view = window.viewport_size();
+        if let Some(art) = &film.logo {
+            art::ahead(art, 420., 1., window, cx);
+        }
+        if let Some(art) = &film.backdrop {
+            art::ahead(art, view.width.into(), view.height.into(), window, cx);
+        }
+    }
+
     pub(super) fn title_block(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let m = &self.motion;
         let opacity = m.info.alpha();
@@ -41,8 +65,12 @@ impl Screen {
             let width = (LOGO_AREA * aspect).sqrt().max(300.).min(LOGO_HEIGHT * aspect).min(400.);
             div().w(px(width)).h(px(width / aspect)).child(art::bare(image, 0.))
         });
+        // Its name in letters is for a title without a logo, or whose logo is long to come.
+        let coming = !self.title_in.done(LOGO_PATIENCE)
+            && film.logo.as_ref().is_some_and(|a| art::comes(a, 420., 1., window, cx));
         let title = match logo {
             Some(logo) => logo,
+            None if coming => div(),
             // Over the open page there is room for one line.
             None => {
                 let lines = if self.state.view == View::Title && self.state.open { 1 } else { 3 };
@@ -486,5 +514,7 @@ impl Screen {
 
 /// Surface of a logo on the picture, in square pixels.
 const LOGO_AREA: f32 = 14_100.;
+/// How long the place of a logo stays empty, in milliseconds.
+const LOGO_PATIENCE: u64 = 600;
 /// Tallest logo, for the ones that are nearly square.
 const LOGO_HEIGHT: f32 = 112.;
