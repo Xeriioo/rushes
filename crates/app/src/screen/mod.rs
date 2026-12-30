@@ -184,7 +184,7 @@ impl Screen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let home = Home::new(&library, &[], &[], &[]);
+        let home = Home::new(&library, &[], &Default::default(), &[]);
         let (backend, news) = backend.unzip();
         let news = cx.spawn_in(window, async move |this, cx| {
             let Some(news) = news else { return };
@@ -357,6 +357,11 @@ impl Screen {
             News::SignedOut => self.session_ended(Step::Browser, window, cx),
             News::Locked => self.session_ended(Step::Pin, window, cx),
             News::Habits(asked, habits) => self.hear_habits(asked, &habits, cx),
+            News::Requests(asked) => {
+                self.home.hear_requests(&self.library, &asked);
+                self.follow_opened(cx);
+                self.changed(cx);
+            }
             News::Kept(kept) => {
                 self.library.kept = kept;
                 cx.notify();
@@ -413,6 +418,7 @@ impl Screen {
         }
         self.motion.renumber(to);
         self.picture.renumber(to);
+        self.follow_opened(cx);
         self.find_again(cx);
         self.refresh_weeks();
         self.refresh_history(cx);
@@ -464,6 +470,9 @@ impl Screen {
         self.arrange_days();
         self.motion.aim(&self.state, frame, self.aspect());
         let page = self.state.open.then_some(self.state.page);
+        if let Some(backend) = &self.backend {
+            backend.watch_requests(self.state.view == View::Home && page == Some(Page::Requests));
+        }
         if page != self.last_page {
             self.last_page = page;
             self.page_in = Entrance::now();
@@ -627,7 +636,7 @@ impl Screen {
             Page::Films | Page::Series => self.browse_max(),
             Page::Person => layout::shelf_max(Page::Person, self.state.starring.len(), f),
             Page::Collections => layout::shelf_max(Page::Collections, self.state.shelf.len(), f),
-            Page::Requests => layout::asks_max(self.asks.count(), f),
+            Page::Requests => self.asks.arranged(f).max(f),
             Page::Home => (home::sections(&self.home, f).height - (f.h - 160.)).max(0.),
             Page::Settings => layout::drawer_max(Page::Settings, self.settings_height(), f),
             Page::ThisPc => layout::drawer_max(Page::ThisPc, self.local_height(), f),

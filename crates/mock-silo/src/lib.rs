@@ -150,6 +150,11 @@ impl Mock {
         self.app.switches().rooms = mode;
     }
 
+    /// Makes a request end badly: `failed` or `declined`. Returns whether there was one of this title.
+    pub fn settle(&self, title: &str, outcome: &'static str) -> bool {
+        self.app.settle(title, outcome)
+    }
+
     /// Puts the clock of the rooms ahead of this one, by so many seconds.
     pub fn set_ahead(&self, seconds: f64) {
         self.app.switches().ahead = seconds;

@@ -164,7 +164,7 @@ fn one_episode(season: u32, episode: u32) -> String {
 }
 
 /// `21 h 40`.
-fn clock(at: Timestamp, zone: &TimeZone) -> String {
+pub fn clock(at: Timestamp, zone: &TimeZone) -> String {
     let at = at.to_zoned(zone.clone());
     time(&at.hour().to_string(), &format!("{:02}", at.minute()))
 }

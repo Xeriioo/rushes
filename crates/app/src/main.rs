@@ -1,5 +1,6 @@
 //! Rushes: films and series, from Silo and from this PC.
 
+mod asked;
 mod backend;
 mod data;
 mod desktop;

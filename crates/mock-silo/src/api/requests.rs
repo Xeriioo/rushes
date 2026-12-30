@@ -38,7 +38,7 @@ pub(super) fn routes() -> Routes {
         .route("/requests/discover", get(discover))
         .route("/requests/discover/{section}", get(section))
         .route("/requests/detail/{media_type}/{tmdb_id}", get(detail))
-        .route("/requests/{id}", get(one))
+        .route("/requests/{id}", get(one).delete(remove))
         .route("/requests/{id}/cancel", post(cancel))
 }
 
@@ -319,6 +319,8 @@ pub(super) fn view(app: &App, request: &MediaRequest) -> Value {
         "updated_at": stamp(approved.unwrap_or(request.created)),
         "approved_at": approved.map(stamp),
         "completed_at": stage.completed_at.map(stamp),
+        "outcome_reason": (request.outcome == "declined").then_some("Déjà vu cent fois"),
+        "last_error": (request.outcome == "failed").then_some("No indexer has it"),
         "library_content_id": (stage.status == "completed").then_some(library_id),
         "download": stage.download,
     }))
@@ -332,7 +334,7 @@ async fn status(_viewer: Viewer) -> Json<Value> {
         "follow_supported": false,
         "missing_seasons_requestable": true,
         "rating_restrictions_enforced": true,
-        "remove_failed_supported": false,
+        "remove_failed_supported": true,
         "requests_enabled": true,
         "revision": "mock-1",
         "season_requests_supported": true,
@@ -609,10 +611,22 @@ async fn one(State(app): Shared, _viewer: Viewer, Path(id): Path<String>) -> Res
     Ok(Json(view(&app, &request)))
 }
 
+async fn remove(State(app): Shared, _viewer: Viewer, Path(id): Path<String>) -> Result<StatusCode, Problem> {
+    let mut store = app.store();
+    let k = store.requests.iter().position(|r| r.id == id);
+    let k = k.ok_or_else(|| Problem::not_found("The request was not found."))?;
+    if store.requests[k].outcome != "failed" {
+        return Err(Problem::conflict("The request is not in a state that allows this action."));
+    }
+    store.requests.remove(k);
+    Ok(super::NO_CONTENT)
+}
+
 async fn cancel(State(app): Shared, _viewer: Viewer, Path(id): Path<String>) -> Result<Json<Value>, Problem> {
     let request = app.store().requests.iter().find(|r| r.id == id).cloned();
     let mut request = request.ok_or_else(|| Problem::not_found("The request was not found."))?;
-    if request.outcome != "active" || stage(&app, &request).status == "completed" {
+    // What was sent to the downloads stays there.
+    if request.outcome != "active" || stage(&app, &request).status != "pending" {
         return Err(Problem::conflict("The request is not in a state that allows this action."));
     }
     request.outcome = "cancelled";

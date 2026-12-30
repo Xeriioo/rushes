@@ -362,6 +362,13 @@ impl App {
         self.publish("user_state", "user_state.changed", Some(profile), data);
     }
 
+    /// Ends the request of a title badly.
+    pub fn settle(&self, title: &str, outcome: &'static str) -> bool {
+        let mut store = self.store();
+        let found = store.requests.iter_mut().find(|r| r.title == title);
+        found.map(|r| r.outcome = outcome).is_some()
+    }
+
     /// Tells every socket that a title of the library changed.
     pub fn item_changed(&self, content_id: &str) -> bool {
         let Some(node) = self.catalog.find(content_id) else {

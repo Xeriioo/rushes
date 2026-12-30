@@ -8,7 +8,8 @@ use ui::{Button, Look, art};
 
 use super::Screen;
 use super::shelves::{All, Line, Size};
-use crate::data::{Home, Request, Soon};
+use crate::asked::Request;
+use crate::data::{Home, Soon};
 use crate::i18n::{count, tr};
 use crate::layout::{Frame, LEFT};
 use crate::state::Page;
@@ -44,7 +45,7 @@ pub fn sections(home: &Home, _: Frame) -> Sections {
             top
         })
     };
-    let rows = home.requests.len().max(home.soon.len()).min(LISTED);
+    let rows = home.waiting().len().max(home.soon.len()).min(LISTED);
     let resume = take(!home.resume.is_empty(), 292.);
     let recent = take(!home.recent.is_empty(), 306.);
     let lists = take(rows > 0, 80. + ROW * rows as f32);
@@ -87,13 +88,13 @@ impl Screen {
         if let Some(y) = s.lists {
             let half = (f.content() - 60.) / 2.;
             // What is alone starts on the left.
-            let right = if self.home.requests.is_empty() { 0. } else { half + 60. };
-            if !self.home.requests.is_empty() {
+            let right = if self.home.waiting().is_empty() { 0. } else { half + 60. };
+            if !self.home.waiting().is_empty() {
                 out.push(block(0., y, heading(tr("Tes demandes", "Your requests"))));
-                let rows = self.home.requests.iter().take(LISTED).enumerate();
-                let last = self.home.requests.len().min(LISTED) - 1;
+                let rows = self.home.waiting().iter().take(LISTED).enumerate();
+                let last = self.home.waiting().len().min(LISTED) - 1;
                 let rows = rows
-                    .map(|(i, r)| self.opens(("request", i), r.title, self.request_row(r, i == last, window, cx), cx))
+                    .map(|(i, r)| self.request_line(("request", i), r, i == last, false, window, cx))
                     .collect::<Vec<_>>();
                 out.push(block(0., y + 32., div().w(px(half)).children(rows).into_any_element()));
             }

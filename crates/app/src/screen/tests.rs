@@ -12,6 +12,7 @@ use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
 use silo::{Client, Proof, Url};
 
 use super::*;
+use crate::asked::{Leave, Stage};
 use crate::backend::{Account, Session, Who};
 use crate::settings::Show;
 
@@ -450,6 +451,54 @@ fn seasons_are_chosen_and_asked_for(cx: &mut TestAppContext) {
     w.at(View::Home, true, Page::Requests);
     w.keys("escape");
     w.at(View::Home, false, Page::Home);
+}
+
+#[gpui::test]
+fn a_request_is_followed_and_taken_back(cx: &mut TestAppContext) {
+    let mut w = Walk::start(cx);
+    let line = |s: &Screen, name: &str| s.home.requests.iter().position(|r| r.name.starts_with(name));
+    let count = |w: &Walk, method: &str| {
+        w.mock
+            .log()
+            .iter()
+            .filter(|l| l.method == method && l.path.contains("/requests/req-") && l.status < 300)
+            .count()
+    };
+    w.click("rail-5");
+    w.until("the suggestions are there", |s| s.asks.count() > 3);
+    // One waits for approval, the other downloads.
+    let (waits, loads) = w.get(|s| {
+        let find = |leave| s.home.requests.iter().find(|r| r.leave == leave).unwrap().name.clone();
+        (find(Leave::Cancel), find(Leave::Hide { sent: true }))
+    });
+    let done = |s: &Screen, name: &str| line(s, name).and_then(|k| s.home.requests[k].done).unwrap_or(0.);
+    let before = w.get(|s| done(s, &loads));
+    let loading = loads.clone();
+    w.until("the download moves without being asked", move |s| done(s, &loading) > before);
+    // Taken off the list, and put back.
+    let k = w.get(|s| line(s, &loads).unwrap());
+    w.click(&format!("waiting-{k}"));
+    w.click("drop-request");
+    w.until("it is off the list", |s| s.home.hidden == 1 && s.asks.opened.is_none());
+    assert_eq!(count(&w, "DELETE") + count(&w, "POST"), 0, "the server is not told");
+    w.click("show-removed");
+    let loading = loads.clone();
+    w.until("it is back", move |s| s.home.hidden == 0 && line(s, &loading).is_some());
+    // Cancelled on the server.
+    let k = w.get(|s| line(s, &waits).unwrap());
+    w.click(&format!("waiting-{k}"));
+    w.click("drop-request");
+    let waiting = waits.clone();
+    w.until("it is cancelled", move |s| line(s, &waiting).is_none());
+    assert_eq!(count(&w, "POST"), 1);
+    // One that failed is asked for again, and the old one goes.
+    assert!(w.mock.settle(loads.split(", ").next().unwrap(), "failed"));
+    w.until("it failed", |s| s.home.requests[0].stage == Stage::Trouble);
+    w.click("waiting-0");
+    w.click("request-again");
+    w.until("it is asked for again", |s| !s.asks.acting && s.home.requests.iter().all(|r| r.stage != Stage::Trouble));
+    assert_eq!(count(&w, "DELETE"), 1);
+    assert!(w.get(|s| line(s, &loads).is_some()));
 }
 
 #[gpui::test]

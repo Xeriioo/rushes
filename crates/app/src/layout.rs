@@ -697,26 +697,77 @@ pub fn ask_columns(f: Frame) -> usize {
     (((f.content() - side + gap) / ASK_PITCH.0) as usize).max(1)
 }
 
-/// How far the posters of the requests scroll.
-pub fn asks_max(count: usize, f: Frame) -> f32 {
-    let lines = count.div_ceil(ask_columns(f)) as f32;
-    drawer_max(Page::Requests, ASK_TOP + lines * ASK_PITCH.1, f)
+/// Space above the posters of a theme, for its name.
+pub const ASK_NAME: f32 = 46.;
+/// Lines of posters of a theme, until all of it is wanted.
+pub const ASK_LINES: usize = 2;
+
+/// Where the posters of the requests are, from the top of the first one.
+#[derive(Default)]
+pub struct Asks {
+    /// The number of a poster, and its place.
+    pub spots: Vec<(usize, f32, f32)>,
+    /// The top of each theme.
+    pub heads: Vec<f32>,
+    height: f32,
 }
 
-/// The lines of the requests that can be seen at scroll `sy`.
-pub fn asks_visible(count: usize, sy: f32, f: Frame) -> std::ops::Range<usize> {
-    let columns = ask_columns(f);
-    let first = ((sy - ASK_TOP) / ASK_PITCH.1).floor().max(0.) as usize;
-    let last = ((sy + f.h - OPEN_TOP - ASK_TOP) / ASK_PITCH.1).ceil().max(0.) as usize;
-    (first * columns).min(count)..(last * columns).min(count)
-}
+impl Asks {
+    /// `groups` are the posters of each theme. Without themes, one group without a name.
+    pub fn new(groups: &[usize], named: bool, whole: Option<usize>, f: Frame) -> Self {
+        let columns = ask_columns(f);
+        let mut asks = Self::default();
+        let mut start = 0;
+        for (g, &count) in groups.iter().enumerate() {
+            asks.heads.push(asks.height);
+            asks.height += if named { ASK_NAME } else { 0. };
+            let shown = if named && whole != Some(g) { count.min(ASK_LINES * columns) } else { count };
+            for k in 0..shown {
+                let (column, line) = (k % columns, k / columns);
+                asks.spots.push((start + k, column as f32 * ASK_PITCH.0, asks.height + line as f32 * ASK_PITCH.1));
+            }
+            asks.height += shown.div_ceil(columns) as f32 * ASK_PITCH.1;
+            start += count;
+        }
+        asks
+    }
 
-/// The scroll that shows the request number `k`.
-pub fn asks_follow(sy: f32, k: usize, count: usize, f: Frame) -> f32 {
-    let line = (k / ask_columns(f)) as f32 * ASK_PITCH.1;
-    let room = f.h - OPEN_TOP - ASK_TOP - ASK_PITCH.1;
-    let to = if line < sy { line } else { sy.max(line - room) };
-    to.clamp(0., asks_max(count, f))
+    /// How far they scroll.
+    pub fn max(&self, f: Frame) -> f32 {
+        drawer_max(Page::Requests, ASK_TOP + self.height, f)
+    }
+
+    /// Those that can be seen at scroll `sy`.
+    pub fn visible(&self, sy: f32, f: Frame) -> impl Iterator<Item = (usize, f32, f32)> {
+        let top = sy - ASK_TOP - ASK_PITCH.1;
+        self.spots.iter().copied().filter(move |(_, _, y)| *y > top && *y < sy + f.h)
+    }
+
+    /// The poster that an arrow leads to from `k`. None above the first line.
+    pub fn next(&self, k: usize, key: &str) -> Option<usize> {
+        let at = self.spots.iter().position(|s| s.0 == k)?;
+        let (_, x, y) = self.spots[at];
+        let line = |y: f32| {
+            let near = self.spots.iter().filter(move |s| s.2 == y);
+            near.min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map(|s| s.0)
+        };
+        match key {
+            "left" => Some(self.spots[at.saturating_sub(1)].0),
+            "right" => Some(self.spots[(at + 1).min(self.spots.len() - 1)].0),
+            "up" => line(self.spots[..at].iter().rev().find(|s| s.2 < y)?.2),
+            _ => Some(self.spots[at..].iter().find(|s| s.2 > y).and_then(|s| line(s.2)).unwrap_or(k)),
+        }
+    }
+
+    /// The scroll that shows the poster number `k`.
+    pub fn follow(&self, sy: f32, k: usize, f: Frame) -> f32 {
+        let Some((_, _, y)) = self.spots.iter().find(|s| s.0 == k) else { return sy };
+        let room = f.h - OPEN_TOP - ASK_TOP - ASK_PITCH.1;
+        // The name of the theme comes with its first line.
+        let above = (y - ASK_NAME).max(0.);
+        let to = if above < sy { above } else { sy.max(y - room) };
+        to.clamp(0., self.max(f))
+    }
 }
 
 /// The search: where its panel is, its input, one line of it.

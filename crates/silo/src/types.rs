@@ -331,14 +331,32 @@ pub struct Episode {
     pub user_data: Option<WatchRollup>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestDownload {
     pub percent: Option<u32>,
+    /// queued, downloading, paused, stalled, importing, import_blocked. Another one is a download.
     pub phase: String,
     pub estimated_completion_at: Option<String>,
+    pub bytes_total: Option<u64>,
+    pub bytes_left: Option<u64>,
+    /// When the server last heard of it. Older than ten minutes, the figures say nothing.
+    pub updated_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// The episodes of a season that was asked for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestSeasonProgress {
+    pub episodes_aired: u32,
+    pub episodes_available: u32,
+}
+
+/// Where a request was sent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestTarget {
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaRequest {
     pub id: String,
     pub title: String,
@@ -348,9 +366,26 @@ pub struct MediaRequest {
     pub seasons: Vec<u32>,
     /// pending, approved, processing, partially_available, available, declined, cancelled or failed.
     pub state: String,
+    /// pending, approved, queued, downloading or completed: how far it went, whatever became of it.
+    #[serde(default)]
+    pub status: String,
     pub poster_url: Option<String>,
+    pub poster_path: Option<String>,
+    pub year: Option<u32>,
     pub library_content_id: Option<String>,
     pub download: Option<RequestDownload>,
+    #[serde(default)]
+    pub targets: Vec<RequestTarget>,
+    #[serde(default)]
+    pub season_progress: Vec<RequestSeasonProgress>,
+    /// Why it was declined, when a reason was given.
+    pub outcome_reason: Option<String>,
+    /// Why it failed. Only administrators are told.
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    pub approved_at: Option<String>,
+    pub completed_at: Option<String>,
     pub updated_at: String,
 }
 
@@ -439,6 +474,9 @@ pub struct RequestMediaPage {
 
 #[derive(Debug, Deserialize)]
 pub struct DiscoverSection {
+    /// `trending_movies` and five others that every server knows, or the identifier of one that an administrator made.
+    pub key: String,
+    pub title: String,
     pub results: Vec<RequestMediaResult>,
 }
 

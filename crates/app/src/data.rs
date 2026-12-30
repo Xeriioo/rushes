@@ -4,8 +4,10 @@ use library::model::Sort;
 use library::sheet::{Facts, Job};
 use library::{Art, Kind, Library, Remote, Title, sync};
 use silo::events::Notice;
-use silo::types::{CalendarEvent, MediaRequest};
+use silo::types::CalendarEvent;
 
+use crate::asked::{self, Request, Stage};
+use crate::backend::Asked;
 use crate::i18n::{length, tr};
 
 #[derive(Default)]
@@ -18,7 +20,10 @@ pub struct Home {
     /// What the user wants to see and has not.
     pub wanted: Vec<usize>,
     pub collections: Vec<Collection>,
+    /// What is on its way or in trouble, then what just arrived.
     pub requests: Vec<Request>,
+    /// Requests that the user took off the list.
+    pub hidden: usize,
     pub soon: Vec<Soon>,
 }
 
@@ -27,16 +32,6 @@ pub struct Collection {
     pub key: String,
     pub name: String,
     pub titles: Vec<usize>,
-}
-
-#[derive(Clone)]
-pub struct Request {
-    pub title: Option<usize>,
-    pub art: Option<Art>,
-    pub name: String,
-    pub status: String,
-    /// Download progress, from 0 to 1.
-    pub done: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -52,26 +47,34 @@ pub struct Soon {
 const SHORT: f32 = 105.;
 
 impl Home {
-    pub fn new(
-        library: &Library,
-        shelves: &[sync::Collection],
-        requests: &[MediaRequest],
-        calendar: &[CalendarEvent],
-    ) -> Self {
+    pub fn new(library: &Library, shelves: &[sync::Collection], asked: &Asked, calendar: &[CalendarEvent]) -> Self {
         let all = || library.titles.iter().enumerate().filter(|(_, t)| t.kind != Kind::Video);
         let started = |t: &Title| t.progress > 0. && t.progress < 0.95;
         let pick = |test: &dyn Fn(&Title) -> bool, n: usize| {
             all().filter(|(_, t)| test(t)).map(|(i, _)| i).take(n).collect::<Vec<_>>()
         };
+        let (requests, hidden) = read_requests(library, asked);
         Self {
             resume: library.resume.iter().copied().take(24).collect(),
             recent: pick(&|t| t.progress == 0., 24),
             short: pick(&|t| !t.is_series() && !started(t) && t.minutes > 40. && t.minutes <= SHORT, 24),
             wanted: pick(&|t| t.wanted && !t.seen, 24),
             collections: collections(library, shelves),
-            requests: requests.iter().filter_map(|r| request(library, r)).collect(),
+            requests,
+            hidden,
             soon: soon(library, calendar),
         }
+    }
+
+    /// The requests moved, and nothing else.
+    pub fn hear_requests(&mut self, library: &Library, asked: &Asked) {
+        (self.requests, self.hidden) = read_requests(library, asked);
+    }
+
+    /// The requests that did not arrive yet.
+    pub fn waiting(&self) -> &[Request] {
+        let here = self.requests.iter().position(|r| r.stage == Stage::Here);
+        &self.requests[..here.unwrap_or(self.requests.len())]
     }
 
     /// The titles of the row at the bottom: what is started, then what is new.
@@ -80,6 +83,10 @@ impl Home {
         let new = self.recent.iter().filter(|t| !self.resume.contains(t));
         self.resume.iter().chain(new).copied().collect()
     }
+}
+
+fn read_requests(library: &Library, asked: &Asked) -> (Vec<Request>, usize) {
+    asked::requests(library, asked, jiff::Timestamp::now(), &jiff::tz::TimeZone::system())
 }
 
 /// Those of the server, then what can be told from the library: directors, short films, what the user wants to see.
@@ -118,33 +125,6 @@ fn directors(library: &Library) -> Vec<Collection> {
     found.sort_by_key(|c| std::cmp::Reverse(c.titles.len()));
     found.truncate(6);
     found
-}
-
-/// A request, until it is in the library.
-fn request(library: &Library, r: &MediaRequest) -> Option<Request> {
-    let download = r.download.as_ref();
-    let phase = download.map(|d| d.phase.as_str());
-    let status = match (r.state.as_str(), phase) {
-        ("available" | "cancelled", _) => return None,
-        ("pending", _) => tr("En attente d’accord", "Waiting for approval"),
-        ("declined", _) => tr("Refusée", "Declined"),
-        ("failed", _) => tr("Échec, à relancer", "Failed, ask again"),
-        (_, Some("importing" | "import_blocked")) => tr("Bientôt dans la bibliothèque", "Almost in the library"),
-        (_, Some("paused" | "stalled")) => tr("Téléchargement en pause", "Download paused"),
-        (_, Some("queued")) => tr("En file", "Queued"),
-        (_, Some(_)) => tr("Téléchargement", "Downloading"),
-        _ => tr("Recherche en cours", "Looking for it"),
-    };
-    let done = download.and_then(|d| d.percent).map(|p| p as f32 / 100.);
-    let name = match r.seasons.as_slice() {
-        [] => r.title.clone(),
-        [season] => format!("{}, {} {season}", r.title, tr("saison", "season")),
-        [first, .., last] => format!("{}, {} {first} {} {last}", r.title, tr("saisons", "seasons"), tr("à", "to")),
-    };
-    let title = r.library_content_id.as_deref().and_then(|id| library.on_silo(id));
-    let art = title.and_then(|t| library.titles[t].poster.clone());
-    let art = art.or_else(|| r.poster_url.clone().map(|url| Art::Silo(Remote(url))));
-    Some(Request { title, art, name, status: status.to_owned(), done })
 }
 
 /// What comes out, one line per title: a season that comes out in one day is one line.

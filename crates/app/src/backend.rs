@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::NAME;
 use library::db::Mark;
 use library::offline::{self, Kept, Wanted};
-use library::sync;
+use library::sync::{self, Hidden};
 use library::{Art, Db, Library, Remote};
 use serde::{Deserialize, Serialize};
 use silo::downloads::Device;
@@ -18,12 +18,18 @@ use silo::settings::{AUDIO_LANGUAGE, SUBTITLE_MODE};
 use silo::types::{CalendarEvent, EffectiveSettingValue, MediaRequest};
 use silo::{Change, Client, Proof, Tokens, Url};
 use tokio::runtime::Runtime;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::files::{Ask, Service};
 
 /// The whole catalog is listed again after this long: events do not tell what was removed.
 const LISTING: Duration = Duration::from_secs(2 * 3600);
+/// The requests are read this often while the user looks at them, while one downloads, and while one waits.
+const LOOKED_AT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+const DOWNLOADING: Duration = Duration::from_secs(60);
+const WAITING: Duration = Duration::from_secs(5 * 60);
+/// Going back and forth does not ask again.
+const AGAIN: Duration = Duration::from_secs(3);
 /// Events come in bursts.
 const CALM: Duration = Duration::from_millis(1500);
 /// Between two pages read ahead: the server has other things to do.
@@ -56,6 +62,8 @@ pub enum News {
     Unreadable,
     /// What the server knows of how the profile listens and reads.
     Habits(Instant, Vec<EffectiveSettingValue>),
+    /// What was asked for moved.
+    Requests(Asked),
     /// The copies on their way.
     Kept(Vec<Kept>),
     /// Something the profile waited for is there.
@@ -82,10 +90,17 @@ impl Teller {
     }
 }
 
+/// What the profile asked for, and what it does not want to see of it.
+#[derive(Default)]
+pub struct Asked {
+    pub all: Vec<MediaRequest>,
+    pub hidden: Hidden,
+}
+
 #[derive(Default)]
 pub struct Content {
     pub library: Library,
-    pub requests: Vec<MediaRequest>,
+    pub requests: Asked,
     pub calendar: Vec<CalendarEvent>,
     pub collections: Vec<sync::Collection>,
     /// The server gave its whole catalog, once at least: an empty library is really empty.
@@ -141,6 +156,8 @@ pub struct Backend {
     pc: Option<Service>,
     /// There are copies to bring, or to give back.
     wake: Arc<Notify>,
+    /// The requests are on screen.
+    eager: watch::Sender<bool>,
 }
 
 /// How long closing the app waits for the server to be told where the film was left.
@@ -236,6 +253,7 @@ impl Backend {
             previews: Vec::new(),
             pc,
             wake: Arc::default(),
+            eager: watch::Sender::new(false),
         };
         backend.open_database();
         let dir = backend.images.dir.clone();
@@ -469,7 +487,8 @@ impl Backend {
     pub fn serve(&mut self) {
         self.stop();
         let (Some(client), Some(db), Some(runtime)) = (&self.client, &self.db, &self.runtime) else { return };
-        self.service = Some(runtime.spawn(serve(
+        let requests = follow_requests(client.clone(), db.clone(), self.news.clone(), self.eager.subscribe());
+        let service = serve(
             client.clone(),
             self.device.clone(),
             db.clone(),
@@ -477,7 +496,24 @@ impl Backend {
             self.images.clone(),
             self.wake.clone(),
             self.pc.as_ref().map(Service::asker),
-        )));
+        );
+        self.service = Some(runtime.spawn(async move {
+            let _requests = AbortOnDrop(tokio::spawn(requests));
+            service.await;
+        }));
+    }
+
+    /// Somebody looks at the requests, or no longer does.
+    pub fn watch_requests(&self, on: bool) {
+        self.eager.send_if_modified(|eager| std::mem::replace(eager, on) != on);
+    }
+
+    /// The list of requests was changed here.
+    pub fn show_requests(&self) {
+        if let Some(db) = self.db.clone() {
+            let news = self.news.clone();
+            self.spawn_blocking(move || show_requests(&db, &news));
+        }
     }
 
     /// Nothing is read from the server any more.
@@ -519,13 +555,25 @@ fn device(data: &Path) -> std::io::Result<String> {
     Ok(id)
 }
 
+fn asked(db: &Db) -> library::db::Result<Asked> {
+    Ok(Asked { all: db.note(sync::REQUESTS)?.unwrap_or_default(), hidden: db.note(sync::HIDDEN)?.unwrap_or_default() })
+}
+
+/// Same as `show`, for the requests alone: they move often, and the library does not.
+pub fn show_requests(db: &Db, news: &Teller) {
+    match asked(db) {
+        Ok(asked) => news.send(News::Requests(asked)),
+        Err(error) => log::error!("{error}"),
+    }
+}
+
 /// Reads the database and shows it.
 pub fn show(db: &Db, news: &Teller) {
     let started = Instant::now();
     let read = || -> library::db::Result<Content> {
         Ok(Content {
             library: db.read()?,
-            requests: db.note(sync::REQUESTS)?.unwrap_or_default(),
+            requests: asked(db)?,
             calendar: db.note(sync::CALENDAR)?.unwrap_or_default(),
             collections: db.note(sync::COLLECTIONS)?.unwrap_or_default(),
             whole: db.note::<Option<SystemTime>>(LISTED)?.is_some(),
@@ -669,6 +717,38 @@ async fn serve(
     }
 }
 
+/// Reads the requests again while they move. The server says when one arrives, not how far it is: it asks what
+/// downloads once a minute itself.
+async fn follow_requests(client: Client, db: Db, news: Teller, mut eager: watch::Receiver<bool>) {
+    let mut read: Option<Instant> = None;
+    loop {
+        let known: Vec<MediaRequest> = db.note(sync::REQUESTS).ok().flatten().unwrap_or_default();
+        let wait = match *eager.borrow_and_update() {
+            true => LOOKED_AT,
+            false if known.iter().any(|r| r.download.is_some()) => DOWNLOADING,
+            false if known.iter().any(|r| matches!(r.state.as_str(), "pending" | "approved" | "processing")) => WAITING,
+            false => LISTING,
+        };
+        tokio::select! {
+            changed = eager.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                if !*eager.borrow() || read.is_some_and(|at| at.elapsed() < AGAIN) {
+                    continue;
+                }
+            }
+            () = tokio::time::sleep(wait) => {}
+        }
+        read = Some(Instant::now());
+        match sync::requests(&client, &db).await {
+            Ok(true) => show_requests(&db, &news),
+            Ok(false) => {}
+            Err(error) => log::debug!("requests: {error}"),
+        }
+    }
+}
+
 /// Brings the films that the user wants to keep, when the server allows it.
 async fn copies(client: Client, device: Device, db: Db, news: Teller, wake: Arc<Notify>) {
     loop {
@@ -751,7 +831,7 @@ async fn refresh(
         }
     }
     if stale.news {
-        warn("requests", sync::requests(client, db).await);
+        warn("requests", sync::requests(client, db).await.map(drop));
         warn("calendar", sync::calendar(client, db).await);
     }
     if stale.catalog && !all {
