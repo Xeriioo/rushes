@@ -74,6 +74,12 @@ fn main() {
         let window = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 cx.spawn_in(window, async move |screen, cx| pad::run(screen, cx).await).detach();
+                cx.spawn_in(window, async move |_, cx| {
+                    // Once the first page has come in.
+                    cx.background_executor().timer(std::time::Duration::from_millis(1600)).await;
+                    _ = cx.update(|window, _| ui::line::warm(window));
+                })
+                .detach();
                 let mut screen = screen::Screen::new(library, backend, settings, window, cx);
                 screen.open_paths(&files, window, cx);
                 screen
